@@ -18,7 +18,7 @@ impl ToolProvider for TestTool {
         Tool {
             name: "test_tool".to_string(),
             description: "Test Tool".to_string(),
-            input_schema: serde_json::from_str(r#"{
+            inputSchema: serde_json::from_str(r#"{
                 "type": "object",
                 "properties": {
                     "test": {
@@ -54,7 +54,7 @@ impl ToolProvider for PingTool {
         Tool {
             name: "ping_tool".to_string(),
             description: "Ping Tool".to_string(),
-            input_schema: serde_json::from_str(r#"{
+            inputSchema: serde_json::from_str(r#"{
                 "type": "object",
                 "properties": {
                     "server": {

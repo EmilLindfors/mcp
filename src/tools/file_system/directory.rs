@@ -49,7 +49,7 @@ impl ToolProvider for DirectoryTool {
         Tool {
             name: "directory".to_string(),
             description: "Directory operations including create, list, and move files.".to_string(),
-            input_schema: ToolInputSchema {
+            inputSchema: ToolInputSchema {
                 schema_type: "object".to_string(),
                 properties: schema_properties,
                 required: vec!["operation".to_string()],

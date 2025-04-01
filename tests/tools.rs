@@ -38,7 +38,7 @@ impl ToolProvider for MockCalculatorTool {
         Tool {
             name: "calculator".to_string(),
             description: "Performs basic arithmetic operations".to_string(),
-            input_schema: ToolInputSchema {
+            inputSchema: ToolInputSchema {
                 schema_type: "object".to_string(),
                 properties,
                 required: vec!["operation", "a", "b"].iter().map(|s| s.to_string()).collect(),

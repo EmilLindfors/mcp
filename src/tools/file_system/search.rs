@@ -89,7 +89,7 @@ impl ToolProvider for SearchTool {
         Tool {
             name: "search".to_string(),
             description: "Search for files and get file information.".to_string(),
-            input_schema: ToolInputSchema {
+            inputSchema: ToolInputSchema {
                 schema_type: "object".to_string(),
                 properties: schema_properties,
                 required: vec!["operation".to_string()],

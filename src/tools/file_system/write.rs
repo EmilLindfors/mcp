@@ -45,7 +45,7 @@ impl ToolProvider for WriteFileTool {
         Tool {
             name: "write_file".to_string(),
             description: "Write content to a file. Creates a new file or overwrites existing one.".to_string(),
-            input_schema: ToolInputSchema {
+            inputSchema: ToolInputSchema {
                 schema_type: "object".to_string(),
                 properties: schema_properties,
                 required: vec!["operation".to_string(), "path".to_string(), "content".to_string()],
