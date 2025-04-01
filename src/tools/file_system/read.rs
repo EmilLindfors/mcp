@@ -71,7 +71,7 @@ impl ToolProvider for ReadFileTool {
             name: "read_file".to_string(),
             description: "Read the complete contents of one or more files from the file system. \
                 Handles various text encodings and provides detailed error messages.".to_string(),
-            input_schema: ToolInputSchema {
+            inputSchema: ToolInputSchema {
                 schema_type: "object".to_string(),
                 properties: schema_properties,
                 required: vec!["operation".to_string()],

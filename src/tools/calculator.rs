@@ -189,7 +189,7 @@ impl ToolProvider for CalculatorTool {
         Tool {
             name: "calculator".to_string(),
             description: "Advanced calculator supporting arithmetic, scientific, and trigonometric operations".to_string(),
-            input_schema: ToolInputSchema {
+            inputSchema: ToolInputSchema {
                 schema_type: "object".to_string(),
                 properties: schema_properties,
                 required: vec!["operation".to_string(), "a".to_string()],
