@@ -300,3 +300,54 @@ fn malformed_serial_controls_are_rejected_on_device() {
         assert_eq!(r.world.borrow().writes, writes);
     }
 }
+
+#[test]
+fn link_needs_only_receive_and_reply_storage() {
+    assert!(size_of::<DeviceLink<N>>() <= 2 * N + 2 * size_of::<usize>());
+}
+
+#[test]
+fn small_reply_budget_never_returns_partial_json() {
+    let mut r = Rig::new();
+    let mut link = DeviceLink::<96>::new();
+    let mut out = [0; DeviceLink::<96>::OUT_LEN];
+    let wire = host::call(
+        1,
+        &SET_LIGHT,
+        [("brightness", Int(50))],
+        &CallMeta::default(),
+    )
+    .unwrap();
+    let writes = r.world.borrow().writes;
+    for b in wire {
+        assert_eq!(link.push(&mut r.light, b, 0, &mut out), None);
+    }
+    assert!(r.world.borrow().writes > writes);
+}
+
+#[test]
+fn light_firmware_budget_fits_all_fields_and_resyncs_after_overflow() {
+    type Link = DeviceLink<1024, 256>;
+    assert!(size_of::<Link>() <= 1280 + 2 * size_of::<usize>());
+    let mut r = Rig::new();
+    let mut link = Link::new();
+    let mut out = [0; Link::OUT_LEN];
+    // Bound the longest names and encodings even for conflicting arguments.
+    let all = SET_LIGHT.params.iter().map(|p| (p.name, Number(100.0)));
+    let meta = CallMeta {
+        confirmed: true,
+        idempotency_key: Some(i64::MAX as u64),
+        ..Default::default()
+    };
+    let max = host::call(1, &SET_LIGHT, all, &meta).unwrap();
+    assert!(max.len() <= 256);
+    let mut wire = vec![1; 257];
+    wire.extend(host::call(2, &SET_LIGHT, [("brightness", Int(40))], &meta).unwrap());
+    let mut replies = vec![];
+    for b in wire {
+        if let Some(n) = link.push(&mut r.light, b, 0, &mut out) {
+            replies.extend(r.receive(&out[..n]));
+        }
+    }
+    assert!(matches!(&replies[..], [Incoming::Reply { seq: 2, .. }]));
+}

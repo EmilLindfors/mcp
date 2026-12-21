@@ -288,3 +288,17 @@ fn dcp_style_crc(b: &[u8]) -> u16 {
     }
     crc
 }
+
+#[test]
+fn slice_writer_remembers_overflow_even_if_the_suffix_fits() {
+    use core::fmt::Write;
+    let mut buf = [0; 2];
+    let mut w = SliceWriter::new(&mut buf);
+    w.write_str("{").unwrap();
+    assert!(w.write_str("\"on\":true").is_err());
+    let _ = w.write_str("}");
+    assert_eq!(w.finish(), None);
+    let mut w = SliceWriter::new(&mut buf);
+    w.write_str("{}").unwrap();
+    assert_eq!(w.finish(), Some("{}"));
+}

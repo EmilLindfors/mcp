@@ -59,26 +59,30 @@ pub fn status_of(e: &CallError) -> Status {
     }
 }
 
-/// Device side of the link. `N` bounds frame size in both directions.
-pub struct DeviceLink<const N: usize> {
-    rx: Deframer<N>,
+/// Device side of the link. `N` bounds the unframed reply, `RX` the encoded
+/// request (including CRC, excluding delimiters). Small calls and verbose
+/// replies can use different budgets, e.g. `DeviceLink<1024, 256>`.
+///
+/// The caller's output buffer doubles as temporary JSON storage. Its contents
+/// are unspecified unless a length is returned. Oversized responses are
+/// dropped, since a tool may already have acted by the time it runs out of space.
+pub struct DeviceLink<const N: usize, const RX: usize = N> {
+    rx: Deframer<RX>,
     scratch: [u8; N],
-    text: [u8; N],
 }
 
-impl<const N: usize> Default for DeviceLink<N> {
+impl<const N: usize, const RX: usize> Default for DeviceLink<N, RX> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> DeviceLink<N> {
+impl<const N: usize, const RX: usize> DeviceLink<N, RX> {
     /// An idle link.
     pub const fn new() -> Self {
         DeviceLink {
             rx: Deframer::new(),
             scratch: [0; N],
-            text: [0; N],
         }
     }
 
@@ -95,10 +99,9 @@ impl<const N: usize> DeviceLink<N> {
         now_ms: u64,
         out: &mut [u8],
     ) -> Option<usize> {
-        let DeviceLink { rx, scratch, text } = self;
-        let frame = rx.push(byte)?.ok()?;
-        let n = handle(dev, frame, now_ms, scratch, text)?;
-        framed(&scratch[..n], out)
+        let frame = self.rx.push(byte)?.ok()?;
+        let n = handle(dev, frame, now_ms, &mut self.scratch, out)?;
+        framed(&self.scratch[..n], out)
     }
 
     /// Drive the device's time-based behaviour; returns the wire bytes of an
@@ -109,9 +112,9 @@ impl<const N: usize> DeviceLink<N> {
         now_ms: u64,
         out: &mut [u8],
     ) -> Option<usize> {
-        let mut w = SliceWriter::new(&mut self.text);
+        let mut w = SliceWriter::new(out);
         let name = dev.poll(now_ms, &mut w)?;
-        let json = core::str::from_utf8(w.as_bytes()).ok()?;
+        let json = w.finish()?;
         let n = write_frame(
             &mut self.scratch,
             Header::new(Kind::Event, 0, intent_id(name)),
@@ -212,7 +215,7 @@ fn handle<D: Device + ?Sized>(
 
     let mut w = SliceWriter::new(text);
     let result = dev.call(tool.name, &mut args, meta, &mut w);
-    let json = core::str::from_utf8(w.as_bytes()).ok()?;
+    let json = w.finish()?;
     match result {
         Ok(outcome) => write_frame(scratch, Header::new(Kind::Reply, h.seq, h.intent_id), |m| {
             m.str("o", outcome.as_str())?.str("s", json).map(|_| ())
