@@ -406,7 +406,7 @@ pub const TOOLS: &[Tool] = &[SET_LIGHT, BLINK, STROBE, OFF, READ_STATE];
 pub struct RgbLight<L, S> {
     led: L,
     sensor: S,
-    guard: Guard<8, 8>,
+    guard: Guard<8, 2>,
     state: Observed<LightState>,
     output: Rgb,
     last_outcome: Outcome,

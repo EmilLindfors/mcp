@@ -215,6 +215,7 @@ impl<P: Read + Write> SerialDevice<P> {
             "lease_required" => CallError::Policy(Decision::LeaseRequired),
             "lease_not_supported" => CallError::Policy(Decision::LeaseNotSupported),
             "idempotency_key_reused" => CallError::Policy(Decision::KeyReused),
+            "policy_capacity" => CallError::Policy(Decision::Capacity),
             "dry_run_unsupported" => CallError::DryRunUnsupported,
             _ => CallError::Transmit,
         }

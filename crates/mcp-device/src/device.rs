@@ -53,6 +53,7 @@ impl CallError {
             CallError::Policy(Decision::LeaseRequired) => "lease_required",
             CallError::Policy(Decision::LeaseNotSupported) => "lease_not_supported",
             CallError::Policy(Decision::KeyReused) => "idempotency_key_reused",
+            CallError::Policy(Decision::Capacity) => "policy_capacity",
             CallError::Policy(_) => "policy",
             CallError::DryRunUnsupported => "dry_run_unsupported",
             CallError::Transmit => "transmit_failed",
