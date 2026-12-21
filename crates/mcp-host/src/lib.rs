@@ -13,7 +13,10 @@
 //!   semantics for the process. Hazardous tools are refused, because legacy
 //!   confirmation needs server-initiated requests, which this host doesn't send.
 //!
-//! The JSON-RPC handling is a pure function ([`Host::handle`]) with an
+//! A parameterless, read-only `read_state` tool also serves the live JSON
+//! resource [`STATE_URI`] in both versions. No subscriptions are advertised.
+//!
+//! JSON-RPC handling runs through [`Host::handle`] with an
 //! explicit clock, so it's tested without stdio.
 
 use std::io::{BufRead, Write};
@@ -32,6 +35,9 @@ use sha2::{Digest, Sha256};
 pub const MODERN: &str = "2026-07-28";
 /// Legacy versions accepted through `initialize`.
 pub const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+
+/// Server-local resource for a fresh device state snapshot.
+pub const STATE_URI: &str = "device://local/state";
 
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -100,6 +106,10 @@ impl<D: Device> Host<D> {
             "initialize" => Ok(self.initialize(&params)),
             "server/discover" => self.era(&params).map(|_| self.discover()),
             "ping" => Ok(json!({})),
+            "resources/list" => self.era(&params).map(|era| self.resources_list(&era)),
+            "resources/read" => self
+                .era(&params)
+                .and_then(|era| self.resources_read(&params, &era, now_ms)),
             "tools/list" => self.era(&params).map(|era| self.tools_list(&era)),
             "tools/call" => self
                 .era(&params)
@@ -158,7 +168,7 @@ impl<D: Device> Host<D> {
         let (name, ver) = self.device.info();
         json!({
             "protocolVersion": version,
-            "capabilities": {"tools": {"listChanged": false}},
+            "capabilities": self.capabilities(&Era::Legacy),
             "serverInfo": {"name": name, "version": ver},
             "instructions": self.instructions,
         })
@@ -171,12 +181,84 @@ impl<D: Device> Host<D> {
         json!({
             "resultType": "complete",
             "supportedVersions": supported,
-            "capabilities": {"tools": {}, "extensions": {EXTENSION_ID: {}}},
+            "capabilities": self.capabilities(&Era::Modern { elicitation: false }),
             "_meta": {META_SERVER: {"name": name, "version": ver}},
             "instructions": self.instructions,
             "ttlMs": 3_600_000,
             "cacheScope": "private",
         })
+    }
+
+    fn state_tool(&self) -> Option<&'static mcp_device::Tool> {
+        mcp_device::desc::find(self.device.tools(), "read_state")
+            .filter(|t| t.safety.read_only() && t.params.is_empty())
+    }
+
+    fn capabilities(&self, era: &Era) -> Value {
+        let mut caps = match era {
+            Era::Legacy => json!({"tools":{"listChanged":false}}),
+            Era::Modern { .. } => json!({"tools":{}, "extensions":{EXTENSION_ID:{}}}),
+        };
+        if self.state_tool().is_some() {
+            caps["resources"] = json!({});
+            if matches!(era, Era::Modern { .. }) {
+                caps["extensions"][EXTENSION_ID]["stateResource"] = STATE_URI.into();
+            }
+        }
+        caps
+    }
+
+    fn resources_list(&self, era: &Era) -> Value {
+        let resources: Vec<_> = self
+            .state_tool()
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "uri":STATE_URI, "name":t.name, "title":t.title,
+                    "description":t.description, "mimeType":"application/json",
+                })
+            })
+            .collect();
+        cacheable(era, json!({"resources": resources}), 3_600_000)
+    }
+
+    fn resources_read(&mut self, params: &Value, era: &Era, now_ms: u64) -> Result<Value, Value> {
+        let uri = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .ok_or_else(|| rpc_error(-32602, "resources/read needs a URI".into(), None))?;
+        let tool = self
+            .state_tool()
+            .filter(|_| uri == STATE_URI)
+            .ok_or_else(|| {
+                rpc_error(
+                    -32002,
+                    "Resource not found".into(),
+                    Some(json!({"uri":uri})),
+                )
+            })?;
+        let mut text = String::new();
+        let meta = CallMeta {
+            now_ms,
+            ..CallMeta::default()
+        };
+        let outcome = self
+            .device
+            .call(tool.name, &mut std::iter::empty(), meta, &mut text);
+        if !matches!(
+            outcome,
+            Ok(mcp_device::Outcome::Applied | mcp_device::Outcome::Verified)
+        ) || !serde_json::from_str::<Value>(&text).is_ok_and(|v| v.is_object())
+        {
+            return Err(rpc_error(-32603, "Device state unavailable".into(), None));
+        }
+        Ok(cacheable(
+            era,
+            json!({"contents":[{
+                "uri":STATE_URI, "mimeType":"application/json", "text":text
+            }]}),
+            0,
+        ))
     }
 
     fn tools_list(&self, era: &Era) -> Value {
@@ -376,6 +458,15 @@ impl<D: Device> Host<D> {
     pub fn legacy_version(&self) -> Option<&str> {
         self.legacy.as_ref().map(|l| l.version.as_str())
     }
+}
+
+fn cacheable(era: &Era, mut result: Value, ttl_ms: u64) -> Value {
+    if matches!(era, Era::Modern { .. }) {
+        result["resultType"] = "complete".into();
+        result["ttlMs"] = ttl_ms.into();
+        result["cacheScope"] = "private".into();
+    }
+    result
 }
 
 // Unknown controls could be misspelled safety instructions. Only the device

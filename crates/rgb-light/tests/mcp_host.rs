@@ -370,3 +370,33 @@ fn poll_surfaces_device_events() {
     assert_eq!(events[0].0, "mismatch");
     assert_eq!(events[0].1["state"]["verification"], "mismatch");
 }
+
+#[test]
+fn legacy_state_resource_and_unknown_uris() {
+    let (world, mut h) = host();
+    let writes = world.borrow().writes;
+    let init = h
+        .handle(
+            &req(1, "initialize", json!({"protocolVersion":"2025-11-25"})),
+            0,
+        )
+        .unwrap();
+    assert!(init["result"]["capabilities"]["resources"].is_object());
+    let list = h.handle(&req(2, "resources/list", json!({})), 0).unwrap();
+    let uri = &list["result"]["resources"][0]["uri"];
+    assert_eq!(uri, "device://local/state");
+    let r = h
+        .handle(&req(3, "resources/read", json!({"uri":uri})), 0)
+        .unwrap();
+    assert!(r["result"]["contents"][0]["text"].is_string());
+    assert!(r["result"].get("resultType").is_none());
+    assert!(r["result"].get("ttlMs").is_none());
+    let missing = h
+        .handle(
+            &req(4, "resources/read", json!({"uri":"device://local/strobe"})),
+            0,
+        )
+        .unwrap();
+    assert_eq!(missing["error"]["code"], -32002);
+    assert_eq!(world.borrow().writes, writes);
+}
