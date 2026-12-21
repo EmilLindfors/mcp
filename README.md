@@ -1,191 +1,41 @@
-# mcp.rs
+# mcp (rework)
 
-A Rust implementation of the Model Context Protocol (MCP), providing a standardized way for AI models to access external context and resources.
+A minimal Rust MCP stack for devices: `no_std`, no heap, sans-IO. It's meant
+for microcontrollers (ESP32, RP2040) and small hosts (a Raspberry Pi gateway).
 
-## Quickstart 
+The original tokio-based `mcp_rs` crate is kept unchanged in [`legacy/`](legacy/).
 
-### Client
-```
-# List resources
-cargo run --bin client list-resources
+## Crates
 
-# Read a specific file
-cargo run --bin client read-resource -u "file:///path/to/file"
+| Crate | Purpose |
+|---|---|
+| [`mcp-device`](crates/mcp-device) | Physical-world semantics for MCP tools: static tool descriptors, strict validation, a device-side guard (leases, idempotency, rate limits, confirmation), outcome/provenance types, and MCP 2026-07-28 `tools/list` JSON generation |
+| [`heatpump`](crates/heatpump) | First test device: a Panasonic heat pump over IR, with real frames via [`panasonic-ac`](https://github.com/EmilLindfors/panasonic-ac) behind the `panasonic` feature |
+| [`dcp-wire`](crates/dcp-wire) | Device Context Protocol v0.3 wire format; passes the upstream conformance suite |
+| [`dcp-device`](crates/dcp-device) | Sans-IO DCP device runtime; interoperates with the Python reference Bridge |
 
-# Use a prompt
-cargo run --bin client get-prompt -n "code_review" -a '{"code": "fn main() {}", "language": "rust"}'
+See [`crates/README-dcp.md`](crates/README-dcp.md) for DCP measurements and
+findings, and [`docs/proposals/0001-device-extension.md`](docs/proposals/0001-device-extension.md)
+for the device extension proposal.
 
-# Call a tool
-cargo run --bin client -- --server "http://127.0.0.1:3000" call-tool --name "file_system" --args '{\"operation\": \"read_file\", \"path\": \"Config.toml\"}'
+## Try it
 
-# Set log level
-cargo run --bin client set-log-level -l "debug"
-
-# Use SSE transport
-cargo run --bin client -t sse -s http://localhost:3000 list-resources
-```
-
-### Server
-```
-# Run with test config
-cargo run --bin server -- --config "../servers/test.json"
+```sh
+cargo test --workspace --all-features
+cargo run -p heatpump --example tools_list
+cargo run -p heatpump --features panasonic --example ir_frames
 ```
 
-## Overview
+## Known issue: panasonic-ac frames
 
-mcp.rs is a high-performance, type-safe Rust implementation of the Model Context Protocol, designed to enable seamless communication between AI applications and their integrations. It provides a robust foundation for building MCP servers that can expose various types of resources (files, data, APIs) to AI models.
+Compared with IRremoteESP8266's `ir_Panasonic.h`, `panasonic-ac` 0.2.1:
 
-## Features
+- writes the temperature byte unshifted (21 °C → `0x15`), where the
+  reference uses bit offset 1 with a 5-bit width (→ `0x2a`);
+- uses fan codes Auto=0, Min..Max=1..5, where the reference uses Min..Max=0..4
+  and Auto=7 (both add 3), so "auto" would be sent as "min";
+- leaves timer bytes 19–20 as `0x00 0x00` in its known-good state, where the
+  reference has `0x0E 0xE0`.
 
-- **Multiple Transport Types**:
-  - Standard Input/Output (stdio) transport for CLI tools
-  - HTTP with Server-Sent Events (SSE) for web integrations
-  - Extensible transport system for custom implementations
-
-- **Resource Management**:
-  - File system resource provider
-  - Resource templating support
-  - Real-time resource updates
-  - Resource subscription capabilities
-
-- **Flexible Configuration**:
-  - YAML/JSON configuration files
-  - Environment variable overrides
-  - Command-line arguments
-  - Sensible defaults
-
-- **Security**:
-  - Built-in access controls
-  - Path traversal protection
-  - Rate limiting
-  - CORS support
-
-## Installation
-
-Add mcp.rs to your project's `Cargo.toml`:
-
-```toml
-[dependencies]
-mcp = "0.1.0"
-```
-
-## Quick Start
-
-1. Create a basic MCP server:
-
-```rust
-use mcp::{McpServer, ServerConfig};
-
-#[tokio::main]
-async fn main() -> Result<(), mcp::error::McpError> {
-    // Create server with default configuration
-    let server = McpServer::new(ServerConfig::default());
-    
-    // Run the server
-    server.run().await
-}
-```
-
-2. Configure via command line:
-
-```bash
-# Run with stdio transport
-mcp-server -t stdio
-
-# Run with SSE transport on port 3000
-mcp-server -t sse -p 3000
-
-# Enable debug logging
-mcp-server -l debug
-```
-
-3. Or use a configuration file:
-
-```yaml
-server:
-  name: "my-mcp-server"
-  version: "1.0.0"
-  transport: sse
-  port: 3000
-
-resources:
-  root_path: "./resources"
-  allowed_schemes:
-    - file
-  max_file_size: 10485760
-
-security:
-  enable_auth: false
-  allowed_origins:
-    - "*"
-
-logging:
-  level: "info"
-  format: "pretty"
-```
-
-## Architecture
-
-mcp.rs follows a modular architecture:
-
-- **Transport Layer**: Handles communication between clients and servers
-- **Protocol Layer**: Implements the MCP message format and routing
-- **Resource Layer**: Manages access to external resources
-- **Configuration**: Handles server settings and capabilities
-
-## Configuration Options
-
-| Option | Description | Default |
-|--------|-------------|---------|
-| `transport` | Transport type (stdio, sse) | stdio |
-| `port` | Server port for network transports | 3000 |
-| `log_level` | Logging level | info |
-| `resource_root` | Root directory for resources | ./resources |
-
-## API Reference
-
-For detailed API documentation, run:
-```bash
-cargo doc --open
-```
-
-## Examples (TODO)
-
-Check out the `/examples` directory for:
-- Basic server implementation
-- Custom resource provider
-- Configuration examples
-- Integration patterns
-
-## Contributing
-
-Contributions are welcome! Please read our [Contributing Guidelines](CONTRIBUTING.md) before submitting pull requests.
-
-### Development Requirements
-
-- Rust 1.70 or higher
-- Cargo
-- Optional: Docker for containerized testing
-
-### Running Tests
-
-```bash
-# Run all tests
-cargo test
-
-# Run with logging
-RUST_LOG=debug cargo test
-```
-
-## License
-
-This project is licensed under the [MIT License](LICENSE).
-
-## Acknowledgments
-
-This implementation is based on the Model Context Protocol specification and inspired by the reference implementation.
-
-## Contact
-
-- Issue Tracker: [GitHub Issues](https://github.com/EmilLindfors/mcp/issues)
-- Source Code: [GitHub Repository](https://github.com/EmilLindfors/mcp)
+Confirm against a capture from the real remote before driving the unit.
+The heat pump device's policy logic doesn't depend on these bytes.

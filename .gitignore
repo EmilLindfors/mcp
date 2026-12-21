@@ -1,1 +1,3 @@
-/target
+target/
+footprint/target/
+Cargo.lock

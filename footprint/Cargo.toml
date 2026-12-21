@@ -1,0 +1,27 @@
+[package]
+name = "dcp-footprint"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+dcp = []
+hmac = ["dcp", "dcp-device/hmac"]
+
+[dependencies]
+dcp-device = { path = "../crates/dcp-device" }
+dcp-wire = { path = "../crates/dcp-wire" }
+
+[target.'cfg(target_arch = "arm")'.dependencies]
+cortex-m-rt = "0.7"
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+riscv-rt = "0.16"
+riscv = { version = "0.16", features = ["critical-section-single-hart"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false

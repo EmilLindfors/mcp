@@ -1,0 +1,17 @@
+[package]
+name = "dcp-device"
+description = "no_std, allocation-free, sans-IO device runtime for the Device Context Protocol (DCP)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords = ["dcp", "no_std", "embedded", "firmware", "mcp"]
+categories = ["embedded", "no-std"]
+
+[features]
+default = []
+hmac = ["dcp-wire/hmac"]
+
+[dependencies]
+dcp-wire.workspace = true

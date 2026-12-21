@@ -1,0 +1,23 @@
+[package]
+name = "dcp-wire"
+description = "no_std, allocation-free implementation of the Device Context Protocol (DCP) v0.3 wire format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords = ["dcp", "no_std", "embedded", "mcp", "cbor"]
+categories = ["embedded", "no-std", "encoding"]
+
+[features]
+default = []
+# Optional per-frame truncated HMAC-SHA256 (SPEC §7).
+hmac = ["dep:hmac", "dep:sha2"]
+
+[dependencies]
+hmac = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"

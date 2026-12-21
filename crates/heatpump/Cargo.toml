@@ -1,0 +1,28 @@
+[package]
+name = "heatpump"
+description = "A Panasonic heat pump as an MCP device: tools, device-side policy and IR send-and-hope semantics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+# Host-side IR encoding through panasonic-ac (std).
+panasonic = ["dep:panasonic-ac"]
+
+[dependencies]
+mcp-device.workspace = true
+panasonic-ac = { git = "https://github.com/EmilLindfors/panasonic-ac", optional = true, default-features = false }
+
+[dev-dependencies]
+serde_json = "1"
+
+[[example]]
+name = "tools_list"
+
+[[example]]
+name = "ir_frames"
+required-features = ["panasonic"]
