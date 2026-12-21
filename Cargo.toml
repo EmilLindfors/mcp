@@ -7,9 +7,11 @@ members = [
     "crates/heatpump",
     "crates/rgb-light",
     "crates/mcp-host",
+    "crates/mcp-serial",
+    "crates/mcp-gateway",
 ]
 # legacy/ is the original tokio-based mcp_rs crate, kept for reference.
-exclude = ["legacy", "footprint"]
+exclude = ["legacy", "footprint", "firmware"]
 
 [workspace.package]
 version = "0.1.0"

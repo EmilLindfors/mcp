@@ -244,8 +244,14 @@ In this repository (all `no_std`, no heap):
   2025-11-25), including the confirmation round-trip.
 - `heatpump`: an IR heat pump (mock IR), exercising `outcome: unknown`,
   commanded-state reporting, leases and compressor protection.
-- `dcp-wire`, `dcp-device`: DCP v0.3, conformance-tested, as the starting
-  point for Layer B.
+- `mcp-serial`, `mcp-gateway`: Layer B. MCP tool calls carried in DCP v0.3
+  frames (6-byte header, CBOR body, COBS + CRC), with a tool-table digest
+  checked at connect time, events, and a gateway that reports a silent
+  device as outcome `unknown` for actuations. Security for shared buses
+  (counter + AEAD or OSCORE) is not implemented yet; the current binding
+  assumes a point-to-point link such as USB.
+- `firmware/esp32c6-light`: the light on an ESP32-C6 (WS2812 + BH1750).
+- `dcp-wire`, `dcp-device`: DCP v0.3, conformance-tested.
 
 ## Open questions
 

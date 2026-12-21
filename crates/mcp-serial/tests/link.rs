@@ -1,0 +1,270 @@
+//! Device link round trips with the simulated light.
+
+use dcp_wire::cobs::Deframer;
+use mcp_device::desc::table_digest;
+use mcp_device::device::CallMeta;
+use mcp_device::validate::ArgValue::{self, Int, Number};
+use mcp_serial::DeviceLink;
+use mcp_serial::host::{self, Incoming};
+use rgb_light::sim::{Fault, Room, SimLed, SimSensor, room};
+use rgb_light::{RgbLight, SET_LIGHT, STROBE, TOOLS};
+
+const N: usize = 1024;
+
+struct Rig {
+    world: Room,
+    light: RgbLight<SimLed, SimSensor>,
+    link: DeviceLink<N>,
+    host_rx: Deframer<2048>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let (world, led, sensor) = room();
+        let mut light = RgbLight::new(led, sensor);
+        light.calibrate(&mut || {}).unwrap();
+        Rig {
+            world,
+            light,
+            link: DeviceLink::new(),
+            host_rx: Deframer::new(),
+        }
+    }
+
+    /// Send wire bytes to the device; return everything it answered.
+    fn send(&mut self, wire: &[u8], now: u64) -> Vec<Incoming> {
+        let mut out = vec![0u8; DeviceLink::<N>::OUT_LEN];
+        let mut got = vec![];
+        for &b in wire {
+            if let Some(n) = self.link.push(&mut self.light, b, now, &mut out) {
+                got.extend(self.receive(&out[..n]));
+            }
+        }
+        got
+    }
+
+    fn poll(&mut self, from: u64, to: u64) -> Vec<Incoming> {
+        let mut out = vec![0u8; DeviceLink::<N>::OUT_LEN];
+        let mut got = vec![];
+        for t in (from..=to).step_by(10) {
+            if let Some(n) = self.link.poll(&mut self.light, t, &mut out) {
+                got.extend(self.receive(&out[..n]));
+            }
+        }
+        got
+    }
+
+    fn receive(&mut self, bytes: &[u8]) -> Vec<Incoming> {
+        let mut v = vec![];
+        for &b in bytes {
+            if let Some(f) = self.host_rx.push(b) {
+                v.push(host::decode(f.unwrap()).unwrap());
+            }
+        }
+        v
+    }
+}
+
+fn args(a: &[(&'static str, ArgValue<'static>)]) -> Vec<(&'static str, ArgValue<'static>)> {
+    a.to_vec()
+}
+
+#[test]
+fn discover_reports_matching_digest() {
+    let mut r = Rig::new();
+    let got = r.send(&host::discover(1), 0);
+    assert_eq!(
+        got,
+        [Incoming::Discover {
+            seq: 1,
+            name: "rgb-light".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            digest: table_digest(TOOLS)
+        }]
+    );
+}
+
+#[test]
+fn call_reply_and_structured_content() {
+    let mut r = Rig::new();
+    let wire = host::call(
+        7,
+        &SET_LIGHT,
+        args(&[("brightness", Int(60)), ("hue", Number(200.0))]),
+        &CallMeta::default(),
+    )
+    .unwrap();
+    let got = r.send(&wire, 1_000);
+    let Incoming::Reply { seq, outcome, json } = &got[0] else {
+        panic!("{got:?}")
+    };
+    assert_eq!((*seq, outcome.as_str()), (7, "applied"));
+    let s: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(s["verification"], "pending");
+    assert_ne!(r.world.borrow().led, rgb_light::Rgb::OFF);
+    // Verification later moves to verified (silently).
+    assert!(r.poll(1_000, 1_500).is_empty());
+}
+
+#[test]
+fn errors_carry_code_param_and_retry() {
+    let mut r = Rig::new();
+    let got = r.send(
+        &host::call(
+            1,
+            &SET_LIGHT,
+            args(&[("brightness", Int(150))]),
+            &CallMeta::default(),
+        )
+        .unwrap(),
+        0,
+    );
+    assert_eq!(
+        got,
+        [Incoming::Error {
+            seq: 1,
+            status: 2,
+            code: "range".into(),
+            param: Some("brightness".into()),
+            retry_ms: None
+        }]
+    );
+
+    r.send(
+        &host::call(
+            2,
+            &SET_LIGHT,
+            args(&[("brightness", Int(10))]),
+            &CallMeta::default(),
+        )
+        .unwrap(),
+        1_000,
+    );
+    let got = r.send(
+        &host::call(
+            3,
+            &SET_LIGHT,
+            args(&[("brightness", Int(20))]),
+            &CallMeta::default(),
+        )
+        .unwrap(),
+        1_030,
+    );
+    assert_eq!(
+        got,
+        [Incoming::Error {
+            seq: 3,
+            status: 3,
+            code: "deferred".into(),
+            param: None,
+            retry_ms: Some(70)
+        }]
+    );
+
+    let strobe = args(&[("rate_hz", Number(5.0)), ("count", Int(2))]);
+    let got = r.send(
+        &host::call(4, &STROBE, strobe.clone(), &CallMeta::default()).unwrap(),
+        2_000,
+    );
+    assert!(
+        matches!(&got[0], Incoming::Error { status: 5, code, .. } if code == "needs_confirmation")
+    );
+    let confirmed = CallMeta {
+        confirmed: true,
+        ..Default::default()
+    };
+    let got = r.send(&host::call(5, &STROBE, strobe, &confirmed).unwrap(), 2_000);
+    assert!(matches!(&got[0], Incoming::Reply { outcome, .. } if outcome == "applied"));
+}
+
+#[test]
+fn dry_run_and_idempotency_over_the_wire() {
+    let mut r = Rig::new();
+    let writes = r.world.borrow().writes;
+    let dry = CallMeta {
+        dry_run: true,
+        ..Default::default()
+    };
+    let got = r.send(
+        &host::call(
+            1,
+            &SET_LIGHT,
+            args(&[("brightness", Int(30)), ("kelvin", Int(3000))]),
+            &dry,
+        )
+        .unwrap(),
+        0,
+    );
+    let Incoming::Reply { json, .. } = &got[0] else {
+        panic!()
+    };
+    assert!(json.contains("\"dry_run\":true"));
+    assert_eq!(r.world.borrow().writes, writes);
+
+    let idem = CallMeta {
+        idempotency_key: Some(42),
+        ..Default::default()
+    };
+    let call = host::call(
+        2,
+        &SET_LIGHT,
+        args(&[("brightness", Int(30)), ("hue", Int(10))]),
+        &idem,
+    )
+    .unwrap();
+    r.send(&call, 0);
+    let w = r.world.borrow().writes;
+    let got = r.send(&call, 20);
+    assert!(
+        matches!(&got[0], Incoming::Reply { .. }),
+        "replayed, not deferred"
+    );
+    assert_eq!(r.world.borrow().writes, w);
+}
+
+#[test]
+fn events_are_framed() {
+    let mut r = Rig::new();
+    r.world.borrow_mut().fault = Fault::Unplugged;
+    r.send(
+        &host::call(
+            1,
+            &SET_LIGHT,
+            args(&[("brightness", Int(100))]),
+            &CallMeta::default(),
+        )
+        .unwrap(),
+        0,
+    );
+    let ev = r.poll(0, 600);
+    assert_eq!(ev.len(), 1);
+    let Incoming::Event { name, json } = &ev[0] else {
+        panic!()
+    };
+    assert_eq!(name, "mismatch");
+    assert!(json.contains("\"verification\":\"mismatch\""));
+}
+
+#[test]
+fn unknown_tool_and_garbage() {
+    let mut r = Rig::new();
+    let mut fake = SET_LIGHT;
+    fake.name = "self_destruct";
+    let got = r.send(
+        &host::call(9, &fake, args(&[]), &CallMeta::default()).unwrap(),
+        0,
+    );
+    assert!(matches!(&got[0], Incoming::Error { status: 4, .. }));
+    // Line noise and frames with a bad CRC are dropped without an answer.
+    assert!(
+        r.send(&[0x13, 0x37, 0x00, 0x01, 0x02, 0x03, 0x00], 0)
+            .is_empty()
+    );
+    // Noise without a delimiter right before a request doesn't corrupt it.
+    let mut wire = b"ESP-ROM:esp32c6 boot".to_vec();
+    wire.extend(host::discover(10));
+    assert!(matches!(
+        r.send(&wire, 0)[..],
+        [Incoming::Discover { seq: 10, .. }]
+    ));
+}

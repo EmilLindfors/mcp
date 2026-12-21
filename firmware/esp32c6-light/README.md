@@ -1,0 +1,66 @@
+# ESP32-C6 RGB light
+
+Firmware that runs the `rgb-light` device on an ESP32-C6 and speaks the
+`mcp-serial` binary binding over the chip's built-in USB port. `mcp-gateway`
+on your computer turns it into an MCP server for Claude Code or any other
+MCP client.
+
+```
+Claude ──MCP (stdio)── mcp-gateway ──USB: DCP frames── ESP32-C6 ── WS2812 LED
+                                                              └──── BH1750 (I2C)
+```
+
+Status: compiles against esp-hal 1.2.3, but **not yet run on hardware**.
+The protocol, policy and verification logic are tested on the host with the
+same crates and a simulated LED and sensor.
+
+## Hardware
+
+| Part | Connection |
+|---|---|
+| Onboard RGB LED (WS2812-type) | GPIO8 on ESP32-C6-DevKitC-1 and DevKitM-1. Check your board |
+| BH1750 light sensor (optional) | VCC → 3V3, GND → GND, SDA → GPIO6, SCL → GPIO7, ADDR → GND or unconnected |
+
+Point the sensor at the LED and shield it from room light if you can (a
+short paper tube works). Without the sensor everything works, but results
+stay `unverified` and external changes aren't detected.
+
+Use the USB port that's connected to the chip's **native USB**. On the
+DevKitC-1 that's the one labelled `USB`, not `UART`. Pins are set in
+`src/main.rs`.
+
+## Flash
+
+```sh
+rustup target add riscv32imac-unknown-none-elf
+cargo install espflash --locked        # espflash 4.x
+cd firmware/esp32c6-light
+cargo run --release                    # builds and flashes
+```
+
+On boot the LED flashes white briefly while it calibrates the sensor
+(ambient, then full white).
+
+## Connect to Claude Code
+
+```sh
+cargo build --release -p mcp-gateway   # from the repository root
+claude mcp add esp32-light -- "$PWD/target/release/mcp-gateway" --port /dev/ttyACM0
+```
+
+On macOS the port is `/dev/cu.usbmodem…` (`ls /dev/cu.usbmodem*`). Close
+any serial monitor first; only one program can hold the port.
+
+The gateway asks the device for its tool-table digest on start and refuses
+to run if the firmware was built from a different tool description.
+
+## Things to check on first run
+
+- **Colours swapped?** Change `color_order::Rgb` to `color_order::Grb` in
+  `src/main.rs`.
+- **Board resets when the gateway starts?** Some hosts toggle DTR/RTS on
+  open, which resets the C6 through its USB-Serial-JTAG. The gateway opens
+  the port with DTR off; if it still happens, start the gateway, wait a
+  second, and retry.
+- **Always `mismatch` with the sensor fitted?** Room light changes between
+  calibration and use. Shield the sensor or recalibrate by resetting the board.

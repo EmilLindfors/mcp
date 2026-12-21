@@ -1,0 +1,20 @@
+[package]
+name = "mcp-gateway"
+description = "Serve a device on a serial link (mcp-serial binding) as an MCP server over stdio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dcp-wire.workspace = true
+mcp-device.workspace = true
+mcp-serial = { path = "../mcp-serial", features = ["host"] }
+mcp-host = { path = "../mcp-host" }
+rgb-light = { path = "../rgb-light" }
+serialport = { version = "4", default-features = false }
+
+[dev-dependencies]
+rgb-light = { path = "../rgb-light", features = ["sim"] }
+serde_json = "1"

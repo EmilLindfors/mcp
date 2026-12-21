@@ -204,3 +204,59 @@ pub const fn find_collision(tools: &[Tool]) -> Option<(usize, usize)> {
     }
     None
 }
+
+/// Digest of a tool table: names, ids, safety classes and parameter
+/// constraints. A gateway compares it with the device's to detect firmware
+/// built from a different description (drift) before forwarding any call.
+pub fn table_digest(tools: &[Tool]) -> u64 {
+    let mut h = Fnv::new();
+    for t in tools {
+        h.bytes(t.name.as_bytes());
+        h.bytes(&t.id().to_be_bytes());
+        h.bytes(t.safety.as_str().as_bytes());
+        h.bytes(&[t.idempotent as u8, t.dry_run as u8]);
+        for p in t.params {
+            h.bytes(p.name.as_bytes());
+            h.bytes(&[p.required as u8]);
+            match p.kind {
+                ParamKind::Number { min, max, unit } => {
+                    h.bytes(b"n");
+                    h.bytes(&min.to_bits().to_be_bytes());
+                    h.bytes(&max.to_bits().to_be_bytes());
+                    h.bytes(unit.code().as_bytes());
+                }
+                ParamKind::Integer { min, max, unit } => {
+                    h.bytes(b"i");
+                    h.bytes(&min.to_be_bytes());
+                    h.bytes(&max.to_be_bytes());
+                    h.bytes(unit.map_or("", |u| u.code()).as_bytes());
+                }
+                ParamKind::Enum(vs) => {
+                    h.bytes(b"e");
+                    for v in vs {
+                        h.bytes(v.as_bytes());
+                        h.bytes(&[0]);
+                    }
+                }
+                ParamKind::Bool => h.bytes(b"b"),
+            }
+        }
+        h.bytes(&[0xff]);
+    }
+    h.0
+}
+
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 ^= x as u64;
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}

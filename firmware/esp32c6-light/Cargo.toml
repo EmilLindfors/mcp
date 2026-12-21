@@ -1,0 +1,29 @@
+[package]
+name = "esp32c6-light"
+description = "ESP32-C6 firmware: RGB light with light-sensor read-back, speaking the mcp-serial binding over USB"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+esp-hal = { version = "~1.2", features = ["esp32c6", "unstable"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32c6"] }
+esp-hal-smartled = { version = "0.18", features = ["esp32c6"] }
+smart-leds = "0.4"
+embedded-hal = "1"
+nb = "1"
+rgb-light = { path = "../../crates/rgb-light" }
+mcp-serial = { path = "../../crates/mcp-serial" }
+mcp-device = { path = "../../crates/mcp-device" }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = 2
+panic = "abort"
+
+[profile.dev]
+opt-level = "s"
+panic = "abort"
