@@ -65,6 +65,13 @@ light. The driver reports `applied` and the read-back reports `mismatch`.
 python3 interop/device_stdio.py
 ```
 
+Run the SDK compatibility harness after the same simulator build. It uses
+`rmcp` 3.16.0 to exercise both MCP `2026-07-28` and `2025-11-25` over stdio.
+
+```sh
+cargo run --manifest-path interop/rmcp/Cargo.toml
+```
+
 On real hardware, see [`firmware/esp32c6-light`](firmware/esp32c6-light/README.md).
 
 Fault injection for the simulator: `RGB_SIM_FAULT=unplugged|dead_green|sensor_dead|driver_error`,

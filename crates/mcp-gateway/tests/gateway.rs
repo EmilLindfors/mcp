@@ -183,6 +183,7 @@ fn a_silent_device_means_outcome_unknown_for_actions() {
 fn meta(elicitation: bool) -> Value {
     json!({
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "gateway-test", "version": "1"},
         "io.modelcontextprotocol/clientCapabilities": if elicitation { json!({"elicitation": {}}) } else { json!({}) },
     })
 }

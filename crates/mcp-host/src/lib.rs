@@ -43,6 +43,7 @@ pub const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 pub const STATE_URI: &str = "device://local/state";
 
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 const CONFIRM_KEY: &str = "confirm";
@@ -114,15 +115,17 @@ impl<D: Device> Host<D> {
         let params = msg.get("params").cloned().unwrap_or(json!({}));
         let r = match method {
             "initialize" => Ok(self.initialize(&params)),
-            "server/discover" => self.era(&params).map(|_| self.discover()),
-            "ping" => Ok(json!({})),
-            "resources/list" => self.era(&params).map(|era| self.resources_list(&era)),
+            "server/discover" => self.era(&params, true).map(|_| self.discover()),
+            "ping" => self.era(&params, false).map(|_| json!({})),
+            "resources/list" => self
+                .era(&params, false)
+                .map(|era| self.resources_list(&era)),
             "resources/read" => self
-                .era(&params)
+                .era(&params, false)
                 .and_then(|era| self.resources_read(&params, &era, now_ms)),
-            "tools/list" => self.era(&params).map(|era| self.tools_list(&era)),
+            "tools/list" => self.era(&params, false).map(|era| self.tools_list(&era)),
             "tools/call" => self
-                .era(&params)
+                .era(&params, false)
                 .and_then(|era| self.tools_call(&params, &era, now_ms)),
             _ => Err(rpc_error(
                 -32601,
@@ -136,30 +139,65 @@ impl<D: Device> Host<D> {
         })
     }
 
-    fn era(&self, params: &Value) -> Result<Era, Value> {
-        let meta = params.get("_meta");
-        match meta
-            .and_then(|m| m.get(META_VERSION))
-            .and_then(Value::as_str)
-        {
-            Some(MODERN) => {
-                let caps = meta.and_then(|m| m.get(META_CAPS));
-                Ok(Era::Modern {
-                    elicitation: caps.and_then(|c| c.get("elicitation")).is_some(),
-                })
-            }
-            Some(other) => {
-                let mut supported = vec![MODERN];
-                supported.extend_from_slice(LEGACY);
-                Err(rpc_error(
-                    -32022,
-                    "Unsupported protocol version".into(),
-                    Some(json!({"supported": supported, "requested": other})),
-                ))
-            }
-            // No per-request version: a legacy client (initialized or lenient).
-            None => Ok(Era::Legacy),
+    fn era(&self, params: &Value, discovery: bool) -> Result<Era, Value> {
+        let invalid = |field| {
+            rpc_error(
+                -32602,
+                format!("Missing or malformed request field: {field}"),
+                None,
+            )
+        };
+        let meta = match params.get("_meta") {
+            Some(Value::Object(m)) => Some(m),
+            Some(_) => return Err(invalid("_meta")),
+            None => None,
+        };
+        let version = match meta.and_then(|m| m.get(META_VERSION)) {
+            Some(Value::String(version)) => Some(version.as_str()),
+            Some(_) => return Err(invalid(META_VERSION)),
+            None if discovery => return Err(invalid(META_VERSION)),
+            None => None,
+        };
+        if let Some(other) = version.filter(|v| *v != MODERN && !LEGACY.contains(v)) {
+            let mut supported = vec![MODERN];
+            supported.extend_from_slice(LEGACY);
+            return Err(rpc_error(
+                -32022,
+                "Unsupported protocol version".into(),
+                Some(json!({"supported": supported, "requested": other})),
+            ));
         }
+        let modern = version == Some(MODERN);
+        if modern || discovery {
+            let info = meta.and_then(|m| m.get(META_CLIENT));
+            if !["name", "version"].iter().all(|field| {
+                info.and_then(|i| i.get(field))
+                    .is_some_and(Value::is_string)
+            }) {
+                return Err(invalid(META_CLIENT));
+            }
+            let caps = meta
+                .and_then(|m| m.get(META_CAPS))
+                .and_then(Value::as_object)
+                .ok_or_else(|| invalid(META_CAPS))?;
+            if modern {
+                let elicitation = match caps.get("elicitation") {
+                    None => false,
+                    Some(Value::Object(m)) => {
+                        for mode in ["form", "url"] {
+                            if m.get(mode).is_some_and(|v| !v.is_object()) {
+                                return Err(invalid(META_CAPS));
+                            }
+                        }
+                        // An empty elicitation declaration signals form support.
+                        m.contains_key("form") || !m.contains_key("url")
+                    }
+                    Some(_) => return Err(invalid(META_CAPS)),
+                };
+                return Ok(Era::Modern { elicitation });
+            }
+        }
+        Ok(Era::Legacy)
     }
 
     fn initialize(&mut self, params: &Value) -> Value {
@@ -241,11 +279,11 @@ impl<D: Device> Host<D> {
             .state_tool()
             .filter(|_| uri == STATE_URI)
             .ok_or_else(|| {
-                rpc_error(
-                    -32002,
-                    "Resource not found".into(),
-                    Some(json!({"uri":uri})),
-                )
+                let code = match era {
+                    Era::Modern { .. } => -32602,
+                    Era::Legacy => -32002,
+                };
+                rpc_error(code, "Resource not found".into(), Some(json!({"uri":uri})))
             })?;
         let mut text = String::new();
         let meta = CallMeta {

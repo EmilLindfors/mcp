@@ -43,6 +43,9 @@ sends version and capabilities in request metadata, discovers the server
 with `server/discover` and can receive `input_required`. Older clients use
 `initialize`. Both paths reach the same typed call and the same device guard.
 A future revision should be implementable by changing this mapping alone.
+A request that declares the stateless version carries a protocol version,
+client identity and client capabilities. The host rejects malformed context
+before calling a device. Form confirmation requires form support.
 
 An MCP session and physical state have different lifetimes. Lease deadlines,
 sensor observations and recent command keys live on the device. Disconnecting
@@ -266,7 +269,9 @@ as opaque and scoped to the connected server. The reference host maps
 `device://local/state` only to a parameterless, read-only `read_state` tool.
 
 The host MUST fetch state on each read and report a read failure if the
-device is unavailable. The modern response uses `ttlMs: 0`. A fresh
+device is unavailable. The modern response uses `ttlMs: 0`. A URI that the
+server does not serve returns JSON-RPC `-32602` in 2026-07-28 and `-32002`
+in the legacy profile. A fresh
 snapshot can still contain an older observation. Report its source and
 age, including the age of sensor evidence separately from the age of the
 command. The reference light uses `source`, `age_s`, `measured_lux` and
@@ -308,6 +313,15 @@ Run [the stdio example](../../interop/device_stdio.py) from the workspace.
 ```sh
 cargo build -p rgb-light --features sim --example sim_stdio
 python3 interop/device_stdio.py
+```
+
+The standalone Rust harness uses `rmcp` 3.16.0 over the simulator's stdio
+transport. It exercises both protocol lifecycles, preserves preview and
+outcome metadata, reads a mismatch, completes modern form confirmation,
+and checks the missing-resource error in each version.
+
+```sh
+cargo run --manifest-path interop/rmcp/Cargo.toml
 ```
 
 | Case | Expected observation |
@@ -380,9 +394,8 @@ gateway and simulator use `std`.
 
 ## Next steps
 
-1. Run the same read-back scenario against an independent client and a
-   second device implementation. Record whether each client preserves
-   metadata and validates preview results against the output schema.
+1. Repeat the read-back scenario on a second device implementation and with
+   a client that validates preview results against the output schema.
 2. Report findings 1–3 to the DCP maintainer; finding 1 privately, as their
    SECURITY.md asks.
 3. Validate on hardware with the RGB light with a BH1750 or photoresistor on an

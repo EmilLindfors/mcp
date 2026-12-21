@@ -449,3 +449,55 @@ fn confirmation_is_single_use_and_bound_to_call_controls() {
     assert_eq!(r["result"]["resultType"], "input_required");
     assert_eq!(world.borrow().writes, writes);
 }
+
+#[test]
+fn modern_requests_validate_context_before_calling_hardware() {
+    let (world, mut h) = host();
+    let writes = world.borrow().writes;
+    let version = "io.modelcontextprotocol/protocolVersion";
+    let info = "io.modelcontextprotocol/clientInfo";
+    let caps = "io.modelcontextprotocol/clientCapabilities";
+    for (field, invalid) in [
+        (version, json!(42)),
+        (info, json!({"name":"test"})),
+        (caps, json!(null)),
+    ] {
+        let mut metadata = modern_meta(false);
+        metadata[field] = invalid;
+        let params = call_params("set_light", json!({"brightness":100}), metadata);
+        let r = h.handle(&req(1, "tools/call", params), 0).unwrap();
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+    }
+    let r = h.handle(&req(2, "server/discover", json!({})), 0).unwrap();
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let mut metadata = modern_meta(false);
+    metadata[version] = json!("1900-01-01");
+    let r = h
+        .handle(&req(3, "ping", json!({"_meta":metadata})), 0)
+        .unwrap();
+    assert_eq!(r["error"]["code"], -32022, "{r}");
+    assert_eq!(world.borrow().writes, writes);
+}
+
+#[test]
+fn url_only_elicitation_cannot_approve_a_form() {
+    let (world, mut h) = host();
+    let writes = world.borrow().writes;
+    let first = h.handle(&strobe(1, 6.0, json!({})), 0).unwrap();
+    let mut retry = strobe(
+        2,
+        6.0,
+        json!({
+            "requestState":first["result"]["requestState"],
+            "inputResponses":{"confirm":{"action":"accept","content":{"approve":true}}}
+        }),
+    );
+    retry["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+        json!({"elicitation":{"url":{}}});
+    let r = h.handle(&retry, 10).unwrap();
+    assert_eq!(
+        r["result"]["_meta"][EXTENSION_ID]["reason"], "needs_confirmation",
+        "{r}"
+    );
+    assert_eq!(world.borrow().writes, writes);
+}
