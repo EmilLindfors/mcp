@@ -106,6 +106,8 @@ impl<D: Device> Host<D> {
     }
 
     /// Handle one JSON-RPC message. Returns the response, or `None` for notifications.
+    /// Callers decoding JSON must reject duplicate object keys before
+    /// constructing the value, as [`serve_stdio`] does.
     pub fn handle(&mut self, msg: &Value, now_ms: u64) -> Option<Value> {
         let id = msg.get("id").cloned()?;
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
