@@ -1,0 +1,266 @@
+//! Full chain in one process: MCP JSON → mcp-host → gateway → binary frames →
+//! device link → simulated light. The fake serial port runs the device side.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+use std::rc::Rc;
+use std::time::Duration;
+
+use mcp_device::device::{CallError, CallMeta, Device};
+use mcp_device::validate::ArgValue::Int;
+use mcp_device::{EXTENSION_ID, Outcome};
+use mcp_gateway::{GatewayError, SerialDevice};
+use mcp_host::Host;
+use mcp_serial::DeviceLink;
+use rgb_light::sim::{Fault, Room, SimLed, SimSensor, room};
+use rgb_light::{RgbLight, TOOLS};
+use serde_json::{Value, json};
+
+const N: usize = 1024;
+
+struct FakePort {
+    light: RgbLight<SimLed, SimSensor>,
+    link: DeviceLink<N>,
+    out: VecDeque<u8>,
+    clock: Rc<Cell<u64>>,
+    mute: Rc<Cell<bool>>,
+}
+
+impl Write for FakePort {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut out = vec![0u8; DeviceLink::<N>::OUT_LEN];
+        for &b in buf {
+            if let Some(n) = self
+                .link
+                .push(&mut self.light, b, self.clock.get(), &mut out)
+            {
+                if !self.mute.get() {
+                    self.out.extend(&out[..n]);
+                }
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for FakePort {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Every read lets 10 ms of device time pass.
+        self.clock.set(self.clock.get() + 10);
+        let mut ev = vec![0u8; DeviceLink::<N>::OUT_LEN];
+        if let Some(n) = self.link.poll(&mut self.light, self.clock.get(), &mut ev) {
+            self.out.extend(&ev[..n]);
+        }
+        if self.out.is_empty() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let n = buf.len().min(self.out.len());
+        for (i, b) in self.out.drain(..n).enumerate() {
+            buf[i] = b;
+        }
+        Ok(n)
+    }
+}
+
+struct Rig {
+    world: Room,
+    clock: Rc<Cell<u64>>,
+    mute: Rc<Cell<bool>>,
+}
+
+fn port() -> (Rig, FakePort) {
+    let (world, led, sensor) = room();
+    let mut light = RgbLight::new(led, sensor);
+    light.calibrate(&mut || {}).unwrap();
+    let clock = Rc::new(Cell::new(0));
+    let mute = Rc::new(Cell::new(false));
+    let rig = Rig {
+        world,
+        clock: clock.clone(),
+        mute: mute.clone(),
+    };
+    (
+        rig,
+        FakePort {
+            light,
+            link: DeviceLink::new(),
+            out: VecDeque::new(),
+            clock,
+            mute,
+        },
+    )
+}
+
+fn connect() -> (Rig, SerialDevice<FakePort>) {
+    let (rig, p) = port();
+    (
+        rig,
+        SerialDevice::connect(p, TOOLS, Duration::from_millis(200)).expect("connects"),
+    )
+}
+
+#[test]
+fn connect_checks_the_tool_digest() {
+    let (_, p) = port();
+    static ONLY_SET: [mcp_device::Tool; 1] = [rgb_light::SET_LIGHT];
+    match SerialDevice::connect(p, &ONLY_SET, Duration::from_millis(200)) {
+        Err(GatewayError::Drift { .. }) => {}
+        other => panic!("expected drift, got {:?}", other.err()),
+    }
+    let (_, d) = connect();
+    assert_eq!(d.info().0, "rgb-light");
+}
+
+#[test]
+fn calls_are_forwarded_with_outcome_and_state() {
+    let (rig, mut d) = connect();
+    let mut out = String::new();
+    let o = d
+        .call(
+            "set_light",
+            &mut [("brightness", Int(40)), ("kelvin", Int(2700))].into_iter(),
+            CallMeta::default(),
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(o, Outcome::Applied);
+    let s: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(s["verification"], "pending");
+    assert!(rig.world.borrow().led.r > 0);
+
+    let mut out = String::new();
+    let e = d
+        .call(
+            "set_light",
+            &mut [("brightness", Int(400))].into_iter(),
+            CallMeta::default(),
+            &mut out,
+        )
+        .unwrap_err();
+    assert_eq!(
+        e,
+        CallError::Invalid(mcp_device::Reject::Range("brightness"))
+    );
+}
+
+#[test]
+fn a_silent_device_means_outcome_unknown_for_actions() {
+    let (rig, mut d) = connect();
+    rig.mute.set(true);
+    let mut out = String::new();
+    let o = d
+        .call(
+            "set_light",
+            &mut [("brightness", Int(70))].into_iter(),
+            CallMeta::default(),
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(o, Outcome::Unknown);
+    assert!(out.contains("may or may not"));
+    assert!(
+        rig.world.borrow().led.r > 0,
+        "it did act; the gateway just didn't hear back"
+    );
+
+    let mut out = String::new();
+    let e = d
+        .call(
+            "read_state",
+            &mut std::iter::empty(),
+            CallMeta::default(),
+            &mut out,
+        )
+        .unwrap_err();
+    assert_eq!(e, CallError::Transmit, "a lost read is just a failure");
+}
+
+fn meta(elicitation: bool) -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": if elicitation { json!({"elicitation": {}}) } else { json!({}) },
+    })
+}
+
+fn tools_call(id: u64, name: &str, args: Value, extra: Value) -> Value {
+    let mut params = json!({"name": name, "arguments": args, "_meta": meta(true)});
+    for (k, v) in extra.as_object().unwrap() {
+        params[k] = v.clone();
+    }
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params})
+}
+
+#[test]
+fn mcp_end_to_end_with_confirmation_and_events() {
+    let (rig, d) = connect();
+    let mut h = Host::with_secret(d, [1; 32]);
+
+    let r = h
+        .handle(
+            &tools_call(
+                1,
+                "set_light",
+                json!({"brightness": 100, "hue": 120}),
+                json!({}),
+            ),
+            0,
+        )
+        .unwrap();
+    assert_eq!(r["result"]["_meta"][EXTENSION_ID]["outcome"], "applied");
+
+    // Confirmation is obtained at the MCP edge and forwarded to the device.
+    let first = h
+        .handle(
+            &tools_call(2, "strobe", json!({"rate_hz": 5, "count": 2}), json!({})),
+            0,
+        )
+        .unwrap();
+    assert_eq!(first["result"]["resultType"], "input_required");
+    let state = first["result"]["requestState"].clone();
+    let accept = json!({"confirm": {"action": "accept", "content": {"approve": true}}});
+    let r = h
+        .handle(
+            &tools_call(
+                3,
+                "strobe",
+                json!({"rate_hz": 5, "count": 2}),
+                json!({"inputResponses": accept, "requestState": state}),
+            ),
+            100,
+        )
+        .unwrap();
+    assert_eq!(r["result"]["structuredContent"]["effect"], "strobe");
+
+    // Unplug the strip; the device's verification event surfaces through the gateway.
+    rig.world.borrow_mut().fault = Fault::Unplugged;
+    rig.clock.set(rig.clock.get() + 5_000); // let the strobe finish and the rate limit pass
+    let r = h
+        .handle(
+            &tools_call(
+                4,
+                "set_light",
+                json!({"brightness": 80, "kelvin": 4000}),
+                json!({}),
+            ),
+            0,
+        )
+        .unwrap();
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let mut events = vec![];
+    for t in 0..200 {
+        if let Some((name, payload)) = h.poll(t * 10) {
+            events.push((name, payload));
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|(n, p)| *n == "mismatch" && p["state"]["verification"] == "mismatch"),
+        "{events:?}"
+    );
+}

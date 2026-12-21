@@ -1,191 +1,45 @@
-# mcp.rs
+# mcp (rework)
 
-A Rust implementation of the Model Context Protocol (MCP), providing a standardized way for AI models to access external context and resources.
+A minimal Rust MCP stack for devices: `no_std`, no heap, sans-IO. It's meant
+for microcontrollers (ESP32, RP2040) and small hosts (a Raspberry Pi gateway).
 
-## Quickstart 
+The original tokio-based `mcp_rs` crate is kept unchanged in [`legacy/`](legacy/).
 
-### Client
-```
-# List resources
-cargo run --bin client list-resources
+## Crates
 
-# Read a specific file
-cargo run --bin client read-resource -u "file:///path/to/file"
+| Crate | Purpose |
+|---|---|
+| [`mcp-device`](crates/mcp-device) | Physical-world semantics for MCP tools: static tool descriptors, strict validation, a device-side guard (leases, idempotency, rate limits, confirmation), outcome/provenance types, and MCP 2026-07-28 `tools/list` JSON generation |
+| [`rgb-light`](crates/rgb-light) | Test device: a dimmable RGB light with a light sensor for read-back. Verification (`pending` → `verified`/`mismatch`), external-change detection, a hazardous `strobe` tool, dry-run, leases, fades. Includes a room simulator (`sim` feature) |
+| [`mcp-host`](crates/mcp-host) | Serves any `Device` over MCP stdio. Dual-era: 2026-07-28 (stateless, `server/discover`, confirmation via `input_required` with an HMAC-bound `requestState`) and 2025-11-25 (`initialize`) |
+| [`mcp-serial`](crates/mcp-serial) | Binary binding of MCP tool calls over DCP v0.3 framing (COBS + CRC + CBOR), for devices on serial links: no JSON on the device, tool-table digest for drift detection |
+| [`mcp-gateway`](crates/mcp-gateway) | Serves a serial-attached device as an MCP server on stdio; a silent device yields outcome `unknown` for actions |
+| [`firmware/esp32c6-light`](firmware/esp32c6-light) | ESP32-C6 firmware: onboard WS2812 + optional BH1750 over USB-Serial-JTAG (compiles; not yet run on hardware) |
+| [`heatpump`](crates/heatpump) | Earlier example device (IR heat pump); exercises outcome `unknown`, leases and compressor protection with a mock IR sink |
+| [`dcp-wire`](crates/dcp-wire) | Device Context Protocol v0.3 wire format; passes the upstream conformance suite |
+| [`dcp-device`](crates/dcp-device) | Sans-IO DCP device runtime; interoperates with the Python reference Bridge |
 
-# Use a prompt
-cargo run --bin client get-prompt -n "code_review" -a '{"code": "fn main() {}", "language": "rust"}'
+See [`crates/README-dcp.md`](crates/README-dcp.md) for DCP measurements and
+findings, and [`docs/proposals/0001-device-extension.md`](docs/proposals/0001-device-extension.md)
+for the device extension proposal.
 
-# Call a tool
-cargo run --bin client -- --server "http://127.0.0.1:3000" call-tool --name "file_system" --args '{\"operation\": \"read_file\", \"path\": \"Config.toml\"}'
+## Try it
 
-# Set log level
-cargo run --bin client set-log-level -l "debug"
-
-# Use SSE transport
-cargo run --bin client -t sse -s http://localhost:3000 list-resources
-```
-
-### Server
-```
-# Run with test config
-cargo run --bin server -- --config "../servers/test.json"
-```
-
-## Overview
-
-mcp.rs is a high-performance, type-safe Rust implementation of the Model Context Protocol, designed to enable seamless communication between AI applications and their integrations. It provides a robust foundation for building MCP servers that can expose various types of resources (files, data, APIs) to AI models.
-
-## Features
-
-- **Multiple Transport Types**:
-  - Standard Input/Output (stdio) transport for CLI tools
-  - HTTP with Server-Sent Events (SSE) for web integrations
-  - Extensible transport system for custom implementations
-
-- **Resource Management**:
-  - File system resource provider
-  - Resource templating support
-  - Real-time resource updates
-  - Resource subscription capabilities
-
-- **Flexible Configuration**:
-  - YAML/JSON configuration files
-  - Environment variable overrides
-  - Command-line arguments
-  - Sensible defaults
-
-- **Security**:
-  - Built-in access controls
-  - Path traversal protection
-  - Rate limiting
-  - CORS support
-
-## Installation
-
-Add mcp.rs to your project's `Cargo.toml`:
-
-```toml
-[dependencies]
-mcp = "0.1.0"
+```sh
+cargo test --workspace --all-features
+cargo run -p heatpump --example tools_list
 ```
 
-## Quick Start
+Run the simulated light as an MCP server and connect a client to it, for
+example Claude Code:
 
-1. Create a basic MCP server:
-
-```rust
-use mcp::{McpServer, ServerConfig};
-
-#[tokio::main]
-async fn main() -> Result<(), mcp::error::McpError> {
-    // Create server with default configuration
-    let server = McpServer::new(ServerConfig::default());
-    
-    // Run the server
-    server.run().await
-}
+```sh
+cargo build -p rgb-light --features sim --example sim_stdio
+claude mcp add rgb-light -- "$PWD/target/debug/examples/sim_stdio"
 ```
 
-2. Configure via command line:
+On real hardware, see [`firmware/esp32c6-light`](firmware/esp32c6-light/README.md).
 
-```bash
-# Run with stdio transport
-mcp-server -t stdio
-
-# Run with SSE transport on port 3000
-mcp-server -t sse -p 3000
-
-# Enable debug logging
-mcp-server -l debug
-```
-
-3. Or use a configuration file:
-
-```yaml
-server:
-  name: "my-mcp-server"
-  version: "1.0.0"
-  transport: sse
-  port: 3000
-
-resources:
-  root_path: "./resources"
-  allowed_schemes:
-    - file
-  max_file_size: 10485760
-
-security:
-  enable_auth: false
-  allowed_origins:
-    - "*"
-
-logging:
-  level: "info"
-  format: "pretty"
-```
-
-## Architecture
-
-mcp.rs follows a modular architecture:
-
-- **Transport Layer**: Handles communication between clients and servers
-- **Protocol Layer**: Implements the MCP message format and routing
-- **Resource Layer**: Manages access to external resources
-- **Configuration**: Handles server settings and capabilities
-
-## Configuration Options
-
-| Option | Description | Default |
-|--------|-------------|---------|
-| `transport` | Transport type (stdio, sse) | stdio |
-| `port` | Server port for network transports | 3000 |
-| `log_level` | Logging level | info |
-| `resource_root` | Root directory for resources | ./resources |
-
-## API Reference
-
-For detailed API documentation, run:
-```bash
-cargo doc --open
-```
-
-## Examples (TODO)
-
-Check out the `/examples` directory for:
-- Basic server implementation
-- Custom resource provider
-- Configuration examples
-- Integration patterns
-
-## Contributing
-
-Contributions are welcome! Please read our [Contributing Guidelines](CONTRIBUTING.md) before submitting pull requests.
-
-### Development Requirements
-
-- Rust 1.70 or higher
-- Cargo
-- Optional: Docker for containerized testing
-
-### Running Tests
-
-```bash
-# Run all tests
-cargo test
-
-# Run with logging
-RUST_LOG=debug cargo test
-```
-
-## License
-
-This project is licensed under the [MIT License](LICENSE).
-
-## Acknowledgments
-
-This implementation is based on the Model Context Protocol specification and inspired by the reference implementation.
-
-## Contact
-
-- Issue Tracker: [GitHub Issues](https://github.com/EmilLindfors/mcp/issues)
-- Source Code: [GitHub Repository](https://github.com/EmilLindfors/mcp)
+Fault injection for the simulator: `RGB_SIM_FAULT=unplugged|dead_green|sensor_dead|driver_error`,
+`RGB_SIM_SWITCH_OFF_AFTER_S=60` (a wall switch cuts power after 60 s),
+`RGB_SIM_AMBIENT_LUX=40`. Device events are logged to stderr.

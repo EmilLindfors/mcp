@@ -1,0 +1,21 @@
+[package]
+name = "mcp-device"
+description = "Physical-world semantics for MCP devices: units, safety classes, leases, idempotency, rate limits and strict argument validation (no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords = ["mcp", "no_std", "embedded", "iot", "safety"]
+categories = ["embedded", "no-std"]
+
+[features]
+default = []
+# Map DCP/CBOR values into tool arguments.
+dcp = ["dep:dcp-wire"]
+
+[dependencies]
+dcp-wire = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json = "1"

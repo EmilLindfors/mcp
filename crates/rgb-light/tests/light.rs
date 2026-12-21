@@ -1,0 +1,417 @@
+use mcp_device::device::{CallError, CallMeta, Device};
+use mcp_device::guard::Decision;
+use mcp_device::validate::ArgValue::{self, Int, Number, Str};
+use mcp_device::validate::Reject;
+use mcp_device::{Outcome, Source};
+use rgb_light::sim::{Fault, Room, SimLed, SimSensor, room};
+use rgb_light::*;
+use serde_json::Value;
+
+type Light = RgbLight<SimLed, SimSensor>;
+
+fn setup() -> (Room, Light) {
+    let (world, led, sensor) = room();
+    let mut light = RgbLight::new(led, sensor);
+    light.calibrate(&mut || {}).expect("calibrated");
+    (world, light)
+}
+
+fn call(
+    l: &mut Light,
+    tool: &str,
+    args: &[(&'static str, ArgValue<'static>)],
+    meta: CallMeta,
+) -> Result<(Outcome, Value), CallError> {
+    let mut out = String::new();
+    let o = l.call(tool, &mut args.iter().copied(), meta, &mut out)?;
+    Ok((o, serde_json::from_str(&out).expect("valid JSON")))
+}
+
+fn at(t: u64) -> CallMeta {
+    CallMeta {
+        now_ms: t,
+        ..Default::default()
+    }
+}
+
+/// Poll every 10 ms up to `until`, collecting event names.
+fn run(l: &mut Light, from: u64, until: u64) -> Vec<&'static str> {
+    let mut events = vec![];
+    let mut t = from;
+    while t <= until {
+        let mut s = String::new();
+        if let Some(e) = l.poll(t, &mut s) {
+            serde_json::from_str::<Value>(&s).expect("event JSON");
+            events.push(e);
+        }
+        t += 10;
+    }
+    events
+}
+
+#[test]
+fn set_light_is_applied_then_verified_by_the_sensor() {
+    let (world, mut l) = setup();
+    let (o, s) = call(
+        &mut l,
+        "set_light",
+        &[("brightness", Int(60)), ("hue", Int(240))],
+        at(0),
+    )
+    .unwrap();
+    assert_eq!(
+        o,
+        Outcome::Applied,
+        "drove our own output; not yet verified"
+    );
+    assert_eq!(s["verification"], "pending");
+    assert_eq!(world.borrow().led, Rgb { r: 0, g: 0, b: 153 });
+
+    assert!(run(&mut l, 0, SETTLE_MS + 10).is_empty());
+    assert_eq!(l.verification(), Verification::Verified);
+    let (_, s) = call(&mut l, "read_state", &[], at(300)).unwrap();
+    assert_eq!(s["outcome"], "verified");
+    assert!(s["measured_lux"].as_f64().unwrap() > 40.0);
+}
+
+#[test]
+fn unplugged_strip_is_a_mismatch() {
+    let (world, mut l) = setup();
+    world.borrow_mut().fault = Fault::Unplugged;
+    call(
+        &mut l,
+        "set_light",
+        &[("brightness", Int(100)), ("kelvin", Int(4000))],
+        at(0),
+    )
+    .unwrap();
+    assert_eq!(run(&mut l, 0, 500), ["mismatch"]);
+    let (_, s) = call(&mut l, "read_state", &[], at(600)).unwrap();
+    assert_eq!(s["verification"], "mismatch");
+    assert_eq!(s["outcome"], "mismatch");
+    assert!(s["expected_lux"].as_f64().unwrap() > s["mismatch_lux"].as_f64().unwrap() + 100.0);
+}
+
+#[test]
+fn dead_green_channel_is_caught_on_green_but_not_on_red() {
+    let (world, mut l) = setup();
+    world.borrow_mut().fault = Fault::DeadGreen;
+    call(
+        &mut l,
+        "set_light",
+        &[("brightness", Int(100)), ("hue", Int(0))],
+        at(0),
+    )
+    .unwrap();
+    assert!(run(&mut l, 0, 500).is_empty(), "pure red doesn't use green");
+    call(
+        &mut l,
+        "set_light",
+        &[("brightness", Int(100)), ("hue", Int(120))],
+        at(1_000),
+    )
+    .unwrap();
+    assert_eq!(run(&mut l, 1_000, 1_500), ["mismatch"]);
+}
+
+#[test]
+fn no_sensor_means_unverified_not_verified() {
+    let (world, led, sensor) = room();
+    world.borrow_mut().fault = Fault::SensorDead;
+    let mut l = RgbLight::new(led, sensor);
+    assert!(l.calibrate(&mut || {}).is_none());
+    let (o, s) = call(&mut l, "set_light", &[("brightness", Int(50))], at(0)).unwrap();
+    assert_eq!(o, Outcome::Applied);
+    assert_eq!(s["verification"], "unverified");
+    run(&mut l, 0, 2_000);
+    assert_eq!(l.verification(), Verification::Unverified);
+}
+
+#[test]
+fn wall_switch_turns_state_into_measured_off() {
+    let (world, mut l) = setup();
+    call(
+        &mut l,
+        "set_light",
+        &[("brightness", Int(80)), ("kelvin", Int(2700))],
+        at(0),
+    )
+    .unwrap();
+    assert!(run(&mut l, 0, 1_000).is_empty());
+    world.borrow_mut().powered = false;
+    let events = run(&mut l, 1_010, 4_000);
+    assert_eq!(events, ["external_change"]);
+    let st = l.state();
+    assert!(!st.value.on);
+    assert_eq!(st.source, Source::Measured);
+}
+
+#[test]
+fn strict_arguments_and_conflicts() {
+    let (world, mut l) = setup();
+    let e = |r: Result<(Outcome, Value), CallError>| r.unwrap_err();
+    assert_eq!(
+        e(call(
+            &mut l,
+            "set_light",
+            &[("brightness", Number(f64::NAN))],
+            at(0)
+        )),
+        CallError::Invalid(Reject::NotFinite("brightness"))
+    );
+    assert_eq!(
+        e(call(
+            &mut l,
+            "set_light",
+            &[("brightness", Int(101))],
+            at(0)
+        )),
+        CallError::Invalid(Reject::Range("brightness"))
+    );
+    assert_eq!(
+        e(call(
+            &mut l,
+            "set_light",
+            &[
+                ("brightness", Int(50)),
+                ("hue", Int(10)),
+                ("kelvin", Int(3000))
+            ],
+            at(0)
+        )),
+        CallError::Invalid(Reject::Conflict("kelvin"))
+    );
+    assert_eq!(
+        e(call(
+            &mut l,
+            "set_light",
+            &[("brightness", Int(50)), ("saturation", Int(10))],
+            at(0)
+        )),
+        CallError::Invalid(Reject::Conflict("saturation"))
+    );
+    assert_eq!(
+        e(call(
+            &mut l,
+            "set_light",
+            &[("brightness", Int(50)), ("kelvin", Number(2700.5))],
+            at(0)
+        )),
+        CallError::Invalid(Reject::NotIntegral("kelvin"))
+    );
+    assert_eq!(
+        e(call(
+            &mut l,
+            "blink",
+            &[("rate_hz", Int(5)), ("count", Int(3))],
+            at(0)
+        )),
+        CallError::Invalid(Reject::Range("rate_hz")),
+        "blink stops at 3 Hz"
+    );
+    assert_eq!(world.borrow().writes, 3, "only calibration touched the LED");
+}
+
+#[test]
+fn strobe_needs_confirmation_blink_does_not() {
+    let (world, mut l) = setup();
+    let args = [("rate_hz", Number(8.0)), ("count", Int(5))];
+    assert_eq!(
+        call(&mut l, "strobe", &args, at(0)).unwrap_err(),
+        CallError::Policy(Decision::NeedsConfirmation)
+    );
+    let writes = world.borrow().writes;
+    run(&mut l, 0, 1_000);
+    assert_eq!(
+        world.borrow().writes,
+        writes,
+        "no flashing without confirmation"
+    );
+
+    let confirmed = CallMeta {
+        now_ms: 1_000,
+        confirmed: true,
+        ..Default::default()
+    };
+    call(&mut l, "strobe", &args, confirmed).unwrap();
+    // 5 flashes at 8 Hz = 10 toggles, 62 ms apart.
+    let events = run(&mut l, 1_000, 2_000);
+    assert_eq!(events, ["effect_done"]);
+    assert_eq!(
+        world.borrow().led,
+        Rgb::OFF,
+        "back to the previous (off) state"
+    );
+
+    assert!(
+        call(
+            &mut l,
+            "blink",
+            &[("rate_hz", Int(2)), ("count", Int(2))],
+            at(3_000)
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn blink_returns_to_previous_setting_and_reverifies() {
+    let (world, mut l) = setup();
+    call(
+        &mut l,
+        "set_light",
+        &[("brightness", Int(40)), ("kelvin", Int(3000))],
+        at(0),
+    )
+    .unwrap();
+    run(&mut l, 0, 500);
+    let before = world.borrow().led;
+    call(
+        &mut l,
+        "blink",
+        &[("rate_hz", Int(2)), ("count", Int(3))],
+        at(1_000),
+    )
+    .unwrap();
+    let events = run(&mut l, 1_000, 5_000);
+    assert_eq!(events, ["effect_done"]);
+    assert_eq!(world.borrow().led, before);
+    assert_eq!(l.verification(), Verification::Verified);
+}
+
+#[test]
+fn temporary_setting_is_restored_by_the_device() {
+    let (world, mut l) = setup();
+    call(
+        &mut l,
+        "set_light",
+        &[("brightness", Int(30)), ("kelvin", Int(2700))],
+        at(0),
+    )
+    .unwrap();
+    let warm = world.borrow().led;
+    let (_, s) = call(
+        &mut l,
+        "set_light",
+        &[
+            ("brightness", Int(100)),
+            ("kelvin", Int(6500)),
+            ("for_min", Int(10)),
+        ],
+        at(1_000),
+    )
+    .unwrap();
+    assert_eq!(s["lease_s"], 600);
+    let events = run(&mut l, 1_000, 1_000 + 10 * 60_000 + 500);
+    assert!(events.contains(&"lease_expired"), "{events:?}");
+    assert_eq!(world.borrow().led, warm);
+}
+
+#[test]
+fn fade_reaches_target_then_verifies() {
+    let (world, mut l) = setup();
+    call(
+        &mut l,
+        "set_light",
+        &[
+            ("brightness", Int(100)),
+            ("hue", Int(0)),
+            ("fade_ms", Int(1_000)),
+        ],
+        at(0),
+    )
+    .unwrap();
+    run(&mut l, 0, 500);
+    let mid = world.borrow().led.r;
+    assert!(mid > 80 && mid < 180, "halfway: {mid}");
+    assert_eq!(
+        l.verification(),
+        Verification::Pending {
+            at_ms: 1_000 + SETTLE_MS
+        }
+    );
+    run(&mut l, 510, 1_400);
+    assert_eq!(world.borrow().led, Rgb { r: 255, g: 0, b: 0 });
+    assert_eq!(l.verification(), Verification::Verified);
+}
+
+#[test]
+fn dry_run_predicts_without_touching_the_led() {
+    let (world, mut l) = setup();
+    let writes = world.borrow().writes;
+    let meta = CallMeta {
+        now_ms: 0,
+        dry_run: true,
+        ..Default::default()
+    };
+    let (_, s) = call(
+        &mut l,
+        "set_light",
+        &[("brightness", Int(50)), ("hue", Int(120))],
+        meta,
+    )
+    .unwrap();
+    assert_eq!(s["dry_run"], true);
+    assert_eq!(s["admitted"], true);
+    assert_eq!(s["rgb"], serde_json::json!([0, 128, 0]));
+    assert!(s["expected_lux"].as_f64().unwrap() > 40.0);
+    assert_eq!(world.borrow().writes, writes);
+    assert_eq!(
+        call(
+            &mut l,
+            "blink",
+            &[("rate_hz", Int(1)), ("count", Int(1))],
+            meta
+        )
+        .unwrap_err(),
+        CallError::DryRunUnsupported
+    );
+}
+
+#[test]
+fn driver_failure_is_reported_and_state_kept() {
+    let (world, mut l) = setup();
+    world.borrow_mut().fault = Fault::DriverError;
+    assert_eq!(
+        call(&mut l, "set_light", &[("brightness", Int(70))], at(0)).unwrap_err(),
+        CallError::Transmit
+    );
+    assert!(!l.state().value.on);
+}
+
+#[test]
+fn off_cancels_effects_and_temporary_settings() {
+    let (world, mut l) = setup();
+    call(
+        &mut l,
+        "set_light",
+        &[("brightness", Int(100)), ("for_min", Int(5))],
+        at(0),
+    )
+    .unwrap();
+    call(
+        &mut l,
+        "blink",
+        &[("rate_hz", Int(1)), ("count", Int(10))],
+        at(500),
+    )
+    .unwrap();
+    call(&mut l, "off", &[], at(700)).unwrap();
+    let events = run(&mut l, 700, 6 * 60_000);
+    assert!(
+        !events.contains(&"lease_expired") && !events.contains(&"effect_done"),
+        "{events:?}"
+    );
+    assert_eq!(world.borrow().led, Rgb::OFF);
+    let _ = Str("unused");
+}
+
+#[test]
+fn rate_limit_on_rapid_set_light() {
+    let (_, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(10))], at(0)).unwrap();
+    assert_eq!(
+        call(&mut l, "set_light", &[("brightness", Int(20))], at(50)).unwrap_err(),
+        CallError::Policy(Decision::Deferred { retry_after_ms: 50 })
+    );
+}

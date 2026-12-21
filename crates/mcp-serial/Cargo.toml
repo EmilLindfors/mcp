@@ -1,0 +1,25 @@
+[package]
+name = "mcp-serial"
+description = "Binary binding of MCP tool calls over DCP framing (COBS + CRC + CBOR), for devices on serial links (no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Host-side codec (std).
+host = []
+
+[dependencies]
+dcp-wire.workspace = true
+mcp-device = { workspace = true, features = ["dcp"] }
+
+[dev-dependencies]
+rgb-light = { path = "../rgb-light", features = ["sim"] }
+serde_json = "1"
+
+[[test]]
+name = "link"
+required-features = ["host"]

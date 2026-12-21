@@ -1,0 +1,896 @@
+//! # rgb-light
+//!
+//! A dimmable RGB light as an MCP device, with a light sensor beside it for
+//! read-back. It's the test device for the parts of the device extension
+//! the heat pump couldn't exercise:
+//!
+//! - **Verification.** After a change settles, the device reads the sensor
+//!   and compares it with what the LED should produce. The result moves from
+//!   `pending` to `verified` or `mismatch` (dead channel, unplugged strip).
+//! - **External changes.** While idle the device keeps checking. If the room
+//!   goes dark while the light should be on (a wall switch, a power cut), the
+//!   reported state switches from *commanded* to *measured*.
+//! - **A hazardous tool.** `strobe` (3.5–10 Hz) can trigger photosensitive
+//!   seizures, so every call needs human confirmation. `blink` (≤ 3 Hz) doesn't.
+//!   Splitting by tool keeps the safety class static.
+//! - **Dry-run**, **leases** (`for_min` restores the previous state on the
+//!   device), **conflicting arguments** (hue *or* colour temperature) and
+//!   **fades**.
+//!
+//! Everything is sans-IO: the device owns an [`Led`] and a [`LightSensor`]
+//! and is driven by [`mcp_device::Device::call`] and `poll`. With the `sim`
+//! feature, [`sim`] provides a simulated LED and sensor sharing one room.
+#![cfg_attr(not(feature = "sim"), no_std)]
+#![forbid(unsafe_code)]
+
+pub mod color;
+#[cfg(feature = "sim")]
+pub mod sim;
+
+use core::fmt::{self, Write};
+
+pub use color::Rgb;
+use mcp_device::desc::{Field, LeaseSpec, Param, ParamKind, SafetyClass, Tool, find};
+use mcp_device::device::{CallError, CallMeta, Device};
+use mcp_device::guard::{Decision, Guard, Request};
+use mcp_device::units::{DEGREE, HERTZ, KELVIN, MILLISECOND, MINUTE, PERCENT, SECOND};
+use mcp_device::validate::{ArgValue, Args, Reject, validate};
+use mcp_device::{Observed, Outcome, Source};
+
+/// The LED driver failed; nothing changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverError;
+
+/// An RGB output (PWM channels, a WS2812 pixel, a strip).
+pub trait Led {
+    /// Drive the given colour.
+    fn write(&mut self, rgb: Rgb) -> Result<(), DriverError>;
+}
+
+/// A light sensor near the LED (photoresistor, BH1750, …).
+pub trait LightSensor {
+    /// Current illuminance in lux, or `None` if the sensor didn't answer.
+    fn read_lux(&mut self) -> Option<f64>;
+}
+
+/// Colour of the light.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Color {
+    /// Hue in degrees and saturation `0..=1`.
+    Hue {
+        /// Hue, 0–360°.
+        hue: f64,
+        /// Saturation, 0–1.
+        saturation: f64,
+    },
+    /// White at a colour temperature.
+    Kelvin(u16),
+}
+
+/// What the light is set to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightState {
+    /// On or off.
+    pub on: bool,
+    /// Brightness, 0–100 %.
+    pub brightness: f64,
+    /// Colour.
+    pub color: Color,
+}
+
+impl LightState {
+    /// Off, warm white at full brightness when turned on.
+    pub const OFF: LightState = LightState {
+        on: false,
+        brightness: 100.0,
+        color: Color::Kelvin(2700),
+    };
+
+    /// The LED output this state corresponds to.
+    pub fn rgb(&self) -> Rgb {
+        if !self.on {
+            return Rgb::OFF;
+        }
+        let base = match self.color {
+            Color::Hue { hue, saturation } => color::hsv(hue, saturation, 1.0),
+            Color::Kelvin(k) => color::kelvin(k),
+        };
+        base.scale(self.brightness / 100.0)
+    }
+}
+
+/// Result of comparing the sensor with the expected output.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Verification {
+    /// No sensor, no calibration, or an effect is running.
+    Unverified,
+    /// Waiting for the output to settle before reading.
+    Pending {
+        /// When to read.
+        at_ms: u64,
+    },
+    /// The reading matched.
+    Verified,
+    /// The reading did not match.
+    Mismatch {
+        /// Expected illuminance.
+        expected_lux: f64,
+        /// Measured illuminance.
+        measured_lux: f64,
+    },
+}
+
+impl Verification {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Verification::Unverified => "unverified",
+            Verification::Pending { .. } => "pending",
+            Verification::Verified => "verified",
+            Verification::Mismatch { .. } => "mismatch",
+        }
+    }
+}
+
+/// Sensor calibration: ambient light and the sensor's response to full white.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Calibration {
+    /// Illuminance with the LED off.
+    pub ambient_lux: f64,
+    /// Extra illuminance the LED adds at full white.
+    pub gain_lux: f64,
+}
+
+impl Calibration {
+    /// Expected reading for an output colour.
+    pub fn expected(&self, rgb: Rgb) -> f64 {
+        self.ambient_lux + self.gain_lux * rgb.luminance()
+    }
+
+    fn tolerance(&self, rgb: Rgb) -> f64 {
+        (self.gain_lux * rgb.luminance() * 0.25).max(5.0)
+    }
+}
+
+/// Time for the LED and sensor to settle before verifying (a BH1750 in
+/// high-resolution mode integrates for about 120 ms).
+pub const SETTLE_MS: u64 = 200;
+/// How often the idle light checks for external changes.
+pub const MONITOR_MS: u64 = 1_000;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Fade {
+    from: Rgb,
+    to: Rgb,
+    start_ms: u64,
+    dur_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Effect {
+    name: &'static str,
+    color: Rgb,
+    half_period_ms: u64,
+    toggles_left: u32,
+    next_ms: u64,
+    lit: bool,
+}
+
+const SET_LIGHT_PARAMS: &[Param] = &[
+    Param {
+        name: "brightness",
+        description: "Brightness; 0 turns the light off",
+        kind: ParamKind::Number {
+            min: 0.0,
+            max: 100.0,
+            unit: PERCENT,
+        },
+        required: true,
+    },
+    Param {
+        name: "hue",
+        description: "Colour hue (0 red, 120 green, 240 blue). Don't combine with kelvin",
+        kind: ParamKind::Number {
+            min: 0.0,
+            max: 360.0,
+            unit: DEGREE,
+        },
+        required: false,
+    },
+    Param {
+        name: "saturation",
+        description: "Colour saturation (default 100); only with hue",
+        kind: ParamKind::Number {
+            min: 0.0,
+            max: 100.0,
+            unit: PERCENT,
+        },
+        required: false,
+    },
+    Param {
+        name: "kelvin",
+        description: "White colour temperature. Don't combine with hue",
+        kind: ParamKind::Integer {
+            min: 2200,
+            max: 6500,
+            unit: Some(KELVIN),
+        },
+        required: false,
+    },
+    Param {
+        name: "fade_ms",
+        description: "Transition time (default 0)",
+        kind: ParamKind::Integer {
+            min: 0,
+            max: 10_000,
+            unit: Some(MILLISECOND),
+        },
+        required: false,
+    },
+    Param {
+        name: "for_min",
+        description: "Only for this long, then restore the previous setting",
+        kind: ParamKind::Integer {
+            min: 1,
+            max: 240,
+            unit: Some(MINUTE),
+        },
+        required: false,
+    },
+];
+
+const STATE_FIELDS: &[Field] = &[
+    Field {
+        name: "on",
+        description: "Whether the light is on",
+        kind: ParamKind::Bool,
+    },
+    Field {
+        name: "brightness",
+        description: "Brightness",
+        kind: ParamKind::Number {
+            min: 0.0,
+            max: 100.0,
+            unit: PERCENT,
+        },
+    },
+    Field {
+        name: "source",
+        description: "Whether on/brightness are what was commanded or what the sensor measured",
+        kind: ParamKind::Enum(&["commanded", "measured"]),
+    },
+    Field {
+        name: "verification",
+        description: "Sensor check of the current setting",
+        kind: ParamKind::Enum(&["unverified", "pending", "verified", "mismatch"]),
+    },
+    Field {
+        name: "age_s",
+        description: "Seconds since the state was set or measured",
+        kind: ParamKind::Integer {
+            min: 0,
+            max: i64::MAX,
+            unit: Some(SECOND),
+        },
+    },
+    Field {
+        name: "lease_s",
+        description: "Seconds left before the previous setting is restored (0 if none)",
+        kind: ParamKind::Integer {
+            min: 0,
+            max: i64::MAX,
+            unit: Some(SECOND),
+        },
+    },
+];
+
+/// `set_light`.
+pub const SET_LIGHT: Tool = Tool {
+    name: "set_light",
+    title: "Set the light",
+    description: "Set brightness and colour, either as a hue or as a white colour temperature. \
+                  The device checks the result with a light sensor shortly after; read_state \
+                  shows whether it was verified. Use for_min for a temporary change.",
+    params: SET_LIGHT_PARAMS,
+    output: STATE_FIELDS,
+    safety: SafetyClass::Adjust,
+    idempotent: true,
+    dry_run: true,
+    lease: Some(LeaseSpec {
+        max_ms: 240 * 60_000,
+        default_ms: None,
+        required: false,
+    }),
+    min_interval_ms: 100,
+};
+
+/// `blink`: up to 3 flashes per second.
+pub const BLINK: Tool = Tool {
+    name: "blink",
+    title: "Blink the light",
+    description: "Blink the current colour (white if off) a number of times, at up to 3 Hz, then return to the current setting.",
+    params: &[
+        Param {
+            name: "rate_hz",
+            description: "Flashes per second",
+            kind: ParamKind::Number {
+                min: 0.2,
+                max: 3.0,
+                unit: HERTZ,
+            },
+            required: true,
+        },
+        Param {
+            name: "count",
+            description: "Number of flashes",
+            kind: ParamKind::Integer {
+                min: 1,
+                max: 20,
+                unit: None,
+            },
+            required: true,
+        },
+    ],
+    output: STATE_FIELDS,
+    safety: SafetyClass::Adjust,
+    idempotent: false,
+    dry_run: false,
+    lease: None,
+    min_interval_ms: 0,
+};
+
+/// `strobe`: more than 3 flashes per second. Hazardous.
+pub const STROBE: Tool = Tool {
+    name: "strobe",
+    title: "Strobe the light",
+    description: "Flash faster than 3 Hz. Fast flashing can trigger seizures in people with \
+                  photosensitive epilepsy, so a person must confirm every call.",
+    params: &[
+        Param {
+            name: "rate_hz",
+            description: "Flashes per second",
+            kind: ParamKind::Number {
+                min: 3.5,
+                max: 10.0,
+                unit: HERTZ,
+            },
+            required: true,
+        },
+        Param {
+            name: "count",
+            description: "Number of flashes",
+            kind: ParamKind::Integer {
+                min: 1,
+                max: 50,
+                unit: None,
+            },
+            required: true,
+        },
+    ],
+    output: STATE_FIELDS,
+    safety: SafetyClass::Hazardous,
+    idempotent: false,
+    dry_run: false,
+    lease: None,
+    min_interval_ms: 10_000,
+};
+
+/// `off`: always allowed.
+pub const OFF: Tool = Tool {
+    name: "off",
+    title: "Turn the light off",
+    description: "Turn the light off and stop any effect or temporary setting.",
+    params: &[],
+    output: STATE_FIELDS,
+    safety: SafetyClass::Adjust,
+    idempotent: true,
+    dry_run: false,
+    lease: None,
+    min_interval_ms: 0,
+};
+
+/// `read_state`.
+pub const READ_STATE: Tool = Tool {
+    output: STATE_FIELDS,
+    ..Tool::observe(
+        "read_state",
+        "Read the light",
+        "Current setting, whether the light sensor confirmed it, the latest sensor reading, \
+         and whether the state was commanded or measured (e.g. after a wall switch).",
+    )
+};
+
+/// All tools, in stable order.
+pub const TOOLS: &[Tool] = &[SET_LIGHT, BLINK, STROBE, OFF, READ_STATE];
+
+/// The light device.
+pub struct RgbLight<L, S> {
+    led: L,
+    sensor: S,
+    guard: Guard<8, 8>,
+    state: Observed<LightState>,
+    output: Rgb,
+    last_outcome: Outcome,
+    verification: Verification,
+    measured: Option<Observed<f64>>,
+    cal: Option<Calibration>,
+    fade: Option<Fade>,
+    effect: Option<Effect>,
+    restore: Option<LightState>,
+    dark_reads: u8,
+    next_check_ms: u64,
+}
+
+impl<L: Led, S: LightSensor> RgbLight<L, S> {
+    /// A light assumed off, uncalibrated.
+    pub fn new(led: L, sensor: S) -> Self {
+        RgbLight {
+            led,
+            sensor,
+            guard: Guard::new(),
+            state: Observed {
+                value: LightState::OFF,
+                at_ms: 0,
+                source: Source::Commanded,
+            },
+            output: Rgb::OFF,
+            last_outcome: Outcome::Applied,
+            verification: Verification::Unverified,
+            measured: None,
+            cal: None,
+            fade: None,
+            effect: None,
+            restore: None,
+            dark_reads: 0,
+            next_check_ms: 0,
+        }
+    }
+
+    /// Measure ambient light (LED off) and the sensor's response to full
+    /// white. `settle` is called after each LED change to wait for the
+    /// sensor (no-op in simulation). Returns `None` if the sensor doesn't
+    /// answer or barely sees the LED; verification then stays `unverified`.
+    pub fn calibrate(&mut self, settle: &mut dyn FnMut()) -> Option<Calibration> {
+        let restore = self.output;
+        let _ = self.led.write(Rgb::OFF);
+        settle();
+        let ambient = self.sensor.read_lux();
+        let _ = self.led.write(Rgb::WHITE);
+        settle();
+        let white = self.sensor.read_lux();
+        let _ = self.led.write(restore);
+        settle();
+        let (ambient, white) = (ambient?, white?);
+        let gain = white - ambient;
+        self.cal = (gain >= 10.0).then_some(Calibration {
+            ambient_lux: ambient,
+            gain_lux: gain,
+        });
+        self.cal
+    }
+
+    /// The current state.
+    pub fn state(&self) -> Observed<LightState> {
+        self.state
+    }
+
+    /// The current verification status.
+    pub fn verification(&self) -> Verification {
+        self.verification
+    }
+
+    /// The colour currently being driven.
+    pub fn output(&self) -> Rgb {
+        self.output
+    }
+
+    fn drive(&mut self, rgb: Rgb) -> Result<(), DriverError> {
+        self.led.write(rgb)?;
+        self.output = rgb;
+        Ok(())
+    }
+
+    fn apply(&mut self, next: LightState, fade_ms: u64, now: u64) -> Outcome {
+        let to = next.rgb();
+        self.effect = None;
+        let r = if fade_ms > 0 {
+            self.fade = Some(Fade {
+                from: self.output,
+                to,
+                start_ms: now,
+                dur_ms: fade_ms,
+            });
+            Ok(())
+        } else {
+            self.fade = None;
+            self.drive(to)
+        };
+        if r.is_err() {
+            self.last_outcome = Outcome::Failed;
+            return Outcome::Failed;
+        }
+        self.state = Observed {
+            value: next,
+            at_ms: now,
+            source: Source::Commanded,
+        };
+        self.dark_reads = 0;
+        self.verification = match self.cal {
+            Some(_) => Verification::Pending {
+                at_ms: now + fade_ms + SETTLE_MS,
+            },
+            None => Verification::Unverified,
+        };
+        // The device drove its own output; the sensor may upgrade this later.
+        self.last_outcome = Outcome::Applied;
+        Outcome::Applied
+    }
+
+    fn requested_state(&self, args: &Args<'_>) -> Result<LightState, Reject> {
+        let has_hue = args.has("hue");
+        if has_hue && args.has("kelvin") {
+            return Err(Reject::Conflict("kelvin"));
+        }
+        if args.has("saturation") && !has_hue {
+            return Err(Reject::Conflict("saturation"));
+        }
+        let brightness = args.number("brightness").unwrap_or(100.0);
+        let color = if has_hue {
+            Color::Hue {
+                hue: args.number("hue").unwrap_or(0.0),
+                saturation: args.number("saturation").unwrap_or(100.0) / 100.0,
+            }
+        } else if let Some(k) = args.int("kelvin") {
+            Color::Kelvin(k as u16)
+        } else {
+            self.state.value.color
+        };
+        Ok(LightState {
+            on: brightness > 0.0,
+            brightness: if brightness > 0.0 {
+                brightness
+            } else {
+                self.state.value.brightness
+            },
+            color,
+        })
+    }
+
+    fn start_effect(&mut self, name: &'static str, args: &Args<'_>, now: u64) -> Outcome {
+        let rate = args.number("rate_hz").unwrap_or(1.0);
+        let count = args.int("count").unwrap_or(1) as u32;
+        let color = if self.state.value.on {
+            self.state.value.rgb()
+        } else {
+            Rgb::WHITE
+        };
+        self.fade = None;
+        self.effect = Some(Effect {
+            name,
+            color,
+            half_period_ms: ((500.0 / rate) as u64).max(1),
+            toggles_left: count * 2,
+            next_ms: now,
+            lit: self.output != Rgb::OFF,
+        });
+        self.verification = Verification::Unverified;
+        self.last_outcome = Outcome::Applied;
+        Outcome::Applied
+    }
+
+    /// Write the `structuredContent` for the current state.
+    pub fn write_state(&self, now_ms: u64, w: &mut dyn Write) -> fmt::Result {
+        let s = self.state.value;
+        write!(w, "{{\"on\":{},\"brightness\":{}", s.on, s.brightness)?;
+        match s.color {
+            Color::Hue { hue, saturation } => write!(
+                w,
+                ",\"color\":{{\"hue\":{},\"saturation\":{}}}",
+                hue,
+                saturation * 100.0
+            )?,
+            Color::Kelvin(k) => write!(w, ",\"color\":{{\"kelvin\":{k}}}")?,
+        }
+        let o = self.output;
+        write!(
+            w,
+            ",\"rgb\":[{},{},{}],\"source\":\"{}\",\"outcome\":\"{}\",\"verification\":\"{}\"",
+            o.r,
+            o.g,
+            o.b,
+            self.state.source.as_str(),
+            self.last_outcome.as_str(),
+            self.verification.as_str()
+        )?;
+        if let Verification::Mismatch {
+            expected_lux,
+            measured_lux,
+        } = self.verification
+        {
+            write!(
+                w,
+                ",\"expected_lux\":{expected_lux:.1},\"mismatch_lux\":{measured_lux:.1}"
+            )?;
+        }
+        match self.measured {
+            Some(m) => write!(
+                w,
+                ",\"measured_lux\":{:.1},\"measured_age_s\":{}",
+                m.value,
+                m.age_ms(now_ms) / 1000
+            )?,
+            None => w.write_str(",\"measured_lux\":null")?,
+        }
+        match self.effect {
+            Some(e) => write!(w, ",\"effect\":\"{}\"", e.name)?,
+            None => w.write_str(",\"effect\":null")?,
+        }
+        write!(
+            w,
+            ",\"age_s\":{},\"lease_s\":{}}}",
+            self.state.age_ms(now_ms) / 1000,
+            self.guard.lease_remaining(&SET_LIGHT, now_ms).unwrap_or(0) / 1000
+        )
+    }
+
+    fn dry_run(
+        &self,
+        tool: &Tool,
+        args: &Args<'_>,
+        meta: &CallMeta,
+        w: &mut dyn Write,
+    ) -> Result<Outcome, CallError> {
+        if !tool.dry_run {
+            return Err(CallError::DryRunUnsupported);
+        }
+        let next = self.requested_state(args).map_err(CallError::Invalid)?;
+        let lease_ms = args.int("for_min").map(|m| m as u32 * 60_000);
+        let req = Request {
+            tool,
+            now_ms: meta.now_ms,
+            idempotency_key: None,
+            lease_ms,
+            confirmed: meta.confirmed,
+        };
+        let decision = self.guard.admit(&req);
+        let rgb = next.rgb();
+        let _ = write!(
+            w,
+            "{{\"dry_run\":true,\"admitted\":{},\"would_set\":{{\"on\":{},\"brightness\":{}}},\"rgb\":[{},{},{}]",
+            matches!(decision, Decision::Proceed { .. }),
+            next.on,
+            next.brightness,
+            rgb.r,
+            rgb.g,
+            rgb.b
+        );
+        if let Some(c) = self.cal {
+            let _ = write!(w, ",\"expected_lux\":{:.1}", c.expected(rgb));
+        }
+        let _ = w.write_char('}');
+        Ok(Outcome::Applied)
+    }
+
+    fn verify(&mut self, now: u64, w: &mut dyn Write) -> Option<&'static str> {
+        let cal = self.cal?;
+        let Some(lux) = self.sensor.read_lux() else {
+            self.verification = Verification::Unverified;
+            return None;
+        };
+        self.measured = Some(Observed {
+            value: lux,
+            at_ms: now,
+            source: Source::Measured,
+        });
+        let expected = cal.expected(self.output);
+        if (lux - expected).abs() <= cal.tolerance(self.output) {
+            self.verification = Verification::Verified;
+            self.last_outcome = Outcome::Verified;
+            None
+        } else {
+            self.verification = Verification::Mismatch {
+                expected_lux: expected,
+                measured_lux: lux,
+            };
+            self.last_outcome = Outcome::Mismatch;
+            self.event("mismatch", now, w)
+        }
+    }
+
+    fn monitor(&mut self, now: u64, w: &mut dyn Write) -> Option<&'static str> {
+        let cal = self.cal.as_mut()?;
+        let lux = self.sensor.read_lux()?;
+        self.measured = Some(Observed {
+            value: lux,
+            at_ms: now,
+            source: Source::Measured,
+        });
+        if !self.state.value.on {
+            // Track daylight drift while the LED is dark.
+            cal.ambient_lux = 0.8 * cal.ambient_lux + 0.2 * lux;
+            return None;
+        }
+        let led_part = cal.gain_lux * self.output.luminance();
+        if led_part < 10.0 {
+            return None;
+        }
+        if lux - cal.ambient_lux < 0.3 * led_part {
+            self.dark_reads += 1;
+            if self.dark_reads >= 2 {
+                // Someone else turned it off. Report what we measure, not what we sent.
+                self.dark_reads = 0;
+                self.state = Observed {
+                    value: LightState {
+                        on: false,
+                        ..self.state.value
+                    },
+                    at_ms: now,
+                    source: Source::Measured,
+                };
+                self.verification = Verification::Mismatch {
+                    expected_lux: cal.expected(self.output),
+                    measured_lux: lux,
+                };
+                self.last_outcome = Outcome::Mismatch;
+                self.guard.cancel_lease(&SET_LIGHT);
+                self.restore = None;
+                return self.event("external_change", now, w);
+            }
+        } else {
+            self.dark_reads = 0;
+        }
+        None
+    }
+
+    fn event(&self, name: &'static str, now: u64, w: &mut dyn Write) -> Option<&'static str> {
+        let _ = write!(w, "{{\"event\":\"{name}\",\"state\":");
+        let _ = self.write_state(now, w);
+        let _ = w.write_char('}');
+        Some(name)
+    }
+}
+
+impl<L: Led, S: LightSensor> Device for RgbLight<L, S> {
+    fn tools(&self) -> &'static [Tool] {
+        TOOLS
+    }
+
+    fn info(&self) -> (&'static str, &'static str) {
+        ("rgb-light", env!("CARGO_PKG_VERSION"))
+    }
+
+    fn call<'a>(
+        &mut self,
+        tool: &str,
+        args: &mut dyn Iterator<Item = (&'a str, ArgValue<'a>)>,
+        meta: CallMeta,
+        out: &mut dyn Write,
+    ) -> Result<Outcome, CallError> {
+        let tool = find(TOOLS, tool).ok_or(CallError::UnknownTool)?;
+        let args = validate(tool, args).map_err(CallError::Invalid)?;
+        let now = meta.now_ms;
+
+        if meta.dry_run {
+            return self.dry_run(tool, &args, &meta, out);
+        }
+        if tool.safety.read_only() {
+            let _ = self.write_state(now, out);
+            return Ok(Outcome::Applied);
+        }
+
+        let requested = if tool.name == SET_LIGHT.name {
+            Some(self.requested_state(&args).map_err(CallError::Invalid)?)
+        } else {
+            None
+        };
+        let lease_ms = args.int("for_min").map(|m| m as u32 * 60_000);
+        let req = Request {
+            tool,
+            now_ms: now,
+            idempotency_key: meta.idempotency_key,
+            lease_ms,
+            confirmed: meta.confirmed,
+        };
+        let decision = self.guard.admit(&req);
+        match decision {
+            Decision::Proceed { .. } => {}
+            Decision::Replay(o) => {
+                let _ = self.write_state(now, out);
+                return Ok(o);
+            }
+            other => return Err(CallError::Policy(other)),
+        }
+
+        let previous = self.state.value;
+        let outcome = match tool.name {
+            "set_light" => {
+                let next = requested.unwrap_or(previous);
+                let fade = args.int("fade_ms").unwrap_or(0) as u64;
+                let o = self.apply(next, fade, now);
+                if o != Outcome::Failed {
+                    if lease_ms.is_some() {
+                        self.restore.get_or_insert(previous);
+                    } else {
+                        self.guard.cancel_lease(&SET_LIGHT);
+                        self.restore = None;
+                    }
+                }
+                o
+            }
+            "off" => {
+                self.guard.cancel_lease(&SET_LIGHT);
+                self.restore = None;
+                self.apply(
+                    LightState {
+                        on: false,
+                        ..previous
+                    },
+                    0,
+                    now,
+                )
+            }
+            name => self.start_effect(
+                if name == STROBE.name {
+                    "strobe"
+                } else {
+                    "blink"
+                },
+                &args,
+                now,
+            ),
+        };
+        self.guard.record(&req, decision, outcome);
+        if outcome == Outcome::Failed {
+            return Err(CallError::Transmit);
+        }
+        let _ = self.write_state(now, out);
+        Ok(outcome)
+    }
+
+    fn poll(&mut self, now: u64, w: &mut dyn Write) -> Option<&'static str> {
+        if self.guard.take_expired(now) == Some(SET_LIGHT.id()) {
+            let back = self.restore.take().unwrap_or(LightState::OFF);
+            self.apply(back, 0, now);
+            return self.event("lease_expired", now, w);
+        }
+        if let Some(mut e) = self.effect {
+            if now >= e.next_ms {
+                e.lit = !e.lit;
+                let _ = self.drive(if e.lit { e.color } else { Rgb::OFF });
+                e.toggles_left -= 1;
+                e.next_ms += e.half_period_ms;
+                if e.toggles_left == 0 {
+                    self.effect = None;
+                    let _ = self.drive(self.state.value.rgb());
+                    if self.cal.is_some() {
+                        self.verification = Verification::Pending {
+                            at_ms: now + SETTLE_MS,
+                        };
+                    }
+                    return self.event("effect_done", now, w);
+                }
+                self.effect = Some(e);
+            }
+            return None;
+        }
+        if let Some(f) = self.fade {
+            let t = (now.saturating_sub(f.start_ms)) as f64 / f.dur_ms as f64;
+            let _ = self.drive(f.from.lerp(f.to, t));
+            if t >= 1.0 {
+                self.fade = None;
+            }
+            return None;
+        }
+        if let Verification::Pending { at_ms } = self.verification {
+            if now >= at_ms {
+                self.next_check_ms = now + MONITOR_MS;
+                return self.verify(now, w);
+            }
+            return None;
+        }
+        if now >= self.next_check_ms {
+            self.next_check_ms = now + MONITOR_MS;
+            return self.monitor(now, w);
+        }
+        None
+    }
+}
