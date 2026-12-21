@@ -153,10 +153,11 @@ pub fn tool(w: &mut impl Write, t: &Tool) -> fmt::Result {
     string(w, EXTENSION_ID)?;
     write!(
         w,
-        ":{{\"id\":{},\"safety\":\"{}\",\"requiresConfirmation\":{},\"minIntervalMs\":{}",
+        ":{{\"id\":{},\"safety\":\"{}\",\"requiresConfirmation\":{},\"dryRun\":{},\"minIntervalMs\":{}",
         t.id(),
         t.safety.as_str(),
         t.safety.requires_confirmation(),
+        t.dry_run,
         t.min_interval_ms
     )?;
     if let Some(l) = t.lease {

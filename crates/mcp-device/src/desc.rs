@@ -128,6 +128,8 @@ pub struct Tool {
     pub safety: SafetyClass,
     /// Repeating the same call has no further effect.
     pub idempotent: bool,
+    /// The device can predict the call's result without acting.
+    pub dry_run: bool,
     /// Lease policy, for actuations that must end on their own.
     pub lease: Option<LeaseSpec>,
     /// Minimum time between two applied calls of this tool (0 = no limit).
@@ -149,6 +151,7 @@ impl Tool {
             output: &[],
             safety: SafetyClass::Observe,
             idempotent: true,
+            dry_run: false,
             lease: None,
             min_interval_ms: 0,
         }

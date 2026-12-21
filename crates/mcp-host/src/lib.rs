@@ -1,0 +1,471 @@
+//! # mcp-host
+//!
+//! Serve an [`mcp_device::Device`] over MCP on stdio. Dual-era, as the
+//! 2026-07-28 versioning rules describe:
+//!
+//! - **Modern clients** (2026-07-28): every request carries `_meta` with the
+//!   protocol version and client capabilities. `server/discover` is
+//!   implemented, unsupported versions get `UnsupportedProtocolVersionError`
+//!   (-32022), results carry `resultType`, and hazardous tools ask for human
+//!   confirmation with an `input_required` result (multi round-trip requests)
+//!   whose `requestState` is integrity-protected with HMAC-SHA256.
+//! - **Legacy clients** (2025-11-25 and earlier): `initialize` selects legacy
+//!   semantics for the process. Hazardous tools are refused, because legacy
+//!   confirmation needs server-initiated requests, which this host doesn't send.
+//!
+//! The JSON-RPC handling is a pure function ([`Host::handle`]) with an
+//! explicit clock, so it's tested without stdio.
+
+use std::io::{BufRead, Write};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use hmac::{Hmac, Mac};
+use mcp_device::device::{CallError, CallMeta, Device};
+use mcp_device::guard::Decision;
+use mcp_device::validate::ArgValue;
+use mcp_device::{EXTENSION_ID, json as dj};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+/// The modern protocol version this host implements.
+pub const MODERN: &str = "2026-07-28";
+/// Legacy versions accepted through `initialize`.
+pub const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+
+const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
+const CONFIRM_KEY: &str = "confirm";
+const CONFIRM_TTL_MS: u64 = 5 * 60 * 1000;
+
+/// An MCP host for one device.
+pub struct Host<D> {
+    device: D,
+    legacy: Option<LegacySession>,
+    secret: [u8; 32],
+    instructions: String,
+}
+
+struct LegacySession {
+    version: String,
+}
+
+enum Era {
+    Modern { elicitation: bool },
+    Legacy,
+}
+
+impl<D: Device> Host<D> {
+    /// Wrap a device. The `requestState` key is random per process.
+    pub fn new(device: D) -> Self {
+        let mut secret = [0u8; 32];
+        getrandom::fill(&mut secret).expect("OS randomness");
+        Self::with_secret(device, secret)
+    }
+
+    /// Wrap a device with a fixed `requestState` key (tests).
+    pub fn with_secret(device: D, secret: [u8; 32]) -> Self {
+        let (name, _) = device.info();
+        Host {
+            device,
+            legacy: None,
+            secret,
+            instructions: format!(
+                "Tools for the physical device '{name}'. Results report an outcome \
+                 (verified, applied, unknown, mismatch, deferred) and whether state was \
+                 commanded or measured; read state back before assuming a change took effect."
+            ),
+        }
+    }
+
+    /// The wrapped device.
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.device
+    }
+
+    /// Run device housekeeping. Returns `(event, payload)` when something happened.
+    pub fn poll(&mut self, now_ms: u64) -> Option<(&'static str, Value)> {
+        let mut s = String::new();
+        let name = self.device.poll(now_ms, &mut s)?;
+        Some((name, serde_json::from_str(&s).unwrap_or(Value::String(s))))
+    }
+
+    /// Handle one JSON-RPC message. Returns the response, or `None` for notifications.
+    pub fn handle(&mut self, msg: &Value, now_ms: u64) -> Option<Value> {
+        let id = msg.get("id").cloned()?;
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(json!({}));
+        let r = match method {
+            "initialize" => Ok(self.initialize(&params)),
+            "server/discover" => self.era(&params).map(|_| self.discover()),
+            "ping" => Ok(json!({})),
+            "tools/list" => self.era(&params).map(|era| self.tools_list(&era)),
+            "tools/call" => self
+                .era(&params)
+                .and_then(|era| self.tools_call(&params, &era, now_ms)),
+            _ => Err(rpc_error(
+                -32601,
+                format!("Method not found: {method}"),
+                None,
+            )),
+        };
+        Some(match r {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
+        })
+    }
+
+    fn era(&self, params: &Value) -> Result<Era, Value> {
+        let meta = params.get("_meta");
+        match meta
+            .and_then(|m| m.get(META_VERSION))
+            .and_then(Value::as_str)
+        {
+            Some(MODERN) => {
+                let caps = meta.and_then(|m| m.get(META_CAPS));
+                Ok(Era::Modern {
+                    elicitation: caps.and_then(|c| c.get("elicitation")).is_some(),
+                })
+            }
+            Some(other) => {
+                let mut supported = vec![MODERN];
+                supported.extend_from_slice(LEGACY);
+                Err(rpc_error(
+                    -32022,
+                    "Unsupported protocol version".into(),
+                    Some(json!({"supported": supported, "requested": other})),
+                ))
+            }
+            // No per-request version: a legacy client (initialized or lenient).
+            None => Ok(Era::Legacy),
+        }
+    }
+
+    fn initialize(&mut self, params: &Value) -> Value {
+        let requested = params
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or(LEGACY[0]);
+        let version = if LEGACY.contains(&requested) {
+            requested
+        } else {
+            LEGACY[0]
+        };
+        self.legacy = Some(LegacySession {
+            version: version.to_string(),
+        });
+        let (name, ver) = self.device.info();
+        json!({
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": false}},
+            "serverInfo": {"name": name, "version": ver},
+            "instructions": self.instructions,
+        })
+    }
+
+    fn discover(&self) -> Value {
+        let (name, ver) = self.device.info();
+        let mut supported = vec![MODERN];
+        supported.extend_from_slice(LEGACY);
+        json!({
+            "resultType": "complete",
+            "supportedVersions": supported,
+            "capabilities": {"tools": {}, "extensions": {EXTENSION_ID: {}}},
+            "_meta": {META_SERVER: {"name": name, "version": ver}},
+            "instructions": self.instructions,
+            "ttlMs": 3_600_000,
+            "cacheScope": "private",
+        })
+    }
+
+    fn tools_list(&self, era: &Era) -> Value {
+        let mut s = String::new();
+        dj::tools_list_result(&mut s, self.device.tools(), 3_600_000).expect("fmt to String");
+        let mut v: Value = serde_json::from_str(&s).expect("valid tools/list JSON");
+        if matches!(era, Era::Legacy) {
+            let o = v.as_object_mut().expect("object");
+            for k in ["resultType", "ttlMs", "cacheScope"] {
+                o.remove(k);
+            }
+        }
+        v
+    }
+
+    fn tools_call(&mut self, params: &Value, era: &Era, now_ms: u64) -> Result<Value, Value> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| rpc_error(-32602, "tools/call needs a tool name".into(), None))?;
+        let empty = Map::new();
+        let arguments = params
+            .get("arguments")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        let ext = params.get("_meta").and_then(|m| m.get(EXTENSION_ID));
+
+        // Arrays and objects aren't valid for any device parameter.
+        if let Some((k, _)) = arguments
+            .iter()
+            .find(|(_, v)| v.is_array() || v.is_object())
+        {
+            return Ok(self.tool_error(
+                era,
+                "type",
+                &format!("argument '{k}' has an unsupported type"),
+                None,
+            ));
+        }
+        let digest = args_digest(name, arguments);
+        let confirmed =
+            matches!(era, Era::Modern { .. }) && self.confirmation_ok(params, &digest, now_ms);
+        let meta = CallMeta {
+            now_ms,
+            idempotency_key: ext
+                .and_then(|e| e.get("idempotencyKey"))
+                .and_then(Value::as_str)
+                .map(|k| mcp_device::fnv1a64(k.as_bytes())),
+            confirmed,
+            dry_run: ext
+                .and_then(|e| e.get("dryRun"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
+
+        let mut it = arguments.iter().map(|(k, v)| (k.as_str(), to_arg(v)));
+        let mut out = String::new();
+        let read_only = self
+            .device
+            .tools()
+            .iter()
+            .any(|t| t.name == name && t.safety.read_only());
+        match self.device.call(name, &mut it, meta, &mut out) {
+            Ok(outcome) => {
+                let structured: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
+                let mut ext_meta = Map::new();
+                if meta.dry_run {
+                    ext_meta.insert("dryRun".into(), true.into());
+                } else if !read_only {
+                    ext_meta.insert("outcome".into(), outcome.as_str().into());
+                }
+                let mut r = json!({
+                    "content": [{"type": "text", "text": out}],
+                    "structuredContent": structured,
+                    "isError": outcome.is_error(),
+                    "_meta": {EXTENSION_ID: ext_meta},
+                });
+                if matches!(era, Era::Modern { .. }) {
+                    r["resultType"] = "complete".into();
+                }
+                Ok(r)
+            }
+            Err(CallError::UnknownTool) => Err(rpc_error(-32602, format!("Unknown tool: {name}"), None)),
+            Err(CallError::Policy(Decision::NeedsConfirmation)) => match era {
+                Era::Modern { elicitation: true } => Ok(self.ask_confirmation(name, &digest, now_ms)),
+                _ => Ok(self.tool_error(
+                    era,
+                    "needs_confirmation",
+                    &format!("'{name}' requires a person to confirm each call, and this client can't ask (no elicitation support)."),
+                    None,
+                )),
+            },
+            Err(e) => {
+                let retry = match e {
+                    CallError::Policy(Decision::Deferred { retry_after_ms }) => Some(retry_after_ms),
+                    _ => None,
+                };
+                let detail = match e {
+                    CallError::Invalid(r) => match r.param() {
+                        Some(p) => format!("rejected: {} ({p})", r.code()),
+                        None => format!("rejected: {}", r.code()),
+                    },
+                    CallError::Policy(Decision::Deferred { retry_after_ms }) => {
+                        format!("deferred: try again in {retry_after_ms} ms")
+                    }
+                    other => other.code().to_string(),
+                };
+                let mut r = self.tool_error(era, e.code(), &detail, retry);
+                r["_meta"][EXTENSION_ID]["outcome"] = e.outcome().as_str().into();
+                Ok(r)
+            }
+        }
+    }
+
+    fn tool_error(&self, era: &Era, code: &str, text: &str, retry_after_ms: Option<u32>) -> Value {
+        let mut ext = json!({"reason": code});
+        if let Some(ms) = retry_after_ms {
+            ext["retryAfterMs"] = ms.into();
+        }
+        let mut r = json!({
+            "content": [{"type": "text", "text": text}],
+            "isError": true,
+            "_meta": {EXTENSION_ID: ext},
+        });
+        if matches!(era, Era::Modern { .. }) {
+            r["resultType"] = "complete".into();
+        }
+        r
+    }
+
+    fn ask_confirmation(&self, tool: &str, digest: &str, now_ms: u64) -> Value {
+        let exp = now_ms + CONFIRM_TTL_MS;
+        let body = format!("v1.{exp}.{digest}");
+        let state = format!("{body}.{}", hex(&self.tag(&body)));
+        json!({
+            "resultType": "input_required",
+            "inputRequests": {
+                CONFIRM_KEY: {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "form",
+                        "message": format!(
+                            "The assistant wants to run '{tool}', which is marked hazardous. \
+                             Fast flashing can trigger seizures in people with photosensitive epilepsy. Allow this once?"
+                        ),
+                        "requestedSchema": {
+                            "type": "object",
+                            "properties": {"approve": {"type": "boolean", "title": format!("Allow {tool}")}},
+                            "required": ["approve"]
+                        }
+                    }
+                }
+            },
+            "requestState": state,
+        })
+    }
+
+    /// A retry is confirmed only if the person accepted *and* the state was
+    /// issued by this process, for these exact arguments, and hasn't expired.
+    fn confirmation_ok(&self, params: &Value, digest: &str, now_ms: u64) -> bool {
+        let accepted = params
+            .get("inputResponses")
+            .and_then(|r| r.get(CONFIRM_KEY))
+            .is_some_and(|c| {
+                c.get("action").and_then(Value::as_str) == Some("accept")
+                    && c.get("content")
+                        .and_then(|v| v.get("approve"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+            });
+        let Some(state) = params.get("requestState").and_then(Value::as_str) else {
+            return false;
+        };
+        if !accepted {
+            return false;
+        }
+        let Some((body, tag_hex)) = state.rsplit_once('.') else {
+            return false;
+        };
+        let mut parts = body.splitn(3, '.');
+        let (Some("v1"), Some(exp), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        let Ok(exp) = exp.parse::<u64>() else {
+            return false;
+        };
+        let Some(tag) = unhex(tag_hex) else {
+            return false;
+        };
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret).expect("any key length");
+        mac.update(body.as_bytes());
+        mac.verify_slice(&tag).is_ok() && exp >= now_ms && d == digest
+    }
+
+    fn tag(&self, body: &str) -> Vec<u8> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret).expect("any key length");
+        mac.update(body.as_bytes());
+        mac.finalize().into_bytes().to_vec()
+    }
+
+    /// The legacy protocol version negotiated with `initialize`, if any.
+    pub fn legacy_version(&self) -> Option<&str> {
+        self.legacy.as_ref().map(|l| l.version.as_str())
+    }
+}
+
+fn to_arg(v: &Value) -> ArgValue<'_> {
+    match v {
+        Value::Null => ArgValue::Null,
+        Value::Bool(b) => ArgValue::Bool(*b),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => ArgValue::Int(i),
+            None => ArgValue::Number(n.as_f64().unwrap_or(f64::NAN)),
+        },
+        Value::String(s) => ArgValue::Str(s),
+        // Filtered out before the call.
+        _ => ArgValue::Null,
+    }
+}
+
+fn args_digest(tool: &str, args: &Map<String, Value>) -> String {
+    // serde_json's default Map is ordered by key, so this is canonical.
+    let mut h = Sha256::new();
+    h.update(tool.as_bytes());
+    h.update([0]);
+    h.update(serde_json::to_string(args).expect("serialise").as_bytes());
+    hex(&h.finalize()[..16])
+}
+
+fn rpc_error(code: i64, message: String, data: Option<Value>) -> Value {
+    let mut e = json!({"code": code, "message": message});
+    if let Some(d) = data {
+        e["data"] = d;
+    }
+    e
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// Serve over stdin/stdout until stdin closes. `tick` runs before each poll
+/// with the current time (simulations use it to schedule faults). Device
+/// events are logged to stderr.
+pub fn serve_stdio<D: Device>(mut host: Host<D>, mut tick: impl FnMut(&mut D, u64)) {
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(l) = line else { break };
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    let start = Instant::now();
+    let mut stdout = std::io::stdout();
+    loop {
+        let now = start.elapsed().as_millis() as u64;
+        tick(host.device_mut(), now);
+        while let Some((name, payload)) = host.poll(now) {
+            eprintln!("[event] {name} {payload}");
+        }
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(line) if line.trim().is_empty() => {}
+            Ok(line) => {
+                let now = start.elapsed().as_millis() as u64;
+                let resp = match serde_json::from_str::<Value>(&line) {
+                    Ok(msg) => host.handle(&msg, now),
+                    Err(e) => Some(
+                        json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("Parse error: {e}")}}),
+                    ),
+                };
+                if let Some(r) = resp {
+                    let _ = writeln!(stdout, "{r}");
+                    let _ = stdout.flush();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}

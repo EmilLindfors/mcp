@@ -5,6 +5,8 @@ members = [
     "crates/dcp-device",
     "crates/mcp-device",
     "crates/heatpump",
+    "crates/rgb-light",
+    "crates/mcp-host",
 ]
 # legacy/ is the original tokio-based mcp_rs crate, kept for reference.
 exclude = ["legacy", "footprint"]

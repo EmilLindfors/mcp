@@ -57,6 +57,8 @@ pub enum Reject {
     Range(&'static str),
     /// A string that is not one of the declared variants.
     UnknownVariant(&'static str),
+    /// The argument can't be combined with another one given in the same call.
+    Conflict(&'static str),
     /// The tool has more parameters than [`MAX_PARAMS`].
     TooManyParams,
 }
@@ -71,7 +73,8 @@ impl Reject {
             | Reject::NotFinite(p)
             | Reject::NotIntegral(p)
             | Reject::Range(p)
-            | Reject::UnknownVariant(p) => Some(p),
+            | Reject::UnknownVariant(p)
+            | Reject::Conflict(p) => Some(p),
             Reject::UnknownParam | Reject::TooManyParams => None,
         }
     }
@@ -87,6 +90,7 @@ impl Reject {
             Reject::NotIntegral(_) => "not_integral",
             Reject::Range(_) => "range",
             Reject::UnknownVariant(_) => "unknown_variant",
+            Reject::Conflict(_) => "conflict",
             Reject::TooManyParams => "too_many_params",
         }
     }

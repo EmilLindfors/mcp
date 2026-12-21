@@ -50,6 +50,7 @@ const SET: Tool = Tool {
     }],
     safety: SafetyClass::Actuate,
     idempotent: true,
+    dry_run: true,
     lease: Some(LeaseSpec {
         max_ms: 60_000,
         default_ms: None,

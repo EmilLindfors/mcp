@@ -134,6 +134,7 @@ Each tool's `_meta["no.lindfors/device"]` carries:
 | `requiresConfirmation` | `true` for `hazardous`. Calls without confirmation get an `input_required` result (MRTR) asking the human |
 | `units` | Map of parameter → UCUM code (`Cel`, `%`, `min`). Units also appear in each parameter's description for models that ignore `_meta` |
 | `lease` | `{ maxMs, defaultMs?, required }`. Actuations that end on their own |
+| `dryRun` | The device can predict the result without acting |
 | `minIntervalMs` | Minimum time between applied calls |
 | `id` | 16-bit binary id (CRC-16/CCITT of the name, as in DCP) |
 
@@ -163,8 +164,11 @@ not a safety mechanism.
 #### Request metadata
 
 `params._meta["no.lindfors/device"]` MAY carry `idempotencyKey` (string) and
-`confirmed` (set by the client after a human approved an `input_required`
-prompt). Lease duration is an ordinary tool argument when the model should
+`dryRun` (boolean). Confirmation is not a flag the client can set: for a
+hazardous tool the server answers with an `input_required` result carrying
+an elicitation request and an integrity-protected `requestState` bound to
+the tool, the exact arguments and an expiry, and runs the tool only on a
+retry that echoes that state with an accepted response. Lease duration is an ordinary tool argument when the model should
 choose it (e.g. `for_min`), so it stays visible in the schema.
 
 #### Results: outcome and provenance
@@ -177,11 +181,27 @@ choose it (e.g. `for_min`), so it stays visible in the schema.
 | `verified` | Applied and confirmed by a reading |
 | `applied` | Applied by the device itself, no independent confirmation |
 | `unknown` | Emitted but unobservable (IR, RF, a timeout after sending) |
+| `mismatch` | Emitted, but a reading contradicts the expected effect (dead channel, unplugged load, external override) |
 | `deferred` | Not done now; includes `retryAfterMs` |
 | `rejected` / `failed` | Nothing was emitted (`isError: true`) |
 
 Reported state carries `source` (`measured`, `commanded`, `estimated`) and
 its age, so a model doesn't confuse "what I asked for" with "what is true".
+
+Verification is usually asynchronous: an actuator and its sensor need time
+to settle. A call returns `applied` with verification `pending`; the device
+later moves to `verified` or `mismatch` and emits an event. A device that
+keeps checking while idle also catches changes made outside MCP (a wall
+switch) and reports the measured state instead of the commanded one.
+
+#### Safety classes are per tool
+
+Some hazards depend on argument values (flashing at 1 Hz is harmless, at
+10 Hz it can trigger photosensitive seizures). Rather than value-dependent
+safety classes, split such capabilities into separate tools with
+non-overlapping ranges (`blink` ≤ 3 Hz, `strobe` 3.5–10 Hz, hazardous).
+Models handle a clear split better, and the class stays static, so it can
+be shown in `tools/list` and checked before any arguments are parsed.
 
 #### State and events
 
@@ -216,10 +236,14 @@ In this repository (all `no_std`, no heap):
 - `mcp-device`: tool descriptors as the single source of truth for strict
   validation, the device-side guard (leases, idempotency, intervals,
   confirmation) and the MCP `tools/list` JSON.
-- `heatpump`: a Panasonic heat pump over IR, the first test device. IR is
-  send-and-hope, so it exercises `outcome: unknown`, commanded-state
-  reporting, a lease that restores the previous state, compressor
-  protection, rate limiting and idempotent retries.
+- `rgb-light`: a dimmable RGB light with a light sensor, plus a room
+  simulator with fault injection. Exercises asynchronous verification,
+  `mismatch`, external-change detection, a hazardous tool, dry-run, leases
+  and conflicting arguments.
+- `mcp-host`: serves a device over MCP stdio, dual-era (2026-07-28 and
+  2025-11-25), including the confirmation round-trip.
+- `heatpump`: an IR heat pump (mock IR), exercising `outcome: unknown`,
+  commanded-state reporting, leases and compressor protection.
 - `dcp-wire`, `dcp-device`: DCP v0.3, conformance-tested, as the starting
   point for Layer B.
 
@@ -227,18 +251,22 @@ In this repository (all `no_std`, no heap):
 
 1. Should the safety class map to `destructiveHint` only for `hazardous`, or
    also for `actuate`?
-2. Leases as a tool argument (model-chosen) versus request `_meta`
-   (client-chosen) — or both?
-3. Layer B security: OSCORE directly, or a lighter counter + AEAD profile?
-4. How should a gateway present many devices: one MCP server per device, or
+2. How should a server tell a modern client about asynchronous verification
+   results: a resource update on `subscriptions/listen`, or the roadmap's
+   server-initiated events?
+3. Leases as a tool argument (model-chosen) versus request `_meta`
+   (client-chosen), or both?
+4. Layer B security: OSCORE directly, or a lighter counter + AEAD profile?
+5. How should a gateway present many devices: one MCP server per device, or
    one aggregated server with namespaced tools?
-5. Should `outcome` move from `_meta` into a standard result field, given
+6. Should `outcome` move from `_meta` into a standard result field, given
    the roadmap item on a standardized `tools/call` result format?
 
 ## Next steps
 
 1. Report findings 1–3 to the DCP maintainer; finding 1 privately, as their
    SECURITY.md asks.
-2. Validate on hardware: heat pump over IR, then a sensor with read-back.
+2. Validate on hardware: the RGB light with a BH1750 or photoresistor on an
+   ESP32.
 3. Open a discussion with MCP's Triggers & Events working group (device
    events) and propose the extension through the extensions process.

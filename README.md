@@ -10,7 +10,9 @@ The original tokio-based `mcp_rs` crate is kept unchanged in [`legacy/`](legacy/
 | Crate | Purpose |
 |---|---|
 | [`mcp-device`](crates/mcp-device) | Physical-world semantics for MCP tools: static tool descriptors, strict validation, a device-side guard (leases, idempotency, rate limits, confirmation), outcome/provenance types, and MCP 2026-07-28 `tools/list` JSON generation |
-| [`heatpump`](crates/heatpump) | First test device: a Panasonic heat pump over IR, with real frames via [`panasonic-ac`](https://github.com/EmilLindfors/panasonic-ac) behind the `panasonic` feature |
+| [`rgb-light`](crates/rgb-light) | Test device: a dimmable RGB light with a light sensor for read-back. Verification (`pending` → `verified`/`mismatch`), external-change detection, a hazardous `strobe` tool, dry-run, leases, fades. Includes a room simulator (`sim` feature) |
+| [`mcp-host`](crates/mcp-host) | Serves any `Device` over MCP stdio. Dual-era: 2026-07-28 (stateless, `server/discover`, confirmation via `input_required` with an HMAC-bound `requestState`) and 2025-11-25 (`initialize`) |
+| [`heatpump`](crates/heatpump) | Earlier example device (IR heat pump); exercises outcome `unknown`, leases and compressor protection with a mock IR sink |
 | [`dcp-wire`](crates/dcp-wire) | Device Context Protocol v0.3 wire format; passes the upstream conformance suite |
 | [`dcp-device`](crates/dcp-device) | Sans-IO DCP device runtime; interoperates with the Python reference Bridge |
 
@@ -23,19 +25,16 @@ for the device extension proposal.
 ```sh
 cargo test --workspace --all-features
 cargo run -p heatpump --example tools_list
-cargo run -p heatpump --features panasonic --example ir_frames
 ```
 
-## Known issue: panasonic-ac frames
+Run the simulated light as an MCP server and connect a client to it, for
+example Claude Code:
 
-Compared with IRremoteESP8266's `ir_Panasonic.h`, `panasonic-ac` 0.2.1:
+```sh
+cargo build -p rgb-light --features sim --example sim_stdio
+claude mcp add rgb-light -- "$PWD/target/debug/examples/sim_stdio"
+```
 
-- writes the temperature byte unshifted (21 °C → `0x15`), where the
-  reference uses bit offset 1 with a 5-bit width (→ `0x2a`);
-- uses fan codes Auto=0, Min..Max=1..5, where the reference uses Min..Max=0..4
-  and Auto=7 (both add 3), so "auto" would be sent as "min";
-- leaves timer bytes 19–20 as `0x00 0x00` in its known-good state, where the
-  reference has `0x0E 0xE0`.
-
-Confirm against a capture from the real remote before driving the unit.
-The heat pump device's policy logic doesn't depend on these bytes.
+Fault injection for the simulator: `RGB_SIM_FAULT=unplugged|dead_green|sensor_dead|driver_error`,
+`RGB_SIM_SWITCH_OFF_AFTER_S=60` (a wall switch cuts power after 60 s),
+`RGB_SIM_AMBIENT_LUX=40`. Device events are logged to stderr.

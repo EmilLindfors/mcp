@@ -1,0 +1,33 @@
+[package]
+name = "rgb-light"
+description = "A dimmable RGB light with light-sensor read-back, as an MCP device (no_std), plus a host simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+# Host-side simulated LED and light sensor (std).
+sim = []
+
+[dependencies]
+mcp-device.workspace = true
+
+[dev-dependencies]
+serde_json = "1"
+mcp-host = { path = "../mcp-host" }
+
+[[example]]
+name = "sim_stdio"
+required-features = ["sim"]
+
+[[test]]
+name = "light"
+required-features = ["sim"]
+
+[[test]]
+name = "mcp_host"
+required-features = ["sim"]

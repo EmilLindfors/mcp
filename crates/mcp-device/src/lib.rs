@@ -24,6 +24,7 @@
 #![warn(missing_docs)]
 
 pub mod desc;
+pub mod device;
 pub mod guard;
 pub mod json;
 pub mod outcome;

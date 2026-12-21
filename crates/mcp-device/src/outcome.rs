@@ -17,6 +17,9 @@ pub enum Outcome {
     Applied,
     /// The command was emitted but the effect could not be observed.
     Unknown,
+    /// The command was emitted, but a reading contradicts the expected effect
+    /// (dead channel, unplugged load, external override).
+    Mismatch,
     /// Refused before anything was emitted.
     Rejected(Reject),
     /// Not done now; may be retried after the given delay.
@@ -35,6 +38,7 @@ impl Outcome {
             Outcome::Verified => "verified",
             Outcome::Applied => "applied",
             Outcome::Unknown => "unknown",
+            Outcome::Mismatch => "mismatch",
             Outcome::Rejected(_) => "rejected",
             Outcome::Deferred { .. } => "deferred",
             Outcome::Failed => "failed",
@@ -52,7 +56,10 @@ impl Outcome {
 
     /// Whether the call should be reported to MCP as a tool error.
     pub const fn is_error(&self) -> bool {
-        matches!(self, Outcome::Rejected(_) | Outcome::Failed)
+        matches!(
+            self,
+            Outcome::Rejected(_) | Outcome::Failed | Outcome::Mismatch
+        )
     }
 }
 

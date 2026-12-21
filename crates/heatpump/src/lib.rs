@@ -28,7 +28,7 @@ use core::fmt::{self, Write};
 use mcp_device::desc::{Field, LeaseSpec, Param, ParamKind, SafetyClass, Tool, find};
 use mcp_device::guard::{Decision, Guard, Request};
 use mcp_device::units::{CELSIUS, MINUTE, SECOND};
-use mcp_device::validate::{ArgValue, Reject, validate};
+use mcp_device::validate::{ArgValue, validate};
 use mcp_device::{Observed, Outcome, Source, json};
 
 /// Operating mode.
@@ -197,6 +197,7 @@ pub const SET_CLIMATE: Tool = Tool {
     output: STATE_FIELDS,
     safety: SafetyClass::Actuate,
     idempotent: true,
+    dry_run: false,
     lease: Some(LeaseSpec {
         max_ms: 240 * 60_000,
         default_ms: None,
@@ -214,6 +215,7 @@ pub const POWER_OFF: Tool = Tool {
     output: STATE_FIELDS,
     safety: SafetyClass::Actuate,
     idempotent: true,
+    dry_run: false,
     lease: None,
     min_interval_ms: 0,
 };
@@ -288,16 +290,7 @@ const STATE_FIELDS: &[Field] = &[
 /// All tools, in stable order.
 pub const TOOLS: &[Tool] = &[SET_CLIMATE, POWER_OFF, READ_STATE];
 
-/// Per-call context from the transport (MCP `_meta` / the binary binding).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CallMeta {
-    /// Device monotonic time in ms.
-    pub now_ms: u64,
-    /// Idempotency key from the caller (hash strings with `mcp_device::fnv1a64`).
-    pub idempotency_key: Option<u64>,
-    /// Human confirmation was obtained.
-    pub confirmed: bool,
-}
+pub use mcp_device::device::{CallError, CallMeta};
 
 /// What the device reports after every call.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -310,38 +303,6 @@ pub struct Snapshot {
     pub lease_remaining_ms: Option<u64>,
     /// Time of the snapshot.
     pub now_ms: u64,
-}
-
-/// A refused call. Maps to an MCP tool error (`isError: true`), except
-/// `NeedsConfirmation`, which maps to an `input_required` result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CallError {
-    /// No such tool.
-    UnknownTool,
-    /// Arguments failed validation.
-    Invalid(Reject),
-    /// A policy check declined the call.
-    Policy(Decision),
-    /// The IR driver failed; nothing was transmitted.
-    Transmit,
-}
-
-impl CallError {
-    /// Machine-readable reason.
-    pub fn code(&self) -> &'static str {
-        match self {
-            CallError::UnknownTool => "unknown_tool",
-            CallError::Invalid(r) => r.code(),
-            CallError::Policy(Decision::Deferred { .. }) => "deferred",
-            CallError::Policy(Decision::NeedsConfirmation) => "needs_confirmation",
-            CallError::Policy(Decision::LeaseTooLong { .. }) => "lease_too_long",
-            CallError::Policy(Decision::LeaseRequired) => "lease_required",
-            CallError::Policy(Decision::LeaseNotSupported) => "lease_not_supported",
-            CallError::Policy(Decision::KeyReused) => "idempotency_key_reused",
-            CallError::Policy(_) => "policy",
-            CallError::Transmit => "transmit_failed",
-        }
-    }
 }
 
 /// The heat pump device.
@@ -395,6 +356,9 @@ impl<IR: IrSink> HeatPump<IR> {
         meta: CallMeta,
     ) -> Result<Snapshot, CallError> {
         let tool = find(TOOLS, tool).ok_or(CallError::UnknownTool)?;
+        if meta.dry_run {
+            return Err(CallError::DryRunUnsupported);
+        }
         let args = validate(tool, args).map_err(CallError::Invalid)?;
         let now = meta.now_ms;
 

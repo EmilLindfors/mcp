@@ -200,7 +200,7 @@ fn idempotent_retry_does_not_resend() {
     let meta = |t| CallMeta {
         now_ms: t,
         idempotency_key: key,
-        confirmed: false,
+        ..Default::default()
     };
     hp.call("set_climate", heat(23), meta(0)).unwrap();
     // The gateway timed out and retries with the same key, inside the rate limit.
