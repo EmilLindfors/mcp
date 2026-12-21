@@ -19,6 +19,8 @@
 //! JSON-RPC handling runs through [`Host::handle`] with an
 //! explicit clock, so it's tested without stdio.
 
+mod input;
+
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
@@ -601,8 +603,8 @@ pub fn serve_stdio<D: Device>(mut host: Host<D>, mut tick: impl FnMut(&mut D, u6
             Ok(line) if line.trim().is_empty() => {}
             Ok(line) => {
                 let now = start.elapsed().as_millis() as u64;
-                let resp = match serde_json::from_str::<Value>(&line) {
-                    Ok(msg) => host.handle(&msg, now),
+                let resp = match serde_json::from_str::<input::Message>(&line) {
+                    Ok(input::Message(msg)) => host.handle(&msg, now),
                     Err(e) => Some(
                         json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("Parse error: {e}")}}),
                     ),

@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 mcp-device.workspace = true
+serde = "1"
 serde_json = "1"
 hmac = "0.12"
 sha2 = "0.10"
