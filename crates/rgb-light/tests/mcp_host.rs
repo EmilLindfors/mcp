@@ -229,7 +229,7 @@ fn hazardous_tool_confirmation_round_trip() {
     let accept = json!({"confirm": {"action": "accept", "content": {"approve": true}}});
     let decline = json!({"confirm": {"action": "decline"}});
 
-    // Declined: asked again, nothing flashes.
+    // Declining ends this challenge. A new request gets a fresh one.
     let r = h
         .handle(
             &strobe(
@@ -240,7 +240,12 @@ fn hazardous_tool_confirmation_round_trip() {
             1_000,
         )
         .unwrap();
-    assert_eq!(r["result"]["resultType"], "input_required");
+    assert_eq!(
+        r["result"]["_meta"][EXTENSION_ID]["reason"],
+        "confirmation_declined"
+    );
+    let new = h.handle(&strobe(2, 6.0, json!({})), 1_000).unwrap();
+    let state = new["result"]["requestState"].as_str().unwrap();
 
     // Accepted, but for different arguments than were approved: asked again.
     let r = h
@@ -256,7 +261,11 @@ fn hazardous_tool_confirmation_round_trip() {
     assert_eq!(r["result"]["resultType"], "input_required");
 
     // Tampered state: asked again.
-    let forged = format!("{}0", &state[..state.len() - 1]);
+    let forged = format!(
+        "{}{}",
+        &state[..state.len() - 1],
+        if state.ends_with('0') { 1 } else { 0 }
+    );
     let r = h
         .handle(
             &strobe(
@@ -398,5 +407,29 @@ fn legacy_state_resource_and_unknown_uris() {
         )
         .unwrap();
     assert_eq!(missing["error"]["code"], -32002);
+    assert_eq!(world.borrow().writes, writes);
+}
+
+#[test]
+fn confirmation_is_single_use_and_bound_to_call_controls() {
+    let (world, mut h) = host();
+    let first = h.handle(&strobe(1, 6.0, json!({})), 0).unwrap();
+    let retry = strobe(
+        2,
+        6.0,
+        json!({
+            "requestState":first["result"]["requestState"],
+            "inputResponses":{"confirm":{"action":"accept","content":{"approve":true}}}
+        }),
+    );
+    let mut changed = retry.clone();
+    changed["params"]["_meta"][EXTENSION_ID] = json!({"idempotencyKey":"second"});
+    let r = h.handle(&changed, 10).unwrap();
+    assert_eq!(r["result"]["resultType"], "input_required");
+    let r = h.handle(&retry, 20).unwrap();
+    assert_eq!(r["result"]["structuredContent"]["effect"], "strobe");
+    let writes = world.borrow().writes;
+    let r = h.handle(&retry, 20_000).unwrap();
+    assert_eq!(r["result"]["resultType"], "input_required");
     assert_eq!(world.borrow().writes, writes);
 }

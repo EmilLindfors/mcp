@@ -19,6 +19,7 @@
 //! JSON-RPC handling runs through [`Host::handle`] with an
 //! explicit clock, so it's tested without stdio.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -43,6 +44,7 @@ const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 const CONFIRM_KEY: &str = "confirm";
+const MAX_PENDING: usize = 32;
 const CONFIRM_TTL_MS: u64 = 5 * 60 * 1000;
 
 /// An MCP host for one device.
@@ -50,6 +52,8 @@ pub struct Host<D> {
     device: D,
     legacy: Option<LegacySession>,
     secret: [u8; 32],
+    next_confirmation: u64,
+    pending: VecDeque<u64>,
     instructions: String,
 }
 
@@ -77,6 +81,8 @@ impl<D: Device> Host<D> {
             device,
             legacy: None,
             secret,
+            next_confirmation: 0,
+            pending: VecDeque::new(),
             instructions: format!(
                 "Tools for the physical device '{name}'. Results report an outcome \
                  (verified, applied, unknown, mismatch, deferred) and whether state was \
@@ -305,9 +311,21 @@ impl<D: Device> Host<D> {
                 None,
             ));
         }
-        let digest = args_digest(name, arguments);
-        meta.confirmed =
-            matches!(era, Era::Modern { .. }) && self.confirmation_ok(params, &digest, now_ms);
+        let digest = args_digest(name, arguments, &meta);
+        if matches!(era, Era::Modern { elicitation: true })
+            && self.take_confirmation(params, &digest, now_ms)
+        {
+            let response = &params["inputResponses"][CONFIRM_KEY];
+            if response["action"] != "accept" || response["content"]["approve"] != true {
+                return Ok(self.tool_error(
+                    era,
+                    "confirmation_declined",
+                    "Action was not approved.",
+                    None,
+                ));
+            }
+            meta.confirmed = true;
+        }
 
         let mut it = arguments.iter().map(|(k, v)| (k.as_str(), to_arg(v)));
         let mut out = String::new();
@@ -338,7 +356,7 @@ impl<D: Device> Host<D> {
             }
             Err(CallError::UnknownTool) => Err(rpc_error(-32602, format!("Unknown tool: {name}"), None)),
             Err(CallError::Policy(Decision::NeedsConfirmation)) => match era {
-                Era::Modern { elicitation: true } => Ok(self.ask_confirmation(name, &digest, now_ms)),
+                Era::Modern { elicitation: true } => Ok(self.ask_confirmation(name, arguments, &digest, now_ms)),
                 _ => Ok(self.tool_error(
                     era,
                     "needs_confirmation",
@@ -384,9 +402,25 @@ impl<D: Device> Host<D> {
         r
     }
 
-    fn ask_confirmation(&self, tool: &str, digest: &str, now_ms: u64) -> Value {
-        let exp = now_ms + CONFIRM_TTL_MS;
-        let body = format!("v1.{exp}.{digest}");
+    fn ask_confirmation(
+        &mut self,
+        tool: &str,
+        args: &Map<String, Value>,
+        digest: &str,
+        now_ms: u64,
+    ) -> Value {
+        let exp = now_ms.saturating_add(CONFIRM_TTL_MS);
+        let id = self.next_confirmation;
+        self.next_confirmation = id.checked_add(1).expect("confirmation counter exhausted");
+        // Eviction invalidates an outstanding challenge, never a used-token marker.
+        if self.pending.len() == MAX_PENDING {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(id);
+        let body = format!("v2.{id}.{exp}.{digest}");
+        let description = mcp_device::desc::find(self.device.tools(), tool)
+            .map_or("Hazardous operation.", |t| t.description);
+        let arguments = serde_json::to_string(args).expect("JSON arguments");
         let state = format!("{body}.{}", hex(&self.tag(&body)));
         json!({
             "resultType": "input_required",
@@ -395,10 +429,7 @@ impl<D: Device> Host<D> {
                     "method": "elicitation/create",
                     "params": {
                         "mode": "form",
-                        "message": format!(
-                            "The assistant wants to run '{tool}', which is marked hazardous. \
-                             Fast flashing can trigger seizures in people with photosensitive epilepsy. Allow this once?"
-                        ),
+                        "message": format!("{description} Allow '{tool}' once with arguments {arguments}?"),
                         "requestedSchema": {
                             "type": "object",
                             "properties": {"approve": {"type": "boolean", "title": format!("Allow {tool}")}},
@@ -413,31 +444,20 @@ impl<D: Device> Host<D> {
 
     /// A retry is confirmed only if the person accepted *and* the state was
     /// issued by this process, for these exact arguments, and hasn't expired.
-    fn confirmation_ok(&self, params: &Value, digest: &str, now_ms: u64) -> bool {
-        let accepted = params
-            .get("inputResponses")
-            .and_then(|r| r.get(CONFIRM_KEY))
-            .is_some_and(|c| {
-                c.get("action").and_then(Value::as_str) == Some("accept")
-                    && c.get("content")
-                        .and_then(|v| v.get("approve"))
-                        .and_then(Value::as_bool)
-                        == Some(true)
-            });
+    fn take_confirmation(&mut self, params: &Value, digest: &str, now_ms: u64) -> bool {
         let Some(state) = params.get("requestState").and_then(Value::as_str) else {
             return false;
         };
-        if !accepted {
-            return false;
-        }
         let Some((body, tag_hex)) = state.rsplit_once('.') else {
             return false;
         };
-        let mut parts = body.splitn(3, '.');
-        let (Some("v1"), Some(exp), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
+        let mut parts = body.splitn(4, '.');
+        let (Some("v2"), Some(id), Some(exp), Some(d)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
             return false;
         };
-        let Ok(exp) = exp.parse::<u64>() else {
+        let (Ok(id), Ok(exp)) = (id.parse::<u64>(), exp.parse::<u64>()) else {
             return false;
         };
         let Some(tag) = unhex(tag_hex) else {
@@ -445,7 +465,14 @@ impl<D: Device> Host<D> {
         };
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret).expect("any key length");
         mac.update(body.as_bytes());
-        mac.verify_slice(&tag).is_ok() && exp >= now_ms && d == digest
+        if mac.verify_slice(&tag).is_err() || exp <= now_ms || d != digest {
+            return false;
+        }
+        let Some(pos) = self.pending.iter().position(|&n| n == id) else {
+            return false;
+        };
+        self.pending.remove(pos);
+        true
     }
 
     fn tag(&self, body: &str) -> Vec<u8> {
@@ -520,13 +547,11 @@ fn to_arg(v: &Value) -> ArgValue<'_> {
     }
 }
 
-fn args_digest(tool: &str, args: &Map<String, Value>) -> String {
-    // serde_json's default Map is ordered by key, so this is canonical.
-    let mut h = Sha256::new();
-    h.update(tool.as_bytes());
-    h.update([0]);
-    h.update(serde_json::to_string(args).expect("serialise").as_bytes());
-    hex(&h.finalize()[..16])
+fn args_digest(tool: &str, args: &Map<String, Value>, meta: &CallMeta) -> String {
+    // Bind approval to the controls as well as the ordered argument map.
+    let bytes = serde_json::to_vec(&(tool, args, meta.idempotency_key, meta.dry_run))
+        .expect("JSON arguments");
+    hex(&Sha256::digest(bytes)[..16])
 }
 
 fn rpc_error(code: i64, message: String, data: Option<Value>) -> Value {
