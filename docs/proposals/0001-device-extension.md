@@ -4,42 +4,53 @@
 |---|---|
 | Status | Draft, not yet submitted anywhere |
 | Author | Emil Lindfors |
-| Targets | MCP 2026-07-28 (stateless core, extensions framework, MRTR) |
+| Implementation targets | 2026-07-28 stateless profile and 2025-11-25 clients using `initialize` |
 | Builds on | Device Context Protocol (DCP) v0.3, github.com/device-context-protocol/dcp |
 | Extension id | `no.lindfors/device` (would become `io.modelcontextprotocol/device` if adopted) |
-| Reference implementation | `crates/mcp-device`, `crates/heatpump`, `crates/dcp-wire`, `crates/dcp-device` in this repository |
+| Reference implementation | `mcp-device`, `mcp-host`, `mcp-serial`, `mcp-gateway` and `rgb-light` |
 
 ## Abstract
 
-LLM agents increasingly call tools that move things in the physical world:
-heaters, locks, valves, pumps. MCP describes *what* a tool takes and returns,
-but not the properties that make physical actuation safe: units, limits
-enforced where the actuator is, actuations that end on their own, retries
-that don't repeat an action, and honest reporting when the effect can't be
-observed. This proposal adds those as an MCP extension, plus guidance for
-running MCP on microcontrollers and a binary binding for links that can't
-carry HTTP.
+An MCP tool can successfully send a command to a heater, lock or pump while
+the physical device remains unchanged. This proposal gives clients a common
+way to discover limits, request previews, interpret outcomes and read back
+evidence. Devices enforce those limits locally, even when a gateway fails.
+The serial implementation shows how to do this on a microcontroller.
 
-It deliberately does **not** define a parallel protocol. Since 2026-07-28,
-MCP requests are self-contained (no `initialize`, no sessions, no
-server-initiated requests), which is what makes MCP feasible on small
-devices in the first place.
+### What to standardize first
+
+Start with one interoperable operation. After a client commands a physical
+change, it can read back the current state and tell what evidence supports
+the result. This needs only tool calls, a resource and a small set of
+namespaced metadata fields. Keep transport selection, firmware memory
+budgets and the gateway's internal device IDs local to each implementation.
+
+A client can implement this in stages.
+
+1. An ordinary MCP client lists tools, calls one and reads the JSON state
+   resource. It can ignore the extension.
+2. An extension-aware client discovers `stateResource`, understands the
+   difference between `applied` and `verified`, and can request a preview.
+3. A client with a trusted confirmation UI can approve hazardous actions.
+   A device continues to enforce local limits regardless of client support.
 
 ## Motivation
 
-### What changed in MCP
+### Separating protocol versions from firmware
 
-The 2026-07-28 revision removed protocol-level sessions and the
-`initialize` handshake. Every request carries its protocol version and
-client capabilities in `_meta`, servers expose `server/discover`, and
-server-initiated requests were replaced by multi-round-trip results
-(`resultType: "input_required"`). For a device this means no session table,
-no held-open streams per client and no requests flowing the other way. A
-server is a pure function from request to response.
+The host implements two request shapes. In its 2026-07-28 profile the client
+sends version and capabilities in request metadata, discovers the server
+with `server/discover` and can receive `input_required`. Older clients use
+`initialize`. Both paths reach the same typed call and the same device guard.
+A future revision should be implementable by changing this mapping alone.
+A request that declares the stateless version carries a protocol version,
+client identity and client capabilities. The host rejects malformed context
+before calling a device. Form confirmation requires form support.
 
-Streamable HTTP requests also carry `Mcp-Method` and `Mcp-Name` headers, so a
-device can route a call without parsing JSON first, and `tools/list` results
-carry `ttlMs`, so a device can serve a fixed, pre-rendered list from flash.
+An MCP session and physical state have different lifetimes. Lease deadlines,
+sensor observations and recent command keys live on the device. Disconnecting
+a client must never cancel a pending restoration. The host can independently
+keep short-lived confirmation state.
 
 ### What DCP got right
 
@@ -82,40 +93,45 @@ Each item below was confirmed by running code, not only by reading it:
    digest, so a device built from a different manifest is found only when a
    call fails. Intent ids are CRC-16 hashes with no collision check.
 
-DCP's repository has had no commits since May 2026. Rather than fork the
-protocol, this proposal brings its good ideas into MCP.
+The reference implementation keeps the DCP framing and uses MCP for the
+client-facing interface.
 
 ## Specification
 
-The proposal has three layers. Layer C is the extension itself and applies
-whatever the transport is.
+Only Layer C is proposed for MCP standardization. Layers A and B describe
+deployment options. Either can implement the same observable behavior.
 
 ### Layer A: native MCP on IP-capable devices (guidance, no spec change)
 
-ESP32-class devices can speak MCP 2026-07-28 over Streamable HTTP directly:
-
-- dispatch on `Mcp-Method` / `Mcp-Name` before touching the JSON body;
-- serve `tools/list` as a constant rendered at build time, with a long `ttlMs`;
-- parse only `params.arguments`, against the tool's own schema;
-- keep no per-client state (the core protocol no longer needs any);
-- terminate TLS at a gateway on the LAN if the device can't afford it.
+A native implementation can pre-render its tool table in flash and stream
+responses through bounded buffers. Validate the complete request envelope,
+including duplicate keys and extension controls, before acting. Routing
+headers are hints. Check them against the body. The current firmware uses
+the serial binding below. Native HTTP and TLS are future work.
 
 ### Layer B: a binary binding for non-IP links (gateway-local)
 
-For UART, RS-485, BLE, Thread/Zigbee and LoRa links, a gateway translates
-between MCP and a compact binding of the *same* stateless messages. This is
-how CoAP relates to HTTP. It is not proposed as a new official MCP
-transport; the MCP roadmap explicitly keeps the transport set small.
+The reference binding reuses DCP v0.3 framing. It carries tool calls, replies,
+errors, discovery and events. A state resource read becomes the ordinary
+read-only tool call on this link. Firmware has no MCP version negotiation,
+resource registry or JSON parser.
 
-- Framing: DCP's 6-byte header and COBS + CRC-16 framing are reused as is.
-- Body: CBOR. The method is an enum (`tools/call`, `tools/list`,
-  `resources/read`, …); the tool is identified by its 16-bit id; arguments
-  are a CBOR map.
-- **Integrity and confidentiality:** a monotonic counter plus an AEAD (e.g.
-  AES-CCM, hardware-accelerated on ESP32), or OSCORE (RFC 8613) directly. No
-  bespoke MAC construction. This fixes finding 1.
-- Every request and reply carries a **digest of the device's tool table**, so
-  drift is detected on the first frame (finding 7).
+- The header carries a kind, sequence and 16-bit tool ID. A CBOR map
+  contains scalar arguments. The host encodes a preview in the frame kind.
+  The binding reserves `_idem` (integer) and `_confirmed`
+  (boolean) for the trusted gateway. Names starting with `_` are reserved on this binding.
+  Reject unknown, duplicated or mistyped controls before dispatch.
+- The device writes structured JSON once. The binding carries that string
+  inside CBOR. The firmware reuses its outgoing wire buffer while formatting.
+  See [the light's memory budget](../../firmware/esp32c6-light/README.md#link-memory-budget).
+- Discovery compares a tool-table digest at connection time. It covers
+  names, IDs, safety, dry-run, idempotence and input constraints. It omits
+  lease policy, minimum intervals and outputs. A matching digest does not
+  authenticate firmware or detect a later device swap.
+- COBS and CRC protect framing against line noise. Anyone able to write to
+  the bus can assert confirmation. Use a trusted point-to-point connection.
+  Shared links need authenticated transport with replay protection, such
+  as OSCORE, before deployment.
 
 ### Layer C: the device extension
 
@@ -136,7 +152,7 @@ Each tool's `_meta["no.lindfors/device"]` carries:
 | `lease` | `{ maxMs, defaultMs?, required }`. Actuations that end on their own |
 | `dryRun` | The device can predict the result without acting |
 | `minIntervalMs` | Minimum time between applied calls |
-| `id` | 16-bit binary id (CRC-16/CCITT of the name, as in DCP) |
+| `id` | Optional gateway-local ID. The reference binding uses CRC-16/CCITT of the name |
 
 The safety class also sets the standard annotations: `readOnlyHint` for
 `observe`, `destructiveHint` for `hazardous`, `idempotentHint` from the tool,
@@ -147,29 +163,65 @@ parameter has `minimum`/`maximum`. `outputSchema` describes the structured resul
 
 #### Device-side enforcement (normative)
 
-A conforming device MUST, before actuating:
+A conforming device MUST meet these requirements.
 
-- reject unknown or duplicate arguments, non-finite numbers, fractional
+- Reject unknown or duplicate arguments, non-finite numbers, fractional
   values for integer parameters, and values of the wrong type, **without
-  coercion**;
-- enforce declared ranges and `minIntervalMs`;
-- expire leases itself and revert to the state before the leased call,
-  regardless of whether any client or gateway is connected;
-- deduplicate requests carrying an idempotency key and answer a duplicate
-  from the recorded outcome without acting again.
+  coercion**.
+- Enforce declared ranges and `minIntervalMs`.
+- Refuse an action if the device cannot track its lease, interval or
+  requested deduplication key (`policy_capacity`). Check the default lease
+  against the same bounds as an explicit lease. A mismatch still counts as
+  an emission for cooldown and lease purposes.
+- Expire leases locally and restore the previous state even when the
+  gateway disconnects. Renewing a temporary setting preserves the original
+  restoration target. An explicit stop supersedes it.
+- Deduplicate keyed commands within the device's retention window. Answer
+  a duplicate from the recorded outcome without acting again.
 
 Gateways SHOULD validate too, for fast feedback, but gateway validation is
 not a safety mechanism.
 
 #### Request metadata
 
-`params._meta["no.lindfors/device"]` MAY carry `idempotencyKey` (string) and
-`dryRun` (boolean). Confirmation is not a flag the client can set: for a
-hazardous tool the server answers with an `input_required` result carrying
-an elicitation request and an integrity-protected `requestState` bound to
-the tool, the exact arguments and an expiry, and runs the tool only on a
-retry that echoes that state with an accepted response. Lease duration is an ordinary tool argument when the model should
-choose it (e.g. `for_min`), so it stays visible in the schema.
+`params._meta["no.lindfors/device"]` is an optional object. This draft
+accepts two controls.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `dryRun` | Boolean | Predict without writing hardware, starting a lease or consuming a key |
+| `idempotencyKey` | Nonempty string | Reuse only for the same logical actuation |
+
+Reject malformed controls, duplicate object keys and unknown fields inside
+this object before dispatch. A misspelled preview option must never start
+a live action. Other MCP metadata remains extensible. Negotiate new controls
+before sending them. A client MUST establish support before requesting a
+preview, since an unrelated MCP server could ignore this metadata entirely.
+A model-chosen lease duration remains an ordinary schema argument, e.g.
+`for_min`.
+
+The light and heat pump remember the last eight keyed outcomes in RAM, in
+insertion order. The key is a 64-bit FNV-1a hash. Reusing it for a different
+tool is rejected. Reusing it with different arguments on the same tool can
+return the old outcome. The response can include a **current** state
+snapshot. Keys are lost on reboot or eviction. A portable client MUST
+reconcile uncertain effects before retrying. Durable exactly-once execution
+is outside this draft.
+
+#### Confirmation
+
+A hazardous tool requests confirmation through `input_required`. Show the
+tool's warning and arguments to the person. The trusted client returns an
+accepted form response with `approve: true` and the opaque `requestState`.
+A valid challenge is consumed on response, including decline, before any
+actuation. A changed tool, arguments, preview flag or key needs fresh
+approval. A legacy client without a confirmation channel gets a tool error.
+
+The reference host signs the challenge with a per-process key and keeps at
+most 32 outstanding IDs for five minutes. Eviction or restart invalidates
+outstanding approvals. This costs no extra device RAM. The signature binds
+the request. It cannot prove that a human saw the UI. Deployments must
+trust the client and gateway or require a local physical interlock.
 
 #### Results: outcome and provenance
 
@@ -180,7 +232,7 @@ choose it (e.g. `for_min`), so it stays visible in the schema.
 |---|---|
 | `verified` | Applied and confirmed by a reading |
 | `applied` | Applied by the device itself, no independent confirmation |
-| `unknown` | Emitted but unobservable (IR, RF, a timeout after sending) |
+| `unknown` | The effect is unobservable or delivery is uncertain |
 | `mismatch` | Emitted, but a reading contradicts the expected effect (dead channel, unplugged load, external override) |
 | `deferred` | Not done now; includes `retryAfterMs` |
 | `rejected` / `failed` | Nothing was emitted (`isError: true`) |
@@ -188,40 +240,118 @@ choose it (e.g. `for_min`), so it stays visible in the schema.
 Reported state carries `source` (`measured`, `commanded`, `estimated`) and
 its age, so a model doesn't confuse "what I asked for" with "what is true".
 
-Verification is usually asynchronous: an actuator and its sensor need time
-to settle. A call returns `applied` with verification `pending`; the device
-later moves to `verified` or `mismatch` and emits an event. A device that
-keeps checking while idle also catches changes made outside MCP (a wall
-switch) and reports the measured state instead of the commanded one.
+If a gateway cannot obtain a conclusive reply, it reports `outcome: unknown`
+with `isError: true`, a text diagnostic and no `structuredContent`. An
+indeterminate delivery cannot supply state that satisfies the tool's output
+schema. A device with a valid result of its own can use `unknown` for an
+unobservable effect, such as a command emitted via IR.
+
+On a preview the result metadata contains `dryRun: true` and omits the
+actuation outcome. Successful previews must still satisfy `outputSchema`.
+The light returns the required current state fields alongside `would_set`
+and predicted RGB and illuminance values.
+
+Verification is usually asynchronous. An actuator and its sensor need time
+to settle. A call can return `applied` with verification `pending`. The light
+later moves to `verified` or `mismatch`, emitting an event on mismatch. It
+also checks for external changes, such as a wall switch, while idle.
 
 #### Safety classes are per tool
 
-Some hazards depend on argument values (flashing at 1 Hz is harmless, at
-10 Hz it can trigger photosensitive seizures). Rather than value-dependent
-safety classes, split such capabilities into separate tools with
+Some hazards depend on argument values. For example, flashing lights can
+trigger photosensitive seizures. The example uses separate tools with
 non-overlapping ranges (`blink` ≤ 3 Hz, `strobe` 3.5–10 Hz, hazardous).
 Models handle a clear split better, and the class stays static, so it can
 be shown in `tools/list` and checked before any arguments are parsed.
+The example thresholds are illustrative. A real interlock must account
+for the combined effect of rapid calls across tools.
 
 #### State and events
 
-Device state SHOULD also be exposed as resources with timestamps.
-Change notifications use `subscriptions/listen` with `resourceSubscriptions`.
-Device-originated events (motion, a lease expiring, a fault) are the natural
-use case for the roadmap's server-initiated events work.
+A device with a readable state SHOULD publish a JSON resource via
+`resources/list` and `resources/read`. The modern discovery capability
+`extensions["no.lindfors/device"].stateResource` gives its URI. Treat the URI
+as opaque and scoped to the connected server. The reference host maps
+`device://local/state` only to a parameterless, read-only `read_state` tool.
+
+The host MUST fetch state on each read and report a read failure if the
+device is unavailable. The modern response uses `ttlMs: 0`. A URI that the
+server does not serve returns JSON-RPC `-32602` in 2026-07-28 and `-32002`
+in the legacy profile. A fresh
+snapshot can still contain an older observation. Report its source and
+age, including the age of sensor evidence separately from the age of the
+command. The reference light uses `source`, `age_s`, `measured_lux` and
+`measured_age_s`. State describes the device now. A later command or a wall
+switch can change it, so it cannot prove which command caused the change.
+
+The reference host logs events to stderr. Subscription support, event
+replay and command-specific verification receipts are future work.
+
+#### Example and conformance checks
+
+A modern client discovers the URI and calls `set_light`. These are the
+relevant request fields, omitting the JSON-RPC envelope.
+
+```json
+{
+  "method": "tools/call",
+  "params": {
+    "name": "set_light",
+    "arguments": {"brightness": 100},
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": {"name": "device-smoke", "version": "1"},
+      "io.modelcontextprotocol/clientCapabilities": {},
+      "no.lindfors/device": {"idempotencyKey": "light-test-1"}
+    }
+  }
+}
+```
+
+If the driver succeeds, the light reports `outcome: applied` and
+`verification: pending`. Read the discovered URI with `resources/read` using
+the same protocol metadata. With an unplugged lamp the sensor later reports
+`verification: mismatch`. A client should surface that discrepancy and stop
+automatic retries.
+
+Run [the stdio example](../../interop/device_stdio.py) from the workspace.
+
+```sh
+cargo build -p rgb-light --features sim --example sim_stdio
+python3 interop/device_stdio.py
+```
+
+The standalone Rust harness uses `rmcp` 3.16.0 over the simulator's stdio
+transport. It exercises both protocol lifecycles, preserves preview and
+outcome metadata, reads a mismatch, completes modern form confirmation,
+and checks the missing-resource error in each version.
+
+```sh
+cargo run --manifest-path interop/rmcp/Cargo.toml
+```
+
+| Case | Expected observation |
+|---|---|
+| Preview with a valid tool | No physical write and no outcome claiming application |
+| Duplicate or malformed controls | Request rejected before any write |
+| Repeat an accepted confirmation after cooldown | No second actuation |
+| Disconnect or report a flush error during an action | Unknown effect if no conclusive reply arrives |
+| Read after a lost reply | Current state or explicit read failure |
+| Lose the gateway during a lease | Device still attempts restoration at expiry |
+| Client ignores all extension metadata | Tools and resource remain usable, hazardous actions require approval |
 
 #### Authorization
 
-Capabilities map to OAuth scopes (`heatpump.write`, `lock.admin`) on the MCP
-authorization flow, not to a custom token format. Absent a grant, the
-default is deny.
+For a network deployment, map capabilities to OAuth scopes such as
+`heatpump.write` or `lock.admin` on the MCP authorization flow. Deny an
+action without the appropriate grant. The stdio demonstration relies on
+local access controls and implements no OAuth grants.
 
 ## Rationale
 
-- **An extension, not a protocol.** MCP's stateless core already does what a
-  device needs; what's missing is physical semantics. Keeping one protocol
-  means every MCP client can use devices without a bespoke bridge.
-- **UCUM, not free-form units.** It's the existing machine-readable standard
+- **MCP extension.** Standard tools and resources let clients read device
+  state even if they ignore all extension metadata.
+- **UCUM.** It's an existing machine-readable standard
   (HL7 FHIR, W3C Web of Things), so units can be converted mechanically.
 - **Outcome `unknown` as a first-class result.** Without it, timeouts and
   send-and-hope actuators get reported as success or as `busy`, and agents
@@ -231,7 +361,8 @@ default is deny.
 
 ## Reference implementation
 
-In this repository (all `no_std`, no heap):
+The embedded crates build with `no_std` and use no heap. The stdio host,
+gateway and simulator use `std`.
 
 - `mcp-device`: tool descriptors as the single source of truth for strict
   validation, the device-side guard (leases, idempotency, intervals,
@@ -241,7 +372,7 @@ In this repository (all `no_std`, no heap):
   `mismatch`, external-change detection, a hazardous tool, dry-run, leases
   and conflicting arguments.
 - `mcp-host`: serves a device over MCP stdio, dual-era (2026-07-28 and
-  2025-11-25), including the confirmation round-trip.
+  2025-11-25), including confirmation and live state resources.
 - `heatpump`: an IR heat pump (mock IR), exercising `outcome: unknown`,
   commanded-state reporting, leases and compressor protection.
 - `mcp-serial`, `mcp-gateway`: Layer B. MCP tool calls carried in DCP v0.3
@@ -257,9 +388,8 @@ In this repository (all `no_std`, no heap):
 
 1. Should the safety class map to `destructiveHint` only for `hazardous`, or
    also for `actuate`?
-2. How should a server tell a modern client about asynchronous verification
-   results: a resource update on `subscriptions/listen`, or the roadmap's
-   server-initiated events?
+2. How should a resource update identify the exact command being verified
+   when several clients can change the same device?
 3. Leases as a tool argument (model-chosen) versus request `_meta`
    (client-chosen), or both?
 4. Layer B security: OSCORE directly, or a lighter counter + AEAD profile?
@@ -270,9 +400,11 @@ In this repository (all `no_std`, no heap):
 
 ## Next steps
 
-1. Report findings 1–3 to the DCP maintainer; finding 1 privately, as their
+1. Repeat the read-back scenario on a second device implementation and with
+   a client that validates preview results against the output schema.
+2. Report findings 1–3 to the DCP maintainer; finding 1 privately, as their
    SECURITY.md asks.
-2. Validate on hardware: the RGB light with a BH1750 or photoresistor on an
+3. Validate on hardware with the RGB light with a BH1750 or photoresistor on an
    ESP32.
-3. Open a discussion with MCP's Triggers & Events working group (device
+4. Open a discussion with MCP's Triggers & Events working group (device
    events) and propose the extension through the extensions process.

@@ -207,13 +207,13 @@ fn guard_min_interval_and_idempotency() {
         },
     );
     next.now_ms = 6_000;
-    next.idempotency_key = Some(fnv1a64(b"call-3"));
+    // Retry the same key once the delay has passed.
     assert!(matches!(g.admit(&next), Decision::Proceed { .. }));
 
     // Same key on another tool is refused.
     let mut other = req(&UNLOCK, 6_000);
     other.lease_ms = None;
-    other.idempotency_key = Some(fnv1a64(b"call-2"));
+    other.idempotency_key = r.idempotency_key;
     assert_eq!(g.admit(&other), Decision::KeyReused);
 }
 
@@ -287,4 +287,55 @@ fn dcp_style_crc(b: &[u8]) -> u16 {
         }
     }
     crc
+}
+
+#[test]
+fn slice_writer_remembers_overflow_even_if_the_suffix_fits() {
+    use core::fmt::Write;
+    let mut buf = [0; 2];
+    let mut w = SliceWriter::new(&mut buf);
+    w.write_str("{").unwrap();
+    assert!(w.write_str("\"on\":true").is_err());
+    let _ = w.write_str("}");
+    assert_eq!(w.finish(), None);
+    let mut w = SliceWriter::new(&mut buf);
+    w.write_str("{}").unwrap();
+    assert_eq!(w.finish(), Some("{}"));
+}
+
+#[test]
+fn guard_reserves_capacity_for_leases_and_intervals_before_acting() {
+    let mut g = Guard::<0, 1>::new();
+    let mut stop = req(&UNLOCK, 0);
+    stop.lease_ms = None;
+    stop.confirmed = true;
+    assert!(g.record(&stop, g.admit(&stop), Outcome::Applied));
+    let r = req(&SET, 0);
+    assert!(matches!(g.admit(&r), Decision::Proceed { .. }));
+    assert!(g.record(&r, g.admit(&r), Outcome::Mismatch));
+    assert_eq!(g.lease_remaining(&SET, 0), Some(10_000));
+    let other = Tool {
+        name: "second",
+        ..SET
+    };
+    assert_eq!(g.admit(&req(&other, 0)), Decision::Capacity);
+    assert!(matches!(g.admit(&stop), Decision::Proceed { .. }));
+    stop.idempotency_key = Some(1);
+    assert_eq!(g.admit(&stop), Decision::Capacity);
+}
+
+#[test]
+fn unrepresentable_deadlines_and_invalid_defaults_are_refused() {
+    let g = Guard::<1, 1>::new();
+    for ms in [0, 60_001] {
+        let mut tool = SET;
+        tool.lease.as_mut().unwrap().default_ms = Some(ms);
+        let mut r = req(&tool, 0);
+        r.lease_ms = None;
+        assert!(matches!(g.admit(&r), Decision::LeaseTooLong { .. }));
+    }
+    assert!(matches!(
+        g.admit(&req(&SET, u64::MAX)),
+        Decision::LeaseTooLong { .. }
+    ));
 }

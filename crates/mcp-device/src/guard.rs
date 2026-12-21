@@ -51,7 +51,7 @@ pub enum Decision {
     NeedsConfirmation,
     /// A lease is required but none was requested and there is no default.
     LeaseRequired,
-    /// Requested lease is zero or longer than the tool allows.
+    /// Lease is zero, exceeds the tool limit or overflows the clock.
     LeaseTooLong {
         /// The maximum the tool allows.
         max_ms: u32,
@@ -60,6 +60,8 @@ pub enum Decision {
     LeaseNotSupported,
     /// The idempotency key was already used for a different tool.
     KeyReused,
+    /// No slot for the requested policy. Do not act without tracking it.
+    Capacity,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -72,12 +74,14 @@ struct IdemEntry {
 #[derive(Debug, Clone, Copy)]
 struct ToolState {
     tool: u16,
-    last_applied_ms: Option<u64>,
+    last_applied_ms: u64,
     lease_until: Option<u64>,
 }
 
 /// Device-side policy state. `IDEM` bounds remembered idempotency keys
-/// (oldest evicted first); `TOOLS` bounds tools with interval or lease state.
+/// (oldest evicted first). Set `TOOLS` to the number of descriptors with
+/// an interval or lease. Slots belong to those tools for the guard's lifetime.
+/// Finish each admission with `record` before admitting another action.
 #[derive(Debug)]
 pub struct Guard<const IDEM: usize, const TOOLS: usize> {
     idem: [Option<IdemEntry>; IDEM],
@@ -105,6 +109,9 @@ impl<const IDEM: usize, const TOOLS: usize> Guard<IDEM, TOOLS> {
     pub fn admit(&self, req: &Request<'_>) -> Decision {
         let id = req.tool.id();
         if let Some(key) = req.idempotency_key {
+            if IDEM == 0 {
+                return Decision::Capacity;
+            }
             if let Some(e) = self.idem.iter().flatten().find(|e| e.key == key) {
                 return if e.tool == id {
                     Decision::Replay(e.outcome)
@@ -119,58 +126,70 @@ impl<const IDEM: usize, const TOOLS: usize> Guard<IDEM, TOOLS> {
         let lease_until = match (req.tool.lease, req.lease_ms) {
             (None, None) => None,
             (None, Some(_)) => return Decision::LeaseNotSupported,
-            (Some(spec), Some(ms)) if ms == 0 || ms > spec.max_ms => {
-                return Decision::LeaseTooLong {
-                    max_ms: spec.max_ms,
-                };
-            }
-            (Some(_), Some(ms)) => Some(req.now_ms + ms as u64),
-            (Some(spec), None) => match (spec.default_ms, spec.required) {
-                (Some(ms), _) => Some(req.now_ms + ms as u64),
-                (None, true) => return Decision::LeaseRequired,
-                (None, false) => None,
+            (Some(spec), requested) => match requested.or(spec.default_ms) {
+                Some(ms) => {
+                    let until = req.now_ms.checked_add(u64::from(ms));
+                    if ms == 0 || ms > spec.max_ms || until.is_none() {
+                        return Decision::LeaseTooLong {
+                            max_ms: spec.max_ms,
+                        };
+                    }
+                    until
+                }
+                None if spec.required => return Decision::LeaseRequired,
+                None => None,
             },
         };
-        if req.tool.min_interval_ms > 0 {
-            if let Some(last) = self.state(id).and_then(|s| s.last_applied_ms) {
-                let elapsed = req.now_ms.saturating_sub(last);
-                let min = req.tool.min_interval_ms as u64;
+        if needs_state(req.tool) {
+            if let Some(state) = self.state(id) {
+                let elapsed = req.now_ms.saturating_sub(state.last_applied_ms);
+                let min = u64::from(req.tool.min_interval_ms);
                 if elapsed < min {
                     return Decision::Deferred {
                         retry_after_ms: (min - elapsed) as u32,
                     };
                 }
+            } else if self.tools.iter().all(Option::is_some) {
+                return Decision::Capacity;
             }
         }
         Decision::Proceed { lease_until }
     }
 
-    /// Record what happened after acting on a `Proceed` decision. Returns
-    /// `false` if the tool table is full (interval and lease not tracked).
+    /// Record a completed action. Returns false for a non-Proceed decision
+    /// or if the caller interleaved admissions and exhausted the table.
     pub fn record(&mut self, req: &Request<'_>, decision: Decision, outcome: Outcome) -> bool {
+        let Decision::Proceed { lease_until } = decision else {
+            return false;
+        };
+        let id = req.tool.id();
         if let Some(key) = req.idempotency_key {
-            self.idem[self.next_idem] = Some(IdemEntry {
+            let Some(slot) = self.idem.get_mut(self.next_idem) else {
+                return false;
+            };
+            *slot = Some(IdemEntry {
                 key,
-                tool: req.tool.id(),
+                tool: id,
                 outcome,
             });
             self.next_idem = (self.next_idem + 1) % IDEM.max(1);
         }
-        if !outcome.may_have_acted() {
-            return true;
+        if outcome.may_have_acted() && needs_state(req.tool) {
+            // Slots are never freed, so the first vacancy follows all occupied slots.
+            let Some(slot) = self
+                .tools
+                .iter_mut()
+                .find(|s| s.is_none_or(|s| s.tool == id))
+            else {
+                return false;
+            };
+            *slot = Some(ToolState {
+                tool: id,
+                last_applied_ms: req.now_ms,
+                lease_until,
+            });
         }
-        let lease_until = match decision {
-            Decision::Proceed { lease_until } => lease_until,
-            _ => None,
-        };
-        match self.state_mut(req.tool.id()) {
-            Some(s) => {
-                s.last_applied_ms = Some(req.now_ms);
-                s.lease_until = lease_until;
-                true
-            }
-            None => false,
-        }
+        true
     }
 
     /// Pop one tool whose lease has expired at `now_ms`. Call until `None`
@@ -207,24 +226,8 @@ impl<const IDEM: usize, const TOOLS: usize> Guard<IDEM, TOOLS> {
     fn state(&self, id: u16) -> Option<&ToolState> {
         self.tools.iter().flatten().find(|s| s.tool == id)
     }
+}
 
-    fn state_mut(&mut self, id: u16) -> Option<&mut ToolState> {
-        let pos = match self
-            .tools
-            .iter()
-            .position(|s| matches!(s, Some(s) if s.tool == id))
-        {
-            Some(p) => p,
-            None => {
-                let free = self.tools.iter().position(Option::is_none)?;
-                self.tools[free] = Some(ToolState {
-                    tool: id,
-                    last_applied_ms: None,
-                    lease_until: None,
-                });
-                free
-            }
-        };
-        self.tools[pos].as_mut()
-    }
+fn needs_state(tool: &Tool) -> bool {
+    tool.min_interval_ms != 0 || tool.lease.is_some()
 }

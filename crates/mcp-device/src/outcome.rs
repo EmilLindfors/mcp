@@ -50,7 +50,7 @@ impl Outcome {
     pub const fn may_have_acted(&self) -> bool {
         matches!(
             self,
-            Outcome::Verified | Outcome::Applied | Outcome::Unknown
+            Outcome::Verified | Outcome::Applied | Outcome::Unknown | Outcome::Mismatch
         )
     }
 

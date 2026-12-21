@@ -8,7 +8,7 @@
 //!   built with, and refuses to start on a mismatch (firmware drift);
 //! - forwards calls, including idempotency keys, dry-run and a person's
 //!   confirmation (which [`mcp_host`] obtained through `input_required`);
-//! - reports a missing answer to an actuating call as outcome `unknown`
+//! - reports an actuating call without a conclusive reply as outcome `unknown`
 //!   (the device may have acted), never as success or a plain failure;
 //! - queues device events for the host's poll loop.
 
@@ -215,7 +215,9 @@ impl<P: Read + Write> SerialDevice<P> {
             "lease_required" => CallError::Policy(Decision::LeaseRequired),
             "lease_not_supported" => CallError::Policy(Decision::LeaseNotSupported),
             "idempotency_key_reused" => CallError::Policy(Decision::KeyReused),
+            "policy_capacity" => CallError::Policy(Decision::Capacity),
             "dry_run_unsupported" => CallError::DryRunUnsupported,
+            "delivery_unknown" => CallError::UnknownDelivery,
             _ => CallError::Transmit,
         }
     }
@@ -253,11 +255,13 @@ impl<P: Read + Write> Device for SerialDevice<P> {
             .find(|t| t.name == tool)
             .ok_or(CallError::UnknownTool)?;
         let seq = self.next_seq();
-        let wire = host::call(seq, &t, args, &meta).map_err(|_| CallError::Transmit)?;
-        self.port
-            .write_all(&wire)
-            .and_then(|()| self.port.flush())
-            .map_err(|_| CallError::Transmit)?;
+        let wire = host::call(seq, &t, args, &meta).map_err(|e| match e {
+            host::CodecError::ReservedArgument => CallError::Invalid(Reject::UnknownParam),
+            _ => CallError::Transmit,
+        })?;
+        // A write or flush error can arrive after the device saw the call.
+        // Look for its reply within the same deadline used on a healthy port.
+        let _ = self.port.write_all(&wire).and_then(|()| self.port.flush());
         match self.wait(seq) {
             Ok(Some(Incoming::Reply {
                 outcome: o, json, ..
@@ -271,16 +275,8 @@ impl<P: Read + Write> Device for SerialDevice<P> {
                 retry_ms,
                 ..
             })) => Err(Self::rebuild_error(&t, &code, param.as_deref(), retry_ms)),
-            // No answer. For anything that acts, the command may have been applied.
-            Ok(_) | Err(_) if !t.safety.read_only() && !meta.dry_run => {
-                let _ = out.write_str(
-                    "{\"timeout\":true,\"note\":\"No answer from the device. The command may or may not \
-                     have been applied: read the state before trying again, and reuse the same \
-                     idempotency key if you retry.\"}",
-                );
-                Ok(Outcome::Unknown)
-            }
-            _ => Err(CallError::Transmit),
+            _ if t.safety.read_only() || meta.dry_run => Err(CallError::Transmit),
+            _ => Err(CallError::UnknownDelivery),
         }
     }
 

@@ -32,7 +32,7 @@
 #[cfg(feature = "host")]
 pub mod host;
 
-use dcp_wire::cbor::{MapReader, MapWriter};
+use dcp_wire::cbor::{MapReader, MapWriter, Value};
 use dcp_wire::cobs::{Deframer, wrap};
 use dcp_wire::{Frame, HEADER_LEN, Header, Kind, Status, intent_id};
 use mcp_device::desc::table_digest;
@@ -59,26 +59,30 @@ pub fn status_of(e: &CallError) -> Status {
     }
 }
 
-/// Device side of the link. `N` bounds frame size in both directions.
-pub struct DeviceLink<const N: usize> {
-    rx: Deframer<N>,
+/// Device side of the link. `N` bounds the unframed reply, `RX` the encoded
+/// request (including CRC, excluding delimiters). Small calls and verbose
+/// replies can use different budgets, e.g. `DeviceLink<1024, 256>`.
+///
+/// The caller's output buffer doubles as temporary JSON storage. Its contents
+/// are unspecified unless a length is returned. Oversized responses are
+/// dropped, since a tool may already have acted by the time it runs out of space.
+pub struct DeviceLink<const N: usize, const RX: usize = N> {
+    rx: Deframer<RX>,
     scratch: [u8; N],
-    text: [u8; N],
 }
 
-impl<const N: usize> Default for DeviceLink<N> {
+impl<const N: usize, const RX: usize> Default for DeviceLink<N, RX> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> DeviceLink<N> {
+impl<const N: usize, const RX: usize> DeviceLink<N, RX> {
     /// An idle link.
     pub const fn new() -> Self {
         DeviceLink {
             rx: Deframer::new(),
             scratch: [0; N],
-            text: [0; N],
         }
     }
 
@@ -95,10 +99,9 @@ impl<const N: usize> DeviceLink<N> {
         now_ms: u64,
         out: &mut [u8],
     ) -> Option<usize> {
-        let DeviceLink { rx, scratch, text } = self;
-        let frame = rx.push(byte)?.ok()?;
-        let n = handle(dev, frame, now_ms, scratch, text)?;
-        framed(&scratch[..n], out)
+        let frame = self.rx.push(byte)?.ok()?;
+        let n = handle(dev, frame, now_ms, &mut self.scratch, out)?;
+        framed(&self.scratch[..n], out)
     }
 
     /// Drive the device's time-based behaviour; returns the wire bytes of an
@@ -109,9 +112,9 @@ impl<const N: usize> DeviceLink<N> {
         now_ms: u64,
         out: &mut [u8],
     ) -> Option<usize> {
-        let mut w = SliceWriter::new(&mut self.text);
+        let mut w = SliceWriter::new(out);
         let name = dev.poll(now_ms, &mut w)?;
-        let json = core::str::from_utf8(w.as_bytes()).ok()?;
+        let json = w.finish()?;
         let n = write_frame(
             &mut self.scratch,
             Header::new(Kind::Event, 0, intent_id(name)),
@@ -191,12 +194,20 @@ fn handle<D: Device + ?Sized>(
         dry_run: h.kind == Kind::DryRun,
         ..Default::default()
     };
-    if let Ok(Some(v)) = body.get(KEY_IDEM) {
-        meta.idempotency_key = v.as_i64().map(|i| i as u64);
+    // Validate controls before handing the arguments to the device. Even
+    // false is an explicit value and must not be repeated.
+    let mut confirmed = None;
+    for entry in body {
+        match entry.ok()? {
+            (KEY_IDEM, Value::Int(i)) if meta.idempotency_key.is_none() => {
+                meta.idempotency_key = Some(i as u64);
+            }
+            (KEY_CONFIRMED, Value::Bool(b)) if confirmed.is_none() => confirmed = Some(b),
+            (key, _) if key.starts_with('_') => return err(scratch, Status::Denied, "malformed"),
+            _ => {}
+        }
     }
-    if let Ok(Some(v)) = body.get(KEY_CONFIRMED) {
-        meta.confirmed = v.as_bool() == Some(true);
-    }
+    meta.confirmed = confirmed.unwrap_or(false);
     let mut args = body
         .filter_map(Result::ok)
         .filter(|(k, _)| !k.starts_with('_'))
@@ -204,7 +215,7 @@ fn handle<D: Device + ?Sized>(
 
     let mut w = SliceWriter::new(text);
     let result = dev.call(tool.name, &mut args, meta, &mut w);
-    let json = core::str::from_utf8(w.as_bytes()).ok()?;
+    let json = w.finish()?;
     match result {
         Ok(outcome) => write_frame(scratch, Header::new(Kind::Reply, h.seq, h.intent_id), |m| {
             m.str("o", outcome.as_str())?.str("s", json).map(|_| ())

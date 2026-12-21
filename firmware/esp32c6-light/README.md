@@ -64,3 +64,22 @@ to run if the firmware was built from a different tool description.
   second, and retry.
 - **Always `mismatch` with the sensor fitted?** Room light changes between
   calibration and use. Shield the sensor or recalibrate by resetting the board.
+
+## Link memory budget
+
+The light uses `DeviceLink<1024, 256>`. Each row counts bytes reserved for
+arrays, excluding bookkeeping, the device itself, HAL buffers and stack
+temporaries.
+
+| Buffer | Previously | Now |
+|---|---:|---:|
+| Incoming COBS packet including CRC | 1024 | 256 |
+| Outgoing frame before COBS | 1024 | 1024 |
+| Separate JSON scratch | 1024 | 0 |
+| Caller output, also used to stage JSON | 1033 | 1033 |
+| **Total** | **4105** | **2313** |
+
+The serial tests check the longest encoded light request against the receive
+budget. Recheck that bound when adding parameters. The device drops oversized
+packets until the next delimiter. A missing reply after a write still means
+the effect is unknown.

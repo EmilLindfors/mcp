@@ -268,3 +268,106 @@ fn unknown_tool_and_garbage() {
         [Incoming::Discover { seq: 10, .. }]
     ));
 }
+
+#[test]
+fn malformed_serial_controls_are_rejected_on_device() {
+    use dcp_wire::cbor::{MapWriter, Value::*};
+    use dcp_wire::{HEADER_LEN, Header, Kind, cobs};
+    for controls in [
+        vec![("_confirmed", Int(1))],
+        vec![("_confirmed", Bool(false)), ("_confirmed", Bool(true))],
+        vec![("_idem", Bool(false))],
+        vec![("_idem", Int(1)), ("_idem", Int(2))],
+        vec![("_other", Bool(true))],
+    ] {
+        let mut r = Rig::new();
+        let mut frame = [0; 128];
+        frame[..HEADER_LEN].copy_from_slice(&Header::new(Kind::Call, 1, SET_LIGHT.id()).to_bytes());
+        let mut m = MapWriter::new(&mut frame[HEADER_LEN..]).unwrap();
+        m.int("brightness", 50).unwrap();
+        for (k, v) in controls {
+            m.value(k, v).unwrap();
+        }
+        let n = HEADER_LEN + m.finish();
+        let mut wire = [0; 160];
+        let n = cobs::wrap(&frame[..n], &mut wire).unwrap();
+        let writes = r.world.borrow().writes;
+        let got = r.send(&wire[..n], 0);
+        assert!(
+            matches!(&got[..], [Incoming::Error {code, ..}] if code == "malformed"),
+            "{got:?}"
+        );
+        assert_eq!(r.world.borrow().writes, writes);
+    }
+}
+
+#[test]
+fn link_needs_only_receive_and_reply_storage() {
+    assert!(size_of::<DeviceLink<N>>() <= 2 * N + 2 * size_of::<usize>());
+}
+
+#[test]
+fn small_reply_budget_never_returns_partial_json() {
+    let mut r = Rig::new();
+    let mut link = DeviceLink::<96>::new();
+    let mut out = [0; DeviceLink::<96>::OUT_LEN];
+    let wire = host::call(
+        1,
+        &SET_LIGHT,
+        [("brightness", Int(50))],
+        &CallMeta::default(),
+    )
+    .unwrap();
+    let writes = r.world.borrow().writes;
+    for b in wire {
+        assert_eq!(link.push(&mut r.light, b, 0, &mut out), None);
+    }
+    assert!(r.world.borrow().writes > writes);
+}
+
+#[test]
+fn light_firmware_budget_fits_all_fields_and_resyncs_after_overflow() {
+    type Link = DeviceLink<1024, 256>;
+    assert!(size_of::<Link>() <= 1280 + 2 * size_of::<usize>());
+    let mut r = Rig::new();
+    let mut link = Link::new();
+    let mut out = [0; Link::OUT_LEN];
+    // Bound the longest names and encodings even for conflicting arguments.
+    let all = SET_LIGHT.params.iter().map(|p| (p.name, Number(100.0)));
+    let meta = CallMeta {
+        confirmed: true,
+        idempotency_key: Some(i64::MAX as u64),
+        ..Default::default()
+    };
+    let max = host::call(1, &SET_LIGHT, all, &meta).unwrap();
+    assert!(max.len() <= 256);
+    let mut wire = vec![1; 257];
+    wire.extend(host::call(2, &SET_LIGHT, [("brightness", Int(40))], &meta).unwrap());
+    let mut replies = vec![];
+    for b in wire {
+        if let Some(n) = link.push(&mut r.light, b, 0, &mut out) {
+            replies.extend(r.receive(&out[..n]));
+        }
+    }
+    assert!(matches!(&replies[..], [Incoming::Reply { seq: 2, .. }]));
+}
+
+#[test]
+fn incomplete_replies_cannot_stand_in_for_device_state() {
+    use dcp_wire::{HEADER_LEN, Header, Kind, cbor::MapWriter};
+    let mut frame = [0; 64];
+    frame[..HEADER_LEN]
+        .copy_from_slice(&Header::new(Kind::Reply, 2, rgb_light::READ_STATE.id()).to_bytes());
+    for wrong_type in [false, true] {
+        let mut m = MapWriter::new(&mut frame[HEADER_LEN..]).unwrap();
+        m.str("o", "applied").unwrap();
+        if wrong_type {
+            m.bool("s", false).unwrap();
+        }
+        let n = HEADER_LEN + m.finish();
+        assert!(matches!(
+            host::decode(&frame[..n]),
+            Err(host::CodecError::Unexpected("structuredContent"))
+        ));
+    }
+}

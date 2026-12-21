@@ -201,12 +201,26 @@ pub fn tools_list_result(w: &mut impl Write, tools: &[Tool], ttl_ms: u64) -> fmt
 pub struct SliceWriter<'b> {
     buf: &'b mut [u8],
     len: usize,
+    overflow: bool,
 }
 
 impl<'b> SliceWriter<'b> {
     /// Wrap a buffer.
     pub fn new(buf: &'b mut [u8]) -> Self {
-        SliceWriter { buf, len: 0 }
+        SliceWriter {
+            buf,
+            len: 0,
+            overflow: false,
+        }
+    }
+
+    /// Return the complete text, or `None` if any write failed. Useful when
+    /// the device cannot propagate formatting errors after actuation.
+    pub fn finish(self) -> Option<&'b str> {
+        if self.overflow {
+            return None;
+        }
+        core::str::from_utf8(&self.buf[..self.len]).ok()
     }
 
     /// Bytes written so far.
@@ -217,12 +231,12 @@ impl<'b> SliceWriter<'b> {
 
 impl Write for SliceWriter<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let end = self.len + s.len();
-        self.buf
-            .get_mut(self.len..end)
-            .ok_or(fmt::Error)?
-            .copy_from_slice(s.as_bytes());
-        self.len = end;
+        let Some(dest) = self.buf[self.len..].get_mut(..s.len()) else {
+            self.overflow = true;
+            return Err(fmt::Error);
+        };
+        dest.copy_from_slice(s.as_bytes());
+        self.len += s.len();
         Ok(())
     }
 }

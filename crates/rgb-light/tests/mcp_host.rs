@@ -229,7 +229,7 @@ fn hazardous_tool_confirmation_round_trip() {
     let accept = json!({"confirm": {"action": "accept", "content": {"approve": true}}});
     let decline = json!({"confirm": {"action": "decline"}});
 
-    // Declined: asked again, nothing flashes.
+    // Declining ends this challenge. A new request gets a fresh one.
     let r = h
         .handle(
             &strobe(
@@ -240,7 +240,12 @@ fn hazardous_tool_confirmation_round_trip() {
             1_000,
         )
         .unwrap();
-    assert_eq!(r["result"]["resultType"], "input_required");
+    assert_eq!(
+        r["result"]["_meta"][EXTENSION_ID]["reason"],
+        "confirmation_declined"
+    );
+    let new = h.handle(&strobe(2, 6.0, json!({})), 1_000).unwrap();
+    let state = new["result"]["requestState"].as_str().unwrap();
 
     // Accepted, but for different arguments than were approved: asked again.
     let r = h
@@ -256,7 +261,11 @@ fn hazardous_tool_confirmation_round_trip() {
     assert_eq!(r["result"]["resultType"], "input_required");
 
     // Tampered state: asked again.
-    let forged = format!("{}0", &state[..state.len() - 1]);
+    let forged = format!(
+        "{}{}",
+        &state[..state.len() - 1],
+        if state.ends_with('0') { 1 } else { 0 }
+    );
     let r = h
         .handle(
             &strobe(
@@ -342,7 +351,23 @@ fn idempotency_key_and_dry_run_via_meta() {
             5_000,
         )
         .unwrap();
-    assert_eq!(r["result"]["structuredContent"]["dry_run"], true);
+    let preview = &r["result"]["structuredContent"];
+    assert_eq!(preview["dry_run"], true);
+    let list = h.handle(&req(4, "tools/list", json!({})), 5_000).unwrap();
+    let tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "set_light")
+        .unwrap();
+    for field in tool["outputSchema"]["required"].as_array().unwrap() {
+        assert!(
+            preview.get(field.as_str().unwrap()).is_some(),
+            "missing {field}"
+        );
+    }
+    assert_eq!(preview["brightness"], 70);
+    assert_eq!(preview["would_set"]["brightness"], 5);
     assert_eq!(r["result"]["_meta"][EXTENSION_ID]["dryRun"], true);
     assert_eq!(world.borrow().writes, writes);
 }
@@ -369,4 +394,110 @@ fn poll_surfaces_device_events() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, "mismatch");
     assert_eq!(events[0].1["state"]["verification"], "mismatch");
+}
+
+#[test]
+fn legacy_state_resource_and_unknown_uris() {
+    let (world, mut h) = host();
+    let writes = world.borrow().writes;
+    let init = h
+        .handle(
+            &req(1, "initialize", json!({"protocolVersion":"2025-11-25"})),
+            0,
+        )
+        .unwrap();
+    assert!(init["result"]["capabilities"]["resources"].is_object());
+    let list = h.handle(&req(2, "resources/list", json!({})), 0).unwrap();
+    let uri = &list["result"]["resources"][0]["uri"];
+    assert_eq!(uri, "device://local/state");
+    let r = h
+        .handle(&req(3, "resources/read", json!({"uri":uri})), 0)
+        .unwrap();
+    assert!(r["result"]["contents"][0]["text"].is_string());
+    assert!(r["result"].get("resultType").is_none());
+    assert!(r["result"].get("ttlMs").is_none());
+    let missing = h
+        .handle(
+            &req(4, "resources/read", json!({"uri":"device://local/strobe"})),
+            0,
+        )
+        .unwrap();
+    assert_eq!(missing["error"]["code"], -32002);
+    assert_eq!(world.borrow().writes, writes);
+}
+
+#[test]
+fn confirmation_is_single_use_and_bound_to_call_controls() {
+    let (world, mut h) = host();
+    let first = h.handle(&strobe(1, 6.0, json!({})), 0).unwrap();
+    let retry = strobe(
+        2,
+        6.0,
+        json!({
+            "requestState":first["result"]["requestState"],
+            "inputResponses":{"confirm":{"action":"accept","content":{"approve":true}}}
+        }),
+    );
+    let mut changed = retry.clone();
+    changed["params"]["_meta"][EXTENSION_ID] = json!({"idempotencyKey":"second"});
+    let r = h.handle(&changed, 10).unwrap();
+    assert_eq!(r["result"]["resultType"], "input_required");
+    let r = h.handle(&retry, 20).unwrap();
+    assert_eq!(r["result"]["structuredContent"]["effect"], "strobe");
+    let writes = world.borrow().writes;
+    let r = h.handle(&retry, 20_000).unwrap();
+    assert_eq!(r["result"]["resultType"], "input_required");
+    assert_eq!(world.borrow().writes, writes);
+}
+
+#[test]
+fn modern_requests_validate_context_before_calling_hardware() {
+    let (world, mut h) = host();
+    let writes = world.borrow().writes;
+    let version = "io.modelcontextprotocol/protocolVersion";
+    let info = "io.modelcontextprotocol/clientInfo";
+    let caps = "io.modelcontextprotocol/clientCapabilities";
+    for (field, invalid) in [
+        (version, json!(42)),
+        (info, json!({"name":"test"})),
+        (caps, json!(null)),
+    ] {
+        let mut metadata = modern_meta(false);
+        metadata[field] = invalid;
+        let params = call_params("set_light", json!({"brightness":100}), metadata);
+        let r = h.handle(&req(1, "tools/call", params), 0).unwrap();
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+    }
+    let r = h.handle(&req(2, "server/discover", json!({})), 0).unwrap();
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let mut metadata = modern_meta(false);
+    metadata[version] = json!("1900-01-01");
+    let r = h
+        .handle(&req(3, "ping", json!({"_meta":metadata})), 0)
+        .unwrap();
+    assert_eq!(r["error"]["code"], -32022, "{r}");
+    assert_eq!(world.borrow().writes, writes);
+}
+
+#[test]
+fn url_only_elicitation_cannot_approve_a_form() {
+    let (world, mut h) = host();
+    let writes = world.borrow().writes;
+    let first = h.handle(&strobe(1, 6.0, json!({})), 0).unwrap();
+    let mut retry = strobe(
+        2,
+        6.0,
+        json!({
+            "requestState":first["result"]["requestState"],
+            "inputResponses":{"confirm":{"action":"accept","content":{"approve":true}}}
+        }),
+    );
+    retry["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+        json!({"elicitation":{"url":{}}});
+    let r = h.handle(&retry, 10).unwrap();
+    assert_eq!(
+        r["result"]["_meta"][EXTENSION_ID]["reason"], "needs_confirmation",
+        "{r}"
+    );
+    assert_eq!(world.borrow().writes, writes);
 }

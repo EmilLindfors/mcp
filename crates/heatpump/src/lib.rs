@@ -308,7 +308,7 @@ pub struct Snapshot {
 /// The heat pump device.
 pub struct HeatPump<IR> {
     ir: IR,
-    guard: Guard<8, 4>,
+    guard: Guard<8, 1>,
     state: Observed<Command>,
     last_outcome: Outcome,
     last_off_ms: Option<u64>,

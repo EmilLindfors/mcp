@@ -25,6 +25,7 @@ struct FakePort {
     out: VecDeque<u8>,
     clock: Rc<Cell<u64>>,
     mute: Rc<Cell<bool>>,
+    fail_flush: Rc<Cell<bool>>,
 }
 
 impl Write for FakePort {
@@ -44,6 +45,9 @@ impl Write for FakePort {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if self.fail_flush.replace(false) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         Ok(())
     }
 }
@@ -71,6 +75,7 @@ struct Rig {
     world: Room,
     clock: Rc<Cell<u64>>,
     mute: Rc<Cell<bool>>,
+    fail_flush: Rc<Cell<bool>>,
 }
 
 fn port() -> (Rig, FakePort) {
@@ -79,10 +84,12 @@ fn port() -> (Rig, FakePort) {
     light.calibrate(&mut || {}).unwrap();
     let clock = Rc::new(Cell::new(0));
     let mute = Rc::new(Cell::new(false));
+    let fail_flush = Rc::new(Cell::new(false));
     let rig = Rig {
         world,
         clock: clock.clone(),
         mute: mute.clone(),
+        fail_flush: fail_flush.clone(),
     };
     (
         rig,
@@ -92,6 +99,7 @@ fn port() -> (Rig, FakePort) {
             out: VecDeque::new(),
             clock,
             mute,
+            fail_flush,
         },
     )
 }
@@ -153,16 +161,17 @@ fn a_silent_device_means_outcome_unknown_for_actions() {
     let (rig, mut d) = connect();
     rig.mute.set(true);
     let mut out = String::new();
-    let o = d
+    let e = d
         .call(
             "set_light",
             &mut [("brightness", Int(70))].into_iter(),
             CallMeta::default(),
             &mut out,
         )
-        .unwrap();
-    assert_eq!(o, Outcome::Unknown);
-    assert!(out.contains("may or may not"));
+        .unwrap_err();
+    assert_eq!(e, CallError::UnknownDelivery);
+    assert_eq!(e.outcome(), Outcome::Unknown);
+    assert!(out.is_empty());
     assert!(
         rig.world.borrow().led.r > 0,
         "it did act; the gateway just didn't hear back"
@@ -183,6 +192,7 @@ fn a_silent_device_means_outcome_unknown_for_actions() {
 fn meta(elicitation: bool) -> Value {
     json!({
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "gateway-test", "version": "1"},
         "io.modelcontextprotocol/clientCapabilities": if elicitation { json!({"elicitation": {}}) } else { json!({}) },
     })
 }
@@ -263,4 +273,167 @@ fn mcp_end_to_end_with_confirmation_and_events() {
             .any(|(n, p)| *n == "mismatch" && p["state"]["verification"] == "mismatch"),
         "{events:?}"
     );
+}
+
+#[test]
+fn arguments_cannot_supply_serial_control_fields() {
+    for key in ["_confirmed", "_idem", "_other"] {
+        let (rig, d) = connect();
+        let mut h = Host::with_secret(d, [1; 32]);
+        let writes = rig.world.borrow().writes;
+        let r = h
+            .handle(
+                &tools_call(
+                    1,
+                    "strobe",
+                    json!({"rate_hz":5, "count":2, (key):true}),
+                    json!({}),
+                ),
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            r["result"]["_meta"][EXTENSION_ID]["reason"], "unknown_param",
+            "{r}"
+        );
+        assert_eq!(rig.world.borrow().writes, writes);
+    }
+}
+
+#[test]
+fn malformed_call_controls_never_become_live_commands() {
+    let (rig, d) = connect();
+    let mut h = Host::with_secret(d, [1; 32]);
+    let writes = rig.world.borrow().writes;
+    for extra in [
+        json!({"arguments":null}),
+        json!({"arguments":[]}),
+        json!({"_meta":false}),
+        json!({"_meta":{EXTENSION_ID:null}}),
+        json!({"_meta":{EXTENSION_ID:{"dryRun":"true"}}}),
+        json!({"_meta":{EXTENSION_ID:{"dry_run":true}}}),
+        json!({"_meta":{EXTENSION_ID:{"confirmed":true}}}),
+        json!({"_meta":{EXTENSION_ID:{"idempotencyKey":42}}}),
+        json!({"_meta":{EXTENSION_ID:{"idempotencyKey":""}}}),
+    ] {
+        let r = h
+            .handle(
+                &tools_call(1, "set_light", json!({"brightness":50}), extra),
+                0,
+            )
+            .unwrap();
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert_eq!(rig.world.borrow().writes, writes);
+    }
+}
+
+#[test]
+fn state_resource_reads_live_verification_without_actuating() {
+    let (rig, d) = connect();
+    let mut h = Host::with_secret(d, [1; 32]);
+    let request =
+        |method, params: Value| json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+    let modern = meta(false);
+    let discover = h
+        .handle(&request("server/discover", json!({"_meta":modern})), 0)
+        .unwrap();
+    let caps = &discover["result"]["capabilities"];
+    assert_eq!(caps["resources"], json!({}));
+    let uri = &caps["extensions"][EXTENSION_ID]["stateResource"];
+    assert_eq!(uri, "device://local/state");
+    let list = h
+        .handle(&request("resources/list", json!({"_meta":modern})), 0)
+        .unwrap();
+    assert_eq!(list["result"]["resources"][0]["uri"], *uri);
+    assert_eq!(
+        list["result"]["resources"][0]["mimeType"],
+        "application/json"
+    );
+    let read = request("resources/read", json!({"uri":uri,"_meta":modern}));
+    rig.world.borrow_mut().fault = Fault::Unplugged;
+    h.handle(
+        &tools_call(1, "set_light", json!({"brightness":100}), json!({})),
+        0,
+    )
+    .unwrap();
+    let writes = rig.world.borrow().writes;
+    for (time, verification) in [(0, "pending"), (500, "mismatch")] {
+        rig.clock.set(time);
+        h.poll(time);
+        let r = h.handle(&read, time).unwrap();
+        assert_eq!(r["result"]["resultType"], "complete");
+        assert_eq!(r["result"]["ttlMs"], 0);
+        let contents = &r["result"]["contents"][0];
+        assert_eq!(contents["uri"], *uri);
+        let state: Value = serde_json::from_str(contents["text"].as_str().unwrap()).unwrap();
+        assert_eq!(state["verification"], verification);
+    }
+    assert_eq!(rig.world.borrow().writes, writes);
+    rig.mute.set(true);
+    let r = h.handle(&read, 600).unwrap();
+    assert_eq!(r["error"]["code"], -32603, "never return a cached value");
+}
+
+#[test]
+fn failed_flush_leaves_effect_unknown_and_read_back_available() {
+    let (rig, d) = connect();
+    let mut h = Host::with_secret(d, [1; 32]);
+    rig.fail_flush.set(true);
+    rig.mute.set(true);
+    let r = h
+        .handle(
+            &tools_call(1, "set_light", json!({"brightness":70}), json!({})),
+            0,
+        )
+        .unwrap();
+    assert!(
+        rig.world.borrow().led.r > 0,
+        "write reached the device before flush failed"
+    );
+    assert_eq!(
+        r["result"]["_meta"][EXTENSION_ID]["outcome"], "unknown",
+        "{r}"
+    );
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert!(r["result"].get("structuredContent").is_none(), "{r}");
+    rig.mute.set(false);
+
+    let r = h
+        .handle(
+            &json!({
+                "jsonrpc":"2.0", "id":2, "method":"resources/read",
+                "params":{"uri":"device://local/state", "_meta":meta(false)}
+            }),
+            10,
+        )
+        .unwrap();
+    let state: Value =
+        serde_json::from_str(r["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(state["brightness"], 70);
+    assert_eq!(state["on"], true);
+
+    rig.fail_flush.set(true);
+    rig.mute.set(true);
+    let r = h
+        .handle(&tools_call(3, "read_state", json!({}), json!({})), 20)
+        .unwrap();
+    assert_eq!(r["result"]["_meta"][EXTENSION_ID]["outcome"], "failed");
+}
+
+#[test]
+fn device_reply_can_resolve_a_failed_flush() {
+    let (rig, d) = connect();
+    let mut h = Host::with_secret(d, [1; 32]);
+    rig.fail_flush.set(true);
+    let r = h
+        .handle(
+            &tools_call(1, "set_light", json!({"brightness":70}), json!({})),
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        r["result"]["_meta"][EXTENSION_ID]["outcome"], "applied",
+        "{r}"
+    );
+    assert_eq!(r["result"]["structuredContent"]["brightness"], 70);
 }

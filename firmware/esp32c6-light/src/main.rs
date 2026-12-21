@@ -31,9 +31,9 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 /// BH1750 address with ADDR tied low (or floating on most breakout boards).
 const BH1750_ADDR: u8 = 0x23;
-/// Frame budget for the serial link (in each direction).
-const N: usize = 1024;
-/// Give up on a byte the host isn't reading after this long.
+/// The largest call has six numeric parameters and two control fields.
+type Link = DeviceLink<1024, 256>;
+/// Bound time away from lease and effect processing even on a slow link.
 const TX_TIMEOUT_MS: u64 = 50;
 
 type Ws2812<'d> = RmtSmartLeds<'d, { buffer_size::<RGB8>(1) }, Blocking, RGB8, color_order::Rgb>;
@@ -89,8 +89,8 @@ fn now_ms() -> u64 {
 
 /// Write without blocking forever when no host is reading the port.
 fn send(usb: &mut UsbSerialJtag<'_, Blocking>, bytes: &[u8]) {
+    let start = now_ms();
     for &b in bytes {
-        let start = now_ms();
         loop {
             match usb.write_byte_nb(b) {
                 Ok(()) => break,
@@ -99,7 +99,6 @@ fn send(usb: &mut UsbSerialJtag<'_, Blocking>, bytes: &[u8]) {
             }
         }
     }
-    let start = now_ms();
     while let Err(nb::Error::WouldBlock) = usb.flush_tx_nb() {
         if now_ms() - start >= TX_TIMEOUT_MS {
             return;
@@ -129,17 +128,19 @@ fn main() -> ! {
     let _ = light.calibrate(&mut || delay.delay_millis(200));
 
     let mut usb = UsbSerialJtag::new(p.USB_DEVICE);
-    let mut link = DeviceLink::<N>::new();
-    let mut out = [0u8; DeviceLink::<N>::OUT_LEN];
+    let mut link = Link::new();
+    let mut out = [0u8; Link::OUT_LEN];
 
     loop {
-        let now = now_ms();
-        while let Ok(b) = usb.read_byte() {
-            if let Some(n) = link.push(&mut light, b, now, &mut out) {
+        // Poll even during a continuous stream of incoming bytes.
+        for _ in 0..64 {
+            let Ok(b) = usb.read_byte() else { break };
+            if let Some(n) = link.push(&mut light, b, now_ms(), &mut out) {
                 send(&mut usb, &out[..n]);
+                break;
             }
         }
-        if let Some(n) = link.poll(&mut light, now, &mut out) {
+        if let Some(n) = link.poll(&mut light, now_ms(), &mut out) {
             send(&mut usb, &out[..n]);
         }
     }

@@ -406,7 +406,7 @@ pub const TOOLS: &[Tool] = &[SET_LIGHT, BLINK, STROBE, OFF, READ_STATE];
 pub struct RgbLight<L, S> {
     led: L,
     sensor: S,
-    guard: Guard<8, 8>,
+    guard: Guard<8, 2>,
     state: Observed<LightState>,
     output: Rgb,
     last_outcome: Outcome,
@@ -577,10 +577,25 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         Outcome::Applied
     }
 
+    // Required fields of STATE_FIELDS always describe the current state,
+    // including when the rest of the response is a prediction.
+    fn begin_state(&self, now_ms: u64, w: &mut dyn Write) -> fmt::Result {
+        write!(
+            w,
+            "{{\"on\":{},\"brightness\":{},\"source\":\"{}\",\"verification\":\"{}\",\"age_s\":{},\"lease_s\":{}",
+            self.state.value.on,
+            self.state.value.brightness,
+            self.state.source.as_str(),
+            self.verification.as_str(),
+            self.state.age_ms(now_ms) / 1000,
+            self.guard.lease_remaining(&SET_LIGHT, now_ms).unwrap_or(0) / 1000
+        )
+    }
+
     /// Write the `structuredContent` for the current state.
     pub fn write_state(&self, now_ms: u64, w: &mut dyn Write) -> fmt::Result {
+        self.begin_state(now_ms, w)?;
         let s = self.state.value;
-        write!(w, "{{\"on\":{},\"brightness\":{}", s.on, s.brightness)?;
         match s.color {
             Color::Hue { hue, saturation } => write!(
                 w,
@@ -593,13 +608,11 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         let o = self.output;
         write!(
             w,
-            ",\"rgb\":[{},{},{}],\"source\":\"{}\",\"outcome\":\"{}\",\"verification\":\"{}\"",
+            ",\"rgb\":[{},{},{}],\"outcome\":\"{}\"",
             o.r,
             o.g,
             o.b,
-            self.state.source.as_str(),
-            self.last_outcome.as_str(),
-            self.verification.as_str()
+            self.last_outcome.as_str()
         )?;
         if let Verification::Mismatch {
             expected_lux,
@@ -624,12 +637,7 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
             Some(e) => write!(w, ",\"effect\":\"{}\"", e.name)?,
             None => w.write_str(",\"effect\":null")?,
         }
-        write!(
-            w,
-            ",\"age_s\":{},\"lease_s\":{}}}",
-            self.state.age_ms(now_ms) / 1000,
-            self.guard.lease_remaining(&SET_LIGHT, now_ms).unwrap_or(0) / 1000
-        )
+        w.write_char('}')
     }
 
     fn dry_run(
@@ -653,9 +661,10 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         };
         let decision = self.guard.admit(&req);
         let rgb = next.rgb();
+        let _ = self.begin_state(meta.now_ms, w);
         let _ = write!(
             w,
-            "{{\"dry_run\":true,\"admitted\":{},\"would_set\":{{\"on\":{},\"brightness\":{}}},\"rgb\":[{},{},{}]",
+            ",\"dry_run\":true,\"admitted\":{},\"would_set\":{{\"on\":{},\"brightness\":{}}},\"rgb\":[{},{},{}]",
             matches!(decision, Decision::Proceed { .. }),
             next.on,
             next.brightness,
