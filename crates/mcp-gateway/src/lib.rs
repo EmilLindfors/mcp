@@ -8,7 +8,7 @@
 //!   built with, and refuses to start on a mismatch (firmware drift);
 //! - forwards calls, including idempotency keys, dry-run and a person's
 //!   confirmation (which [`mcp_host`] obtained through `input_required`);
-//! - reports a missing answer to an actuating call as outcome `unknown`
+//! - reports an actuating call without a conclusive reply as outcome `unknown`
 //!   (the device may have acted), never as success or a plain failure;
 //! - queues device events for the host's poll loop.
 
@@ -258,34 +258,44 @@ impl<P: Read + Write> Device for SerialDevice<P> {
             host::CodecError::ReservedArgument => CallError::Invalid(Reject::UnknownParam),
             _ => CallError::Transmit,
         })?;
-        self.port
-            .write_all(&wire)
-            .and_then(|()| self.port.flush())
-            .map_err(|_| CallError::Transmit)?;
-        match self.wait(seq) {
-            Ok(Some(Incoming::Reply {
+        let reply = match self.port.write_all(&wire).and_then(|()| self.port.flush()) {
+            Ok(()) => self
+                .wait(seq)
+                .map_err(|_| "read_failed")
+                .and_then(|reply| reply.ok_or("timeout")),
+            Err(_) => Err("send_failed"),
+        };
+        let reason = match reply {
+            Ok(Incoming::Reply {
                 outcome: o, json, ..
-            })) => {
+            }) => {
                 let _ = out.write_str(&json);
-                Ok(outcome(&o))
+                return Ok(outcome(&o));
             }
-            Ok(Some(Incoming::Error {
+            Ok(Incoming::Error {
                 code,
                 param,
                 retry_ms,
                 ..
-            })) => Err(Self::rebuild_error(&t, &code, param.as_deref(), retry_ms)),
-            // No answer. For anything that acts, the command may have been applied.
-            Ok(_) | Err(_) if !t.safety.read_only() && !meta.dry_run => {
-                let _ = out.write_str(
-                    "{\"timeout\":true,\"note\":\"No answer from the device. The command may or may not \
-                     have been applied: read the state before trying again, and reuse the same \
-                     idempotency key if you retry.\"}",
-                );
-                Ok(Outcome::Unknown)
+            }) => {
+                return Err(Self::rebuild_error(&t, &code, param.as_deref(), retry_ms));
             }
-            _ => Err(CallError::Transmit),
+            Ok(_) => "unexpected_reply",
+            Err(reason) => reason,
+        };
+        if t.safety.read_only() || meta.dry_run {
+            return Err(CallError::Transmit);
         }
+
+        // Even a write or flush error can arrive after the device saw the call.
+        let _ = write!(
+            out,
+            "{{\"timeout\":{},\"reason\":\"{reason}\",\"note\":\"No conclusive reply from the device. \
+             The command may or may not have been applied. Read the state before trying again, \
+             and reuse the same idempotency key if you retry.\"}}",
+            reason == "timeout",
+        );
+        Ok(Outcome::Unknown)
     }
 
     fn poll(&mut self, _now_ms: u64, out: &mut dyn fmt::Write) -> Option<&'static str> {

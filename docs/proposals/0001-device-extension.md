@@ -329,7 +329,7 @@ cargo run --manifest-path interop/rmcp/Cargo.toml
 | Preview with a valid tool | No physical write and no outcome claiming application |
 | Duplicate or malformed controls | Request rejected before any write |
 | Repeat an accepted confirmation after cooldown | No second actuation |
-| Disconnect after sending an action | Unknown effect if no reply arrives |
+| Disconnect or report a flush error during an action | Unknown effect if no conclusive reply arrives |
 | Read after a lost reply | Current state or explicit read failure |
 | Lose the gateway during a lease | Device still attempts restoration at expiry |
 | Client ignores all extension metadata | Tools and resource remain usable, hazardous actions require approval |

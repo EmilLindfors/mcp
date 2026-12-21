@@ -25,6 +25,7 @@ struct FakePort {
     out: VecDeque<u8>,
     clock: Rc<Cell<u64>>,
     mute: Rc<Cell<bool>>,
+    fail_flush: Rc<Cell<bool>>,
 }
 
 impl Write for FakePort {
@@ -44,6 +45,9 @@ impl Write for FakePort {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if self.fail_flush.replace(false) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         Ok(())
     }
 }
@@ -71,6 +75,7 @@ struct Rig {
     world: Room,
     clock: Rc<Cell<u64>>,
     mute: Rc<Cell<bool>>,
+    fail_flush: Rc<Cell<bool>>,
 }
 
 fn port() -> (Rig, FakePort) {
@@ -79,10 +84,12 @@ fn port() -> (Rig, FakePort) {
     light.calibrate(&mut || {}).unwrap();
     let clock = Rc::new(Cell::new(0));
     let mute = Rc::new(Cell::new(false));
+    let fail_flush = Rc::new(Cell::new(false));
     let rig = Rig {
         world,
         clock: clock.clone(),
         mute: mute.clone(),
+        fail_flush: fail_flush.clone(),
     };
     (
         rig,
@@ -92,6 +99,7 @@ fn port() -> (Rig, FakePort) {
             out: VecDeque::new(),
             clock,
             mute,
+            fail_flush,
         },
     )
 }
@@ -363,4 +371,46 @@ fn state_resource_reads_live_verification_without_actuating() {
     rig.mute.set(true);
     let r = h.handle(&read, 600).unwrap();
     assert_eq!(r["error"]["code"], -32603, "never return a cached value");
+}
+
+#[test]
+fn failed_flush_leaves_effect_unknown_and_read_back_available() {
+    let (rig, d) = connect();
+    let mut h = Host::with_secret(d, [1; 32]);
+    rig.fail_flush.set(true);
+    let r = h
+        .handle(
+            &tools_call(1, "set_light", json!({"brightness":70}), json!({})),
+            0,
+        )
+        .unwrap();
+    assert!(
+        rig.world.borrow().led.r > 0,
+        "write reached the device before flush failed"
+    );
+    assert_eq!(
+        r["result"]["_meta"][EXTENSION_ID]["outcome"], "unknown",
+        "{r}"
+    );
+    assert_eq!(r["result"]["structuredContent"]["reason"], "send_failed");
+
+    let r = h
+        .handle(
+            &json!({
+                "jsonrpc":"2.0", "id":2, "method":"resources/read",
+                "params":{"uri":"device://local/state", "_meta":meta(false)}
+            }),
+            10,
+        )
+        .unwrap();
+    let state: Value =
+        serde_json::from_str(r["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(state["brightness"], 70);
+    assert_eq!(state["on"], true);
+
+    rig.fail_flush.set(true);
+    let r = h
+        .handle(&tools_call(3, "read_state", json!({}), json!({})), 20)
+        .unwrap();
+    assert_eq!(r["result"]["_meta"][EXTENSION_ID]["outcome"], "failed");
 }
