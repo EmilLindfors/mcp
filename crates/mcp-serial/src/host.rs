@@ -153,7 +153,7 @@ pub fn decode(frame: &[u8]) -> Result<Incoming, CodecError> {
         Kind::Reply => Ok(Incoming::Reply {
             seq: h.seq,
             outcome: text(&m, "o").ok_or(CodecError::Unexpected("outcome"))?,
-            json: text(&m, "s").unwrap_or_else(|| "{}".into()),
+            json: text(&m, "s").ok_or(CodecError::Unexpected("structuredContent"))?,
         }),
         Kind::Error => Ok(Incoming::Error {
             seq: h.seq,

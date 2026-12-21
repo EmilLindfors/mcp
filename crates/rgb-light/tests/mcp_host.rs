@@ -351,7 +351,23 @@ fn idempotency_key_and_dry_run_via_meta() {
             5_000,
         )
         .unwrap();
-    assert_eq!(r["result"]["structuredContent"]["dry_run"], true);
+    let preview = &r["result"]["structuredContent"];
+    assert_eq!(preview["dry_run"], true);
+    let list = h.handle(&req(4, "tools/list", json!({})), 5_000).unwrap();
+    let tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "set_light")
+        .unwrap();
+    for field in tool["outputSchema"]["required"].as_array().unwrap() {
+        assert!(
+            preview.get(field.as_str().unwrap()).is_some(),
+            "missing {field}"
+        );
+    }
+    assert_eq!(preview["brightness"], 70);
+    assert_eq!(preview["would_set"]["brightness"], 5);
     assert_eq!(r["result"]["_meta"][EXTENSION_ID]["dryRun"], true);
     assert_eq!(world.borrow().writes, writes);
 }

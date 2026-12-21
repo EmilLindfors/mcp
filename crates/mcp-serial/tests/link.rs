@@ -351,3 +351,23 @@ fn light_firmware_budget_fits_all_fields_and_resyncs_after_overflow() {
     }
     assert!(matches!(&replies[..], [Incoming::Reply { seq: 2, .. }]));
 }
+
+#[test]
+fn incomplete_replies_cannot_stand_in_for_device_state() {
+    use dcp_wire::{HEADER_LEN, Header, Kind, cbor::MapWriter};
+    let mut frame = [0; 64];
+    frame[..HEADER_LEN]
+        .copy_from_slice(&Header::new(Kind::Reply, 2, rgb_light::READ_STATE.id()).to_bytes());
+    for wrong_type in [false, true] {
+        let mut m = MapWriter::new(&mut frame[HEADER_LEN..]).unwrap();
+        m.str("o", "applied").unwrap();
+        if wrong_type {
+            m.bool("s", false).unwrap();
+        }
+        let n = HEADER_LEN + m.finish();
+        assert!(matches!(
+            host::decode(&frame[..n]),
+            Err(host::CodecError::Unexpected("structuredContent"))
+        ));
+    }
+}
