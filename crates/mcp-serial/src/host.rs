@@ -12,6 +12,8 @@ use crate::{DISCOVER_ID, KEY_CONFIRMED, KEY_IDEM};
 /// Errors building or parsing frames.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CodecError {
+    /// An argument tried to use the serial control namespace.
+    ReservedArgument,
     /// Wire-level problem.
     Wire(dcp_wire::Error),
     /// A frame that doesn't fit this binding.
@@ -88,6 +90,9 @@ pub fn call<'a>(
     };
     frame(Header::new(kind, seq, tool.id()), |m| {
         for (k, v) in args {
+            if k.starts_with('_') {
+                return Err(CodecError::ReservedArgument);
+            }
             match v {
                 ArgValue::Int(i) => m.int(k, i)?,
                 ArgValue::Number(f) => m.float(k, f)?,
@@ -108,7 +113,7 @@ pub fn call<'a>(
 
 fn frame(
     header: Header,
-    body: impl FnOnce(&mut MapWriter<'_>) -> Result<(), dcp_wire::Error>,
+    body: impl FnOnce(&mut MapWriter<'_>) -> Result<(), CodecError>,
 ) -> Result<Vec<u8>, CodecError> {
     let mut buf = vec![0u8; 2048];
     let mut m = MapWriter::new(&mut buf[HEADER_LEN..])?;

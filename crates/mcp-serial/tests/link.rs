@@ -268,3 +268,35 @@ fn unknown_tool_and_garbage() {
         [Incoming::Discover { seq: 10, .. }]
     ));
 }
+
+#[test]
+fn malformed_serial_controls_are_rejected_on_device() {
+    use dcp_wire::cbor::{MapWriter, Value::*};
+    use dcp_wire::{HEADER_LEN, Header, Kind, cobs};
+    for controls in [
+        vec![("_confirmed", Int(1))],
+        vec![("_confirmed", Bool(false)), ("_confirmed", Bool(true))],
+        vec![("_idem", Bool(false))],
+        vec![("_idem", Int(1)), ("_idem", Int(2))],
+        vec![("_other", Bool(true))],
+    ] {
+        let mut r = Rig::new();
+        let mut frame = [0; 128];
+        frame[..HEADER_LEN].copy_from_slice(&Header::new(Kind::Call, 1, SET_LIGHT.id()).to_bytes());
+        let mut m = MapWriter::new(&mut frame[HEADER_LEN..]).unwrap();
+        m.int("brightness", 50).unwrap();
+        for (k, v) in controls {
+            m.value(k, v).unwrap();
+        }
+        let n = HEADER_LEN + m.finish();
+        let mut wire = [0; 160];
+        let n = cobs::wrap(&frame[..n], &mut wire).unwrap();
+        let writes = r.world.borrow().writes;
+        let got = r.send(&wire[..n], 0);
+        assert!(
+            matches!(&got[..], [Incoming::Error {code, ..}] if code == "malformed"),
+            "{got:?}"
+        );
+        assert_eq!(r.world.borrow().writes, writes);
+    }
+}

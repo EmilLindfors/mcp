@@ -198,11 +198,18 @@ impl<D: Device> Host<D> {
             .and_then(Value::as_str)
             .ok_or_else(|| rpc_error(-32602, "tools/call needs a tool name".into(), None))?;
         let empty = Map::new();
-        let arguments = params
-            .get("arguments")
-            .and_then(Value::as_object)
-            .unwrap_or(&empty);
-        let ext = params.get("_meta").and_then(|m| m.get(EXTENSION_ID));
+        let arguments = match params.get("arguments") {
+            None => &empty,
+            Some(Value::Object(args)) => args,
+            _ => {
+                return Err(rpc_error(
+                    -32602,
+                    "arguments must be an object".into(),
+                    None,
+                ));
+            }
+        };
+        let mut meta = call_meta(params, now_ms)?;
 
         // Arrays and objects aren't valid for any device parameter.
         if let Some((k, _)) = arguments
@@ -217,20 +224,8 @@ impl<D: Device> Host<D> {
             ));
         }
         let digest = args_digest(name, arguments);
-        let confirmed =
+        meta.confirmed =
             matches!(era, Era::Modern { .. }) && self.confirmation_ok(params, &digest, now_ms);
-        let meta = CallMeta {
-            now_ms,
-            idempotency_key: ext
-                .and_then(|e| e.get("idempotencyKey"))
-                .and_then(Value::as_str)
-                .map(|k| mcp_device::fnv1a64(k.as_bytes())),
-            confirmed,
-            dry_run: ext
-                .and_then(|e| e.get("dryRun"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        };
 
         let mut it = arguments.iter().map(|(k, v)| (k.as_str(), to_arg(v)));
         let mut out = String::new();
@@ -381,6 +376,43 @@ impl<D: Device> Host<D> {
     pub fn legacy_version(&self) -> Option<&str> {
         self.legacy.as_ref().map(|l| l.version.as_str())
     }
+}
+
+// Unknown controls could be misspelled safety instructions. Only the device
+// extension is closed. Other MCP metadata belongs to the caller.
+fn call_meta(params: &Value, now_ms: u64) -> Result<CallMeta, Value> {
+    let mut meta = CallMeta {
+        now_ms,
+        ..CallMeta::default()
+    };
+    let Some(raw) = params.get("_meta") else {
+        return Ok(meta);
+    };
+    let fields = raw
+        .as_object()
+        .ok_or_else(|| rpc_error(-32602, "_meta must be an object".into(), None))?;
+    let Some(ext) = fields.get(EXTENSION_ID) else {
+        return Ok(meta);
+    };
+    let controls = ext
+        .as_object()
+        .ok_or_else(|| rpc_error(-32602, format!("{EXTENSION_ID} must be an object"), None))?;
+    for (field, value) in controls {
+        match (field.as_str(), value) {
+            ("dryRun", Value::Bool(dry)) => meta.dry_run = *dry,
+            ("idempotencyKey", Value::String(key)) if !key.is_empty() => {
+                meta.idempotency_key = Some(mcp_device::fnv1a64(key.as_bytes()));
+            }
+            _ => {
+                return Err(rpc_error(
+                    -32602,
+                    format!("Invalid {EXTENSION_ID} control: {field}"),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(meta)
 }
 
 fn to_arg(v: &Value) -> ArgValue<'_> {

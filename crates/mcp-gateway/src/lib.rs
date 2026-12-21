@@ -253,7 +253,10 @@ impl<P: Read + Write> Device for SerialDevice<P> {
             .find(|t| t.name == tool)
             .ok_or(CallError::UnknownTool)?;
         let seq = self.next_seq();
-        let wire = host::call(seq, &t, args, &meta).map_err(|_| CallError::Transmit)?;
+        let wire = host::call(seq, &t, args, &meta).map_err(|e| match e {
+            host::CodecError::ReservedArgument => CallError::Invalid(Reject::UnknownParam),
+            _ => CallError::Transmit,
+        })?;
         self.port
             .write_all(&wire)
             .and_then(|()| self.port.flush())

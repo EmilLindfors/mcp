@@ -264,3 +264,55 @@ fn mcp_end_to_end_with_confirmation_and_events() {
         "{events:?}"
     );
 }
+
+#[test]
+fn arguments_cannot_supply_serial_control_fields() {
+    for key in ["_confirmed", "_idem", "_other"] {
+        let (rig, d) = connect();
+        let mut h = Host::with_secret(d, [1; 32]);
+        let writes = rig.world.borrow().writes;
+        let r = h
+            .handle(
+                &tools_call(
+                    1,
+                    "strobe",
+                    json!({"rate_hz":5, "count":2, (key):true}),
+                    json!({}),
+                ),
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            r["result"]["_meta"][EXTENSION_ID]["reason"], "unknown_param",
+            "{r}"
+        );
+        assert_eq!(rig.world.borrow().writes, writes);
+    }
+}
+
+#[test]
+fn malformed_call_controls_never_become_live_commands() {
+    let (rig, d) = connect();
+    let mut h = Host::with_secret(d, [1; 32]);
+    let writes = rig.world.borrow().writes;
+    for extra in [
+        json!({"arguments":null}),
+        json!({"arguments":[]}),
+        json!({"_meta":false}),
+        json!({"_meta":{EXTENSION_ID:null}}),
+        json!({"_meta":{EXTENSION_ID:{"dryRun":"true"}}}),
+        json!({"_meta":{EXTENSION_ID:{"dry_run":true}}}),
+        json!({"_meta":{EXTENSION_ID:{"confirmed":true}}}),
+        json!({"_meta":{EXTENSION_ID:{"idempotencyKey":42}}}),
+        json!({"_meta":{EXTENSION_ID:{"idempotencyKey":""}}}),
+    ] {
+        let r = h
+            .handle(
+                &tools_call(1, "set_light", json!({"brightness":50}), extra),
+                0,
+            )
+            .unwrap();
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert_eq!(rig.world.borrow().writes, writes);
+    }
+}
