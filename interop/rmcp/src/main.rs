@@ -103,6 +103,7 @@ async fn exercise(server: &Path, modern: bool) -> Result<(), Box<dyn Error>> {
         .expect("set_light");
     assert_eq!(set.meta.as_ref().unwrap()[DEVICE]["dryRun"], true);
 
+    assert!(client.list_all_resource_templates().await?.is_empty());
     let resources = client.list_all_resources().await?;
     let [state] = resources.as_slice() else {
         panic!("expected one resource: {resources:?}")

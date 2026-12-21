@@ -232,13 +232,19 @@ trust the client and gateway or require a local physical interlock.
 |---|---|
 | `verified` | Applied and confirmed by a reading |
 | `applied` | Applied by the device itself, no independent confirmation |
-| `unknown` | Emitted but unobservable (IR, RF, a timeout after sending) |
+| `unknown` | The effect is unobservable or delivery is uncertain |
 | `mismatch` | Emitted, but a reading contradicts the expected effect (dead channel, unplugged load, external override) |
 | `deferred` | Not done now; includes `retryAfterMs` |
 | `rejected` / `failed` | Nothing was emitted (`isError: true`) |
 
 Reported state carries `source` (`measured`, `commanded`, `estimated`) and
 its age, so a model doesn't confuse "what I asked for" with "what is true".
+
+If a gateway cannot obtain a conclusive reply, it reports `outcome: unknown`
+with `isError: true`, a text diagnostic and no `structuredContent`. An
+indeterminate delivery cannot supply state that satisfies the tool's output
+schema. A device with a valid result of its own can use `unknown` for an
+unobservable effect, such as a command emitted via IR.
 
 On a preview the result metadata contains `dryRun: true` and omits the
 actuation outcome. Successful previews must still satisfy `outputSchema`.

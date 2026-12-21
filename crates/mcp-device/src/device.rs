@@ -24,7 +24,7 @@ pub struct CallMeta {
     pub dry_run: bool,
 }
 
-/// A call that did not run. Maps to an MCP tool error (`isError: true`),
+/// A call without a successful tool result. Maps to an MCP tool error (`isError: true`),
 /// except `NeedsConfirmation`, which a host turns into an `input_required`
 /// result when the client can ask a human.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,8 +37,10 @@ pub enum CallError {
     Policy(Decision),
     /// The tool does not support dry-run.
     DryRunUnsupported,
-    /// The driver failed; nothing was emitted.
+    /// The driver failed without emitting an action.
     Transmit,
+    /// The transport could not confirm what happened. The device may have acted.
+    UnknownDelivery,
 }
 
 impl CallError {
@@ -57,6 +59,7 @@ impl CallError {
             CallError::Policy(_) => "policy",
             CallError::DryRunUnsupported => "dry_run_unsupported",
             CallError::Transmit => "transmit_failed",
+            CallError::UnknownDelivery => "delivery_unknown",
         }
     }
 
@@ -68,6 +71,7 @@ impl CallError {
             }
             CallError::Invalid(r) => Outcome::Rejected(r),
             CallError::Transmit => Outcome::Failed,
+            CallError::UnknownDelivery => Outcome::Unknown,
             _ => Outcome::Rejected(Reject::UnknownParam),
         }
     }

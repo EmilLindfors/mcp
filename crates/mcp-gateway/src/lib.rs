@@ -217,6 +217,7 @@ impl<P: Read + Write> SerialDevice<P> {
             "idempotency_key_reused" => CallError::Policy(Decision::KeyReused),
             "policy_capacity" => CallError::Policy(Decision::Capacity),
             "dry_run_unsupported" => CallError::DryRunUnsupported,
+            "delivery_unknown" => CallError::UnknownDelivery,
             _ => CallError::Transmit,
         }
     }
@@ -258,44 +259,25 @@ impl<P: Read + Write> Device for SerialDevice<P> {
             host::CodecError::ReservedArgument => CallError::Invalid(Reject::UnknownParam),
             _ => CallError::Transmit,
         })?;
-        let reply = match self.port.write_all(&wire).and_then(|()| self.port.flush()) {
-            Ok(()) => self
-                .wait(seq)
-                .map_err(|_| "read_failed")
-                .and_then(|reply| reply.ok_or("timeout")),
-            Err(_) => Err("send_failed"),
-        };
-        let reason = match reply {
-            Ok(Incoming::Reply {
+        // A write or flush error can arrive after the device saw the call.
+        // Look for its reply within the same deadline used on a healthy port.
+        let _ = self.port.write_all(&wire).and_then(|()| self.port.flush());
+        match self.wait(seq) {
+            Ok(Some(Incoming::Reply {
                 outcome: o, json, ..
-            }) => {
+            })) => {
                 let _ = out.write_str(&json);
-                return Ok(outcome(&o));
+                Ok(outcome(&o))
             }
-            Ok(Incoming::Error {
+            Ok(Some(Incoming::Error {
                 code,
                 param,
                 retry_ms,
                 ..
-            }) => {
-                return Err(Self::rebuild_error(&t, &code, param.as_deref(), retry_ms));
-            }
-            Ok(_) => "unexpected_reply",
-            Err(reason) => reason,
-        };
-        if t.safety.read_only() || meta.dry_run {
-            return Err(CallError::Transmit);
+            })) => Err(Self::rebuild_error(&t, &code, param.as_deref(), retry_ms)),
+            _ if t.safety.read_only() || meta.dry_run => Err(CallError::Transmit),
+            _ => Err(CallError::UnknownDelivery),
         }
-
-        // Even a write or flush error can arrive after the device saw the call.
-        let _ = write!(
-            out,
-            "{{\"timeout\":{},\"reason\":\"{reason}\",\"note\":\"No conclusive reply from the device. \
-             The command may or may not have been applied. Read the state before trying again, \
-             and reuse the same idempotency key if you retry.\"}}",
-            reason == "timeout",
-        );
-        Ok(Outcome::Unknown)
     }
 
     fn poll(&mut self, _now_ms: u64, out: &mut dyn fmt::Write) -> Option<&'static str> {

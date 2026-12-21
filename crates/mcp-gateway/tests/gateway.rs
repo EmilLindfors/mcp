@@ -161,16 +161,17 @@ fn a_silent_device_means_outcome_unknown_for_actions() {
     let (rig, mut d) = connect();
     rig.mute.set(true);
     let mut out = String::new();
-    let o = d
+    let e = d
         .call(
             "set_light",
             &mut [("brightness", Int(70))].into_iter(),
             CallMeta::default(),
             &mut out,
         )
-        .unwrap();
-    assert_eq!(o, Outcome::Unknown);
-    assert!(out.contains("may or may not"));
+        .unwrap_err();
+    assert_eq!(e, CallError::UnknownDelivery);
+    assert_eq!(e.outcome(), Outcome::Unknown);
+    assert!(out.is_empty());
     assert!(
         rig.world.borrow().led.r > 0,
         "it did act; the gateway just didn't hear back"
@@ -378,6 +379,7 @@ fn failed_flush_leaves_effect_unknown_and_read_back_available() {
     let (rig, d) = connect();
     let mut h = Host::with_secret(d, [1; 32]);
     rig.fail_flush.set(true);
+    rig.mute.set(true);
     let r = h
         .handle(
             &tools_call(1, "set_light", json!({"brightness":70}), json!({})),
@@ -392,7 +394,9 @@ fn failed_flush_leaves_effect_unknown_and_read_back_available() {
         r["result"]["_meta"][EXTENSION_ID]["outcome"], "unknown",
         "{r}"
     );
-    assert_eq!(r["result"]["structuredContent"]["reason"], "send_failed");
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert!(r["result"].get("structuredContent").is_none(), "{r}");
+    rig.mute.set(false);
 
     let r = h
         .handle(
@@ -409,8 +413,27 @@ fn failed_flush_leaves_effect_unknown_and_read_back_available() {
     assert_eq!(state["on"], true);
 
     rig.fail_flush.set(true);
+    rig.mute.set(true);
     let r = h
         .handle(&tools_call(3, "read_state", json!({}), json!({})), 20)
         .unwrap();
     assert_eq!(r["result"]["_meta"][EXTENSION_ID]["outcome"], "failed");
+}
+
+#[test]
+fn device_reply_can_resolve_a_failed_flush() {
+    let (rig, d) = connect();
+    let mut h = Host::with_secret(d, [1; 32]);
+    rig.fail_flush.set(true);
+    let r = h
+        .handle(
+            &tools_call(1, "set_light", json!({"brightness":70}), json!({})),
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        r["result"]["_meta"][EXTENSION_ID]["outcome"], "applied",
+        "{r}"
+    );
+    assert_eq!(r["result"]["structuredContent"]["brightness"], 70);
 }

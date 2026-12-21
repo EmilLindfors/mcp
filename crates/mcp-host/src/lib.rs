@@ -120,6 +120,9 @@ impl<D: Device> Host<D> {
             "resources/list" => self
                 .era(&params, false)
                 .map(|era| self.resources_list(&era)),
+            "resources/templates/list" if self.state_tool().is_some() => self
+                .era(&params, false)
+                .map(|era| cacheable(&era, json!({"resourceTemplates":[]}), 3_600_000)),
             "resources/read" => self
                 .era(&params, false)
                 .and_then(|era| self.resources_read(&params, &era, now_ms)),
@@ -419,6 +422,7 @@ impl<D: Device> Host<D> {
                     CallError::Policy(Decision::Deferred { retry_after_ms }) => {
                         format!("deferred: try again in {retry_after_ms} ms")
                     }
+                    CallError::UnknownDelivery => "No conclusive reply from the device. Read the state before trying again, and reuse the same idempotency key if you retry.".into(),
                     other => other.code().to_string(),
                 };
                 let mut r = self.tool_error(era, e.code(), &detail, retry);
