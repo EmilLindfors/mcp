@@ -24,7 +24,7 @@ header a { text-decoration: none; }
 nav { display: flex; gap: 1.5rem; }
 a { color: inherit; text-decoration-color: var(--lamp); text-decoration-thickness: 2px; text-underline-offset: 3px; }
 a:hover { background: color-mix(in srgb, var(--lamp) 25%, transparent); }
-:focus-visible { outline: 3px solid var(--lamp); outline-offset: 2px; }
+:focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
 h1 { font-size: clamp(2.1rem, 6vw, 3.6rem); line-height: 1.08; letter-spacing: -.03em; margin: 2.5rem 0 1rem; text-wrap: balance; }
 h2 { font-size: 1.7rem; line-height: 1.2; letter-spacing: -.015em; margin: 4rem 0 .75rem; }
 h3 { font-size: 1.15rem; margin: 2rem 0 .5rem; }
@@ -56,12 +56,13 @@ button { font: inherit; color: inherit; background: none; border: 1px solid var(
 button:hover:enabled { border-color: var(--lamp); }
 button:disabled { opacity: .5; cursor: default; }
 button.main { background: var(--lamp); border-color: var(--lamp); color: #16181b; font-weight: 600; }
+.room button:focus-visible { outline-color: #fff; }
 .room button { position: absolute; right: 1rem; top: 1rem; background: #0a0b0d; color: #fff; border-color: #888; }
 #hint { margin: 0 0 .75rem; font-weight: 600; }
 .buttons { display: flex; flex-wrap: wrap; gap: .5rem; }
-#log { list-style: none; margin: 1rem 0 0; padding: 0; height: 17.5rem; overflow-y: auto; }
-#log li { margin: 0; padding: .5rem 0 .5rem .8rem; border-left: 3px solid var(--line); }
-#log li + li { margin-top: .5rem; }
+#log { margin: 1rem 0 0; height: 17.5rem; overflow-y: auto; }
+#log div { padding: .5rem 0 .5rem .8rem; border-left: 3px solid var(--line); }
+#log div + div { margin-top: .5rem; }
 #log .asked { border-color: transparent; padding-bottom: 0; color: var(--soft); }
 #log .wrong { border-color: var(--lamp); }
 #log b { display: block; }

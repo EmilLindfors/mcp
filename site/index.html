@@ -29,15 +29,15 @@
 
 <main>
 <h1>The AI says the light is on. Is it?</h1>
-<p class="lead">When an AI assistant uses a tool, “success” means that the code ran. It doesn’t
-mean that anything happened in the room. <b>mcp_rs</b> is a small
+<p class="lead">When an AI assistant uses a tool, “success” often only means that the code ran, not
+that anything happened in the room. <b>mcp_rs</b> is a small
 <a href="https://modelcontextprotocol.io">MCP</a> server in Rust, made to run on the
-microcontroller itself, so that the device can answer for what it did.</p>
+microcontroller itself, so that the device can answer for what it did. So far it has only run with simulated
+hardware.</p>
 
 <section id="demo" aria-label="Demo">
   <div class="room">
-    <svg viewBox="0 0 400 330" role="img" aria-labelledby="lamp-state">
-      <title id="lamp-state">A lamp that is off</title>
+    <svg viewBox="0 0 400 330" role="img" aria-label="A lamp that is off">
       <defs>
         <radialGradient id="halo"><stop offset="0" stop-color="var(--glow)" stop-opacity=".85"/><stop offset=".35" stop-color="var(--glow)" stop-opacity=".28"/><stop offset="1" stop-color="var(--glow)" stop-opacity="0"/></radialGradient>
       </defs>
@@ -63,21 +63,22 @@ microcontroller itself, so that the device can answer for what it did.</p>
       <button type="button" data-do="tooMuch" disabled>Set to 500%</button>
       <button type="button" data-do="strobe" disabled>Strobe</button>
     </div>
-    <ol id="log" role="log" aria-label="What the client asked and the device answered"></ol>
+    <div id="log" role="log" tabindex="0" aria-label="What the client asked and the device answered"></div>
   </div>
   <details>
     <summary>Show the last MCP messages</summary>
     <pre id="messages" tabindex="0"></pre>
   </details>
 </section>
-<p class="note">This is the real server and lamp code, compiled to WebAssembly. Only the room, the
-lamp and its light sensor are simulated. Nothing you do here leaves your browser.</p>
+<p class="note">This is the real server and lamp code, compiled to WebAssembly. The room, the
+lamp and its light sensor are simulated. There’s no AI here: this page is the MCP client. Nothing you
+do leaves your browser.</p>
 <noscript><p class="note">The demo needs JavaScript. With the plug pulled, the lamp’s first answer
 is <code>applied</code>, and a moment later <code>mismatch</code>: expected 270 lux, measured 40.</p></noscript>
 
 <h2>“I don’t know” is a valid answer</h2>
-<p>Every action ends in an outcome, and the device says how it knows. The model gets the same
-information in the state it reads back, so it can say “I couldn’t confirm that” and be right. The most important ones:</p>
+<p>Every action ends in an outcome. The lamp also puts it in the state that the model reads, so
+the model can say “I couldn’t confirm that” and be right.</p>
 <table>
   <tr><th scope="row"><code>verified</code></th><td>Done, and a sensor agrees.</td></tr>
   <tr><th scope="row"><code>applied</code></th><td>The device did its part. Nothing has checked the effect.</td></tr>
@@ -87,23 +88,26 @@ information in the state it reads back, so it can say “I couldn’t confirm th
 </table>
 
 <h2>The limits live in the device</h2>
-<p>A prompt is not a safety mechanism. These rules run next to the hardware, so they hold when the
-model is wrong or the connection is gone.</p>
+<p>A prompt is not a safety mechanism. These rules run in the server, next to the hardware, so they
+hold when the model is wrong.</p>
 <dl>
-  <dt>Time limits</dt><dd>“Heat for 30 minutes” ends after 30 minutes, also if the client has crashed.</dd>
-  <dt>Safe retries</dt><dd>A lost reply can be retried with the same key, without feeding the cat twice.</dd>
+  <dt>Time limits</dt><dd>“Heat for 30 minutes” ends after 30 minutes, also if the client has crashed, as long as the device has power. Over stdio the server stops with its client, so use that only for simulations.</dd>
+  <dt>Safe retries</dt><dd>After a lost reply, a client can try again with the same key, without feeding the cat twice. The lamp remembers the last 8 keys.</dd>
   <dt>Previews</dt><dd>A client can ask what would happen, and nothing moves.</dd>
-  <dt>Approval</dt><dd>Dangerous actions need a person’s yes, every time. If the client can’t ask, the answer is no.</dd>
+  <dt>Approval</dt><dd>The server asks for a person’s yes before each dangerous action. If the client can’t ask, the answer is no. The server has to trust that the client really asks.</dd>
   <dt>Strict arguments</dt><dd>500% is an error, not 100%. So is the text <code>"false"</code> where a yes or no belongs.</dd>
 </dl>
+<p>Retries and previews need a client that supports the extension, and ordinary clients don’t yet.
+The rest works with any MCP client.</p>
 
 <h2>Small enough for the chip</h2>
-<p>There’s no gateway and no cloud service in between. The firmware joins the WiFi and serves MCP
-over HTTPS by itself. A board without a network can be reached over USB. <a href="#status">None of it
+<p>Over WiFi, there’s no gateway and no cloud service in between: the firmware is made to serve MCP
+over HTTPS by itself. The lamp can also be used over USB,
+where a small program on your computer is the MCP server. <a href="#status">None of it
 has run on a real board yet.</a></p>
 <table>
-  <tr><th scope="row">Flash</th><td>107 KB for the server and the lamp on an ESP32-C6’s processor, without WiFi and TLS</td></tr>
-  <tr><th scope="row">Memory</th><td>A 4 KB buffer for the request and 1 KB for the state. No heap, except for TLS</td></tr>
+  <tr><th scope="row">Flash</th><td>107 KB for the MCP server and the lamp on an ESP32-C6’s processor. The whole firmware, with networking and TLS, is 1.1 MB</td></tr>
+  <tr><th scope="row">Memory</th><td>The server needs no heap, and about 9 KB of buffers per connection. The whole firmware reserves about 400 KB, mostly for WiFi and TLS</td></tr>
   <tr><th scope="row">Rust</th><td><code>no_std</code>, and no <code>unsafe</code> in the server</td></tr>
   <tr><th scope="row">Protocol</th><td>MCP 2026-07-28 and three older versions, over HTTP or stdio</td></tr>
 </table>
@@ -120,8 +124,8 @@ can start a program, too.</p>
 <h3>Make your own device</h3>
 <pre tabindex="0"><code>[dependencies]
 mcp_rs = { git = "https://github.com/EmilLindfors/mcp", version = "0.2", features = ["std"] }</code></pre>
-<p>You describe each tool once. The device checks arguments against the description, and clients
-get it as JSON Schema with units.</p>
+<p>You describe each tool once. One call checks arguments against the description, and clients get
+it as JSON Schema with units.</p>
 <pre tabindex="0"><code>static SET_HEAT: Tool = Tool {
     params: &amp;[Param {
         name: "target",
@@ -135,7 +139,7 @@ get it as JSON Schema with units.</p>
 <p>Then implement the trait <code>Device</code>, with a function for calls and one for what the
 device does by itself. The
 <a href="https://github.com/EmilLindfors/mcp/tree/master/crates/mcp_rs#example">complete example</a>
-is a relay in about 100 lines.</p>
+is a relay in 110 lines.</p>
 
 <h3>Put it on a board</h3>
 <p>The repository has <a href="https://github.com/EmilLindfors/mcp/tree/master/firmware/esp32c6-light">firmware
@@ -151,8 +155,8 @@ sensor by asking about it.</p>
   ordinary tools.</li>
   <li><b>It’s only a server, for one device.</b> For clients or a general server, use the official SDK,
   <a href="https://github.com/modelcontextprotocol/rust-sdk">rmcp</a>.</li>
-  <li><b>The code was written largely by Claude Code,</b> with reviews and
-  <a href="https://github.com/EmilLindfors/mcp/pulls?q=is%3Apr">pull requests</a> you can read.</li>
+  <li><b>Claude Code wrote most of the code,</b> and reviewed it. The
+  <a href="https://github.com/EmilLindfors/mcp/pulls?q=is%3Apr">pull requests</a> say what was checked.</li>
 </ul>
 <p>Do you have a device that lies about what it did?
 <a href="https://github.com/EmilLindfors/mcp/issues">Tell me about it</a>. Those cases shape the

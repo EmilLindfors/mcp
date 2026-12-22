@@ -6,11 +6,14 @@ const META = {
 };
 const DEVICE = "no.lindfors/device";
 const CHECK_AFTER_MS = 700;
+// The picture changes at most four times a second, which is two flashes. Faster
+// than three can trigger seizures.
+const REPAINT_AFTER_MS = 250;
 
-const $ = (selector) => document.querySelector(selector);
-const [room, plug, log, messages, hint] = [".room", "#plug", "#log", "#messages", "#hint"].map($);
+const [room, picture, plug, log, messages, hint] = [".room", ".room svg", "#plug", "#log", "#messages", "#hint"]
+  .map((selector) => document.querySelector(selector));
 const lux = (value) => `${Math.round(value)} lux`;
-let server, id = 0, plugged = true, check;
+let server, id = 0, plugged = true, check, painted = "", paintedAt = -Infinity;
 
 const shared = () => new Uint8Array(server.memory.buffer, server.buffer());
 const read = (length) => new TextDecoder().decode(shared().subarray(0, length));
@@ -26,7 +29,7 @@ function call(name, args, controls) {
 }
 
 function say(kind, title, text = "") {
-  const item = document.createElement("li");
+  const item = document.createElement("div");
   item.className = kind;
   const strong = document.createElement(kind === "asked" ? "span" : "b");
   strong.textContent = title;
@@ -44,12 +47,12 @@ function describe(state) {
     case "verified":
       return say("right", "verified", `The lamp is ${state.on ? "on" : "off"}. ${measured}.`);
     case "mismatch":
-      if (state.source !== "measured") hint.textContent = "A plain tool would have said “success” and stopped there.";
+      if (state.source !== "measured") hint.textContent = "A tool that doesn’t check would have said “success”.";
       return say("wrong", "mismatch", state.source === "measured"
         ? `The lamp went out, and nobody asked for that. ${measured}, expected ${lux(state.expected_lux)}.`
         : `The lamp was told to be ${state.on ? "on" : "off"}, but it isn’t. Expected ${lux(state.expected_lux)}, measured ${lux(state.mismatch_lux)}.`);
     default:
-      return say("right", state.verification, `The device can’t tell yet. ${measured}.`);
+      return say("right", state.verification, `The sensor can’t confirm this. ${measured}.`);
   }
 }
 
@@ -57,13 +60,19 @@ function set(brightness) {
   asked("set_light", `brightness: ${brightness}`);
   const result = call("set_light", { brightness });
   const outcome = result._meta[DEVICE].outcome;
-  if (result.isError) return say("right", outcome, "Outside 0–100%, so the lamp wasn’t touched.");
-  if (outcome === "deferred") return say("right", outcome, "Too soon after the last change.");
+  if (outcome === "deferred") return say("right", outcome, "Too soon after the last change. Nothing was sent.");
+  if (outcome === "rejected") return say("right", outcome, "Outside 0–100%, so the lamp wasn’t touched.");
   say("right", outcome, "Sent to the lamp. Not checked yet.");
+  checkLater();
+}
+
+function checkLater() {
   clearTimeout(check);
   check = setTimeout(() => {
+    const state = call("read_state", {}).structuredContent;
+    if (state.verification === "pending") return checkLater();
     asked("read_state");
-    describe(call("read_state", {}).structuredContent);
+    describe(state);
   }, CHECK_AFTER_MS);
 }
 
@@ -93,18 +102,26 @@ function tick() {
       describe(state);
     }
   }
+  paint();
+}
+
+function paint() {
   const glow = server.glow();
   const color = [glow >> 16, (glow >> 8) & 255, glow & 255];
   const light = Math.max(...color) / 255;
+  const now = performance.now();
+  const wanted = `${glow} ${plugged}`;
+  if (wanted === painted || now - paintedAt < REPAINT_AFTER_MS) return;
+  [painted, paintedAt] = [wanted, now];
+  room.classList.toggle("unplugged", !plugged);
   room.style.setProperty("--light", light);
   if (light) room.style.setProperty("--glow", `rgb(${color.map((c) => Math.round(c / light)).join(" ")})`);
-  $("#lamp-state").textContent = `A lamp that is ${light ? "on" : "off"}${plugged ? "" : ", with the plug pulled out"}`;
+  picture.setAttribute("aria-label", `A lamp that is ${light ? "on" : "off"}${plugged ? "" : ", with the plug pulled out"}`);
 }
 
 plug.onclick = () => {
   plugged = !plugged;
   server.plug(plugged);
-  room.classList.toggle("unplugged", !plugged);
   plug.textContent = plugged ? "Pull the plug" : "Plug it in";
   if (plugged) hint.textContent = "Turn it on again, and the device will confirm it.";
   else hint.textContent = "Nobody has told the server. Try to turn the lamp on.";

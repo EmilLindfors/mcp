@@ -2,9 +2,6 @@
 name: Publish the web page
 on: workflow_dispatch
 
-permissions:
-  contents: read
-
 jobs:
   publish:
     runs-on: ubuntu-latest
