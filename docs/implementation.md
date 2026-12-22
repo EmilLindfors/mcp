@@ -49,7 +49,9 @@ accepts it once.
 ## Behaviour of the devices
 
 - **Light:** checks each change with a light sensor about 200 ms later. If a
-  write fails, it retries until the LED shows the reported state. If the room
+  write fails, it retries until the LED shows the reported state. A setting
+  that adds under 10 lux, or changes the light too little to measure, stays
+  `unverified`, and so does the light if the sensor stops answering. If the room
   goes dark, it switches off for 200 ms to tell a power cut from fading
   daylight, and emits `external_change`. `blink` (at most 3 Hz) and the
   hazardous `strobe` (3.5–10 Hz) are separate tools, so the safety class stays

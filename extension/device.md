@@ -75,8 +75,7 @@ A tool that reads or changes the device carries this object in
 
 | Field | Meaning |
 |---|---|
-| `safety` | Required. `observe` (reads only), `adjust` (easily reversed), `actuate` (starts or stops a physical process) or `hazardous` (can cause harm or loss) |
-| `requiresConfirmation` | `true` if and only if `safety` is `hazardous` |
+| `safety` | Required. `observe` (reads only), `adjust` (easily reversed), `actuate` (starts or stops a physical process) or `hazardous` (can cause harm or loss, so each call needs [confirmation](#confirmation)) |
 | `dryRun` | The tool supports [previews](#previews) |
 | `minIntervalMs` | Shortest time between two actions of this tool |
 | `lease` | `{ maxMs, defaultMs?, required? }`. The action can end by itself, see [Leases](#leases) |
@@ -99,8 +98,12 @@ A client MAY add `_meta["no.lindfors/device"]` to a `tools/call` request:
 | `dryRun` | `true` asks for a [preview](#previews) |
 | `idempotencyKey` | Nonempty string that identifies one intended action, see [Retries](#retries) |
 
-A server MUST reject unknown or malformed controls with error `-32602`, before
-anything is actuated. A misspelled `dryRun` must not become a live action.
+A client MUST NOT send a key together with `dryRun: true`, since a preview is
+not an action. A key has no effect on `observe` tools.
+
+A server MUST reject unknown, malformed or conflicting controls with error
+`-32602`, before anything is actuated. A misspelled `dryRun` must not become a
+live action.
 
 ### Results
 
@@ -110,9 +113,9 @@ The result of a `tools/call` that can change the device MUST carry an
 | Outcome | Meaning | `isError` |
 |---|---|---|
 | `verified` | Done, and a reading confirms it | `false` |
-| `applied` | Done by the device itself, not checked by a reading | `false` |
+| `applied` | Done or started by the device itself, not checked by a reading | `false` |
 | `unknown` | Sent, but the effect can't be observed | `false` |
-| `unknown` | No conclusive reply, so it may have happened | `true` |
+| `unknown` | No conclusive reply, so it may have happened. The `reason` is `delivery_unknown` | `true` |
 | `mismatch` | Sent, but a reading contradicts it | `true` |
 | `deferred` | Not done now. `retryAfterMs` says when to try again | `true` |
 | `rejected` | Refused by a check. Nothing was actuated | `true` |
@@ -121,21 +124,25 @@ The result of a `tools/call` that can change the device MUST carry an
 A server MUST NOT report `verified` without a reading taken after the action.
 It MUST NOT report `rejected` or `failed` if something may have been actuated.
 
+An action that takes time, such as a fade, returns `applied` when it starts. If
+it fails later, the device MUST show that in its [state](#state).
+
 Results of `observe` tools and [previews](#previews) MUST NOT carry an
-`outcome`. An error SHOULD carry a machine-readable `reason`. These have a
-defined meaning; servers MAY use others:
+`outcome`. An error SHOULD carry a machine-readable `reason`, a nonempty
+string. If several checks fail, the server MAY report any one of them. These
+reasons have a defined meaning; servers MAY use others:
 
 | `reason` | Meaning |
 |---|---|
-| `deferred` | Too soon, for example within `minIntervalMs` |
+| `deferred` | Too soon, for example within `minIntervalMs`. `retryAfterMs` is required |
 | `delivery_unknown` | The device didn't answer conclusively |
 | `dry_run_unsupported` | The tool has no preview |
 | `idempotency_key_reused` | The key belongs to another call |
 | `needs_confirmation`, `confirmation_declined` | See [Confirmation](#confirmation) |
 | `transmit_failed` | The driver or link failed and nothing was actuated |
 
-If delivery is uncertain, the server MUST leave out `structuredContent`,
-because it has no state to vouch for.
+With `delivery_unknown`, the server MUST leave out `structuredContent`, because
+it has no state to vouch for.
 
 ### State
 
@@ -150,11 +157,22 @@ MUST contain these fields next to those the device defines:
 |---|---|
 | `source` | `measured`, `commanded` (what was last asked for) or `estimated` (assumed, for example after a restart) |
 | `age_s` | Seconds since that state was measured, commanded or assumed |
-| `verification` | `pending` (a check is coming), `verified`, `mismatch` or `unverified` (no check is under way) |
+| `verification` | Whether a reading agrees with the setting the device last tried to reach: `pending` (a check is coming), `verified`, `mismatch` or `unverified` (no useful check is possible) |
+| `checked_age_s` | Seconds since the reading behind `verified` or `mismatch`. Required with those two |
 
-`verification` MUST describe the state being reported. If a later step of an
-action fails, such as the end of a fade, the device MUST NOT report `verified`
-until the state it reports is real.
+`source: measured` with `verification: mismatch` means that the device reports
+what it measured, and that this isn't what it was set to. Someone may have used
+a wall switch.
+
+A reading only counts if it could have come out differently:
+
+- The device MUST NOT report `verified` if the reading would have been the same
+  without the change. A lamp at 1% may be too dim for the sensor to tell from
+  one that is unplugged. That is `unverified`.
+- If the device can no longer check, for example because the sensor stopped
+  answering, it MUST stop reporting `verified`.
+- If a later step of an action fails, such as the end of a fade, the device
+  MUST NOT report `verified` until the setting has been reached.
 
 Checking usually takes time, so an action often returns `applied` with
 `verification: pending`. The client then reads the state until `verification`
@@ -173,15 +191,19 @@ A `tools/call` with `dryRun: true` predicts the result. The server MUST NOT
 actuate anything, start a lease, or record the idempotency key. The result
 MUST carry `dryRun: true` in place of an `outcome`, also if it is an error.
 
+Invalid arguments give an error, as in a real call. With valid arguments the
+preview succeeds with `isError: false`, even if the device would refuse the
+call now. `admitted` then says so.
+
 `structuredContent` holds the *current* state, so it still satisfies the output
 schema, plus a `preview` object:
 
 | Field | Meaning |
 |---|---|
-| `admitted` | Whether the device would accept the call now |
-| `reason` | Required if not admitted. Same codes as in results |
-| `retry_after_ms` | When to try again, if the reason is `deferred` |
-| `would_set` | Predicted state, with the field names of the current state |
+| `admitted` | Required. Whether the device would accept the call now |
+| `reason` | Required if not admitted, otherwise absent. Same codes as in results |
+| `retry_after_ms` | Required if the reason is `deferred`. When to try again |
+| `would_set` | Required. Predicted state, with the field names of the current state where they exist |
 
 A tool with `dryRun` SHOULD declare `preview` as an optional property of its
 output schema. A preview is no promise, since the device can change before the
@@ -192,20 +214,33 @@ If the tool has no preview, the server MUST return an error with reason
 
 ### Retries
 
-A server that receives an `idempotencyKey` it has recorded MUST NOT act again.
+An `idempotencyKey` stands for one intended action. The part that controls the
+hardware MUST record the key of every call that may have actuated something,
+and MUST NOT act again on a key it has recorded.
 
-- If the tool and arguments are the same, it returns the recorded outcome. The
-  state in the result MAY be the current one.
-- Otherwise it returns `rejected` with reason `idempotency_key_reused`.
-  Arguments are compared by value: `10` and `10.0` are the same.
+- If the tool and arguments are the same, the server returns the recorded
+  outcome. The state in the result MAY be the current one.
+- Otherwise it returns `rejected`, normally with reason
+  `idempotency_key_reused`. Arguments are compared by value: `10` and `10.0`
+  are the same.
+- If the first call is still running, the second MUST NOT act. The server MAY
+  wait and return the same result.
 
-A server MUST record the key of every call that may have actuated something. It
-MUST NOT record a call that actuated nothing, including one that ends in
-`input_required`, so the client can use the key again.
+A call that actuated nothing MUST NOT be recorded, including one that ends in
+`input_required`. The client can use its key again.
 
-Servers keep keys for a limited time, and may lose them in a restart. A client
-that gets `unknown` SHOULD read the state before trying again, and reuse the
-key when it does.
+What to do after `unknown` depends on `isError`:
+
+- **`true`: the reply was lost.** The client SHOULD read the state, then repeat
+  the call with the *same* key. The device acts only if the first call never
+  arrived.
+- **`false`: it was sent, but nothing can confirm it.** The same key returns
+  `unknown` again and sends nothing. Sending again is a new action and needs a
+  *new* key.
+
+A key applies to the whole server, across tools and connections. Servers
+remember a limited number of keys and may forget them in a restart, so a client
+SHOULD repeat a call soon or not at all.
 
 ### Leases
 
@@ -228,8 +263,9 @@ showing the tool's warning and arguments.
 
 - An approval MUST apply to one call, and only with the same tool, arguments
   and controls. It MUST expire.
-- If the person declines, the result is `rejected` with reason
+- If the person declines or cancels, the result is `rejected` with reason
   `confirmation_declined`.
+- If a retry has no answer to the question, the server SHOULD ask again.
 - If the client doesn't support form elicitation, the result is `rejected`
   with reason `needs_confirmation`.
 
@@ -241,6 +277,13 @@ isn't `false`, and `10.9` isn't an integer.
 
 Limits that protect people or equipment SHOULD be enforced where the hardware
 is controlled. A gateway in between can fail or be bypassed.
+
+### Out of scope
+
+The producer, model and serial number of the equipment, and when it was last
+serviced, don't change what a client can conclude about an action. A device can
+add them to its state or publish them as a separate resource. Serial numbers
+can identify a household, so a server shouldn't send them by default.
 
 ## Example
 
@@ -277,7 +320,8 @@ no change, so the client can say that the lamp didn't come on:
 ```json
 {
   "on": true, "brightness": 100,
-  "source": "commanded", "age_s": 1, "verification": "mismatch",
+  "source": "commanded", "age_s": 1,
+  "verification": "mismatch", "checked_age_s": 0,
   "measured_lux": 39.5, "expected_lux": 327.7
 }
 ```
@@ -316,8 +360,8 @@ Checked in December 2026. The drafts can change.
   They can be used together.
 - **[Primitive Annotations](https://github.com/modelcontextprotocol/experimental-ext-tool-annotations)**
   could carry the tool metadata as a scheme, and **Action Metadata** overlaps
-  with `safety` and `requiresConfirmation`. Results and state have no
-  counterpart there.
+  with `safety`. **Data Labels** in the same repository puts labels on results,
+  but they classify the data. They don't say whether an action worked.
 - **[Tasks](https://github.com/modelcontextprotocol/ext-tasks)** follow work
   that takes a long time. Here the call is finished and the evidence comes
   later. A device can use both.
@@ -355,4 +399,7 @@ Nothing has run on real hardware yet.
 3. Should `safety`, `lease` and `units` become a Primitive Annotations scheme?
 4. Are the snake_case state fields right, or should `source`, `age_s` and
    `verification` be one camelCase object?
-5. How should one server present many devices, each with its own state?
+5. Should a reading state its accuracy and when the sensor was last calibrated?
+   `verified` is only as good as the sensor behind it.
+6. Should a server say how many keys it remembers, and for how long?
+7. How should one server present many devices, each with its own state?

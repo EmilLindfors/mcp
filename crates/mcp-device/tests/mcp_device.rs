@@ -288,7 +288,7 @@ fn tools_list_is_valid_mcp_json() {
 
     let unlock = &v["tools"][1];
     assert_eq!(unlock["annotations"]["destructiveHint"], true);
-    assert_eq!(unlock["_meta"][EXTENSION_ID]["requiresConfirmation"], true);
+    assert_eq!(unlock["_meta"][EXTENSION_ID]["safety"], "hazardous");
     assert!(unlock.get("outputSchema").is_none());
 }
 

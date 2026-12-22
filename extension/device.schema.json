@@ -42,10 +42,6 @@
             "hazardous"
           ]
         },
-        "requiresConfirmation": {
-          "type": "boolean",
-          "default": false
-        },
         "dryRun": {
           "type": "boolean",
           "default": false,
@@ -84,33 +80,6 @@
             "minLength": 1
           }
         }
-      },
-      "if": {
-        "properties": {
-          "safety": {
-            "const": "hazardous"
-          }
-        },
-        "required": [
-          "safety"
-        ]
-      },
-      "then": {
-        "properties": {
-          "requiresConfirmation": {
-            "const": true
-          }
-        },
-        "required": [
-          "requiresConfirmation"
-        ]
-      },
-      "else": {
-        "properties": {
-          "requiresConfirmation": {
-            "const": false
-          }
-        }
       }
     },
     "RequestMeta": {
@@ -125,6 +94,17 @@
         "idempotencyKey": {
           "type": "string",
           "minLength": 1
+        }
+      },
+      "not": {
+        "required": [
+          "dryRun",
+          "idempotencyKey"
+        ],
+        "properties": {
+          "dryRun": {
+            "const": true
+          }
         }
       }
     },
@@ -141,7 +121,7 @@
         },
         "reason": {
           "type": "string",
-          "pattern": "^[a-z][a-z0-9_]*$",
+          "minLength": 1,
           "description": "Machine-readable cause of an error."
         },
         "retryAfterMs": {
@@ -212,7 +192,30 @@
         },
         "preview": {
           "$ref": "#/$defs/Preview"
+        },
+        "checked_age_s": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Seconds since the reading behind verified or mismatch."
         }
+      },
+      "if": {
+        "properties": {
+          "verification": {
+            "enum": [
+              "verified",
+              "mismatch"
+            ]
+          }
+        },
+        "required": [
+          "verification"
+        ]
+      },
+      "then": {
+        "required": [
+          "checked_age_s"
+        ]
       }
     },
     "Preview": {
@@ -228,7 +231,8 @@
         },
         "reason": {
           "type": "string",
-          "pattern": "^[a-z][a-z0-9_]*$"
+          "minLength": 1,
+          "description": "Why the call would not be accepted."
         },
         "retry_after_ms": {
           "type": "integer",
@@ -239,21 +243,48 @@
           "description": "Predicted state, with the field names of the current state."
         }
       },
-      "if": {
-        "properties": {
-          "admitted": {
-            "const": false
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "admitted": {
+                "const": true
+              }
+            },
+            "required": [
+              "admitted"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": false,
+              "retry_after_ms": false
+            }
+          },
+          "else": {
+            "required": [
+              "reason"
+            ]
           }
         },
-        "required": [
-          "admitted"
-        ]
-      },
-      "then": {
-        "required": [
-          "reason"
-        ]
-      }
+        {
+          "if": {
+            "properties": {
+              "reason": {
+                "const": "deferred"
+              }
+            },
+            "required": [
+              "reason"
+            ]
+          },
+          "then": {
+            "required": [
+              "retry_after_ms"
+            ]
+          }
+        }
+      ]
     }
   }
 }

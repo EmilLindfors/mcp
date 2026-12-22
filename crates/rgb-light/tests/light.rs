@@ -543,6 +543,60 @@ fn a_dead_channel_does_not_make_the_light_blink_forever() {
 }
 
 #[test]
+fn a_reading_that_could_not_have_failed_does_not_verify() {
+    // Too dim to tell from dark, and too small a step to tell from no change.
+    for (first, second, fault) in [(0, 1, Fault::Unplugged), (100, 90, Fault::None)] {
+        let (world, mut l) = setup();
+        world.borrow_mut().fault = fault;
+        call(&mut l, "set_light", &[("brightness", Int(first))], at(0)).unwrap();
+        run(&mut l, 0, 1_000);
+        call(
+            &mut l,
+            "set_light",
+            &[("brightness", Int(second))],
+            at(1_000),
+        )
+        .unwrap();
+        run(&mut l, 1_000, 5_000);
+        assert_eq!(l.verification(), Verification::Unverified, "{second} %");
+    }
+}
+
+#[test]
+fn verified_ends_when_the_sensor_dies_and_returns_with_it() {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+    run(&mut l, 0, 2_000);
+    let (_, s) = call(&mut l, "read_state", &[], at(2_000)).unwrap();
+    assert_eq!(s["verification"], "verified");
+    assert!(s["checked_age_s"].is_u64(), "{s}");
+
+    world.borrow_mut().fault = Fault::SensorDead;
+    run(&mut l, 2_010, 5_000);
+    let (_, s) = call(&mut l, "read_state", &[], at(5_000)).unwrap();
+    assert_eq!(s["verification"], "unverified");
+    assert!(s.get("checked_age_s").is_none(), "{s}");
+
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 5_010, 8_000);
+    assert_eq!(l.verification(), Verification::Verified);
+}
+
+#[test]
+fn a_blink_that_never_happened_stays_failed() {
+    let (world, mut l) = setup();
+    let args = [("rate_hz", Int(1)), ("count", Int(3))];
+    call(&mut l, "blink", &args, at(0)).unwrap();
+    world.borrow_mut().fault = Fault::DriverError;
+    assert_eq!(run(&mut l, 0, 500), ["write_failed"]);
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 510, 9_000);
+    let (_, s) = call(&mut l, "read_state", &[], at(9_000)).unwrap();
+    assert_eq!(s["outcome"], "failed", "checking the setting says nothing");
+    assert_eq!(s["effect"], Value::Null);
+}
+
+#[test]
 fn an_effect_on_a_dead_driver_fails() {
     let (world, mut l) = setup();
     world.borrow_mut().fault = Fault::DriverError;

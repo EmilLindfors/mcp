@@ -345,11 +345,10 @@ impl<D: Device> Host<D> {
             }
         };
         let mut meta = call_meta(params, now_ms)?;
-        let read_only = self
-            .device
-            .tools()
-            .iter()
-            .any(|t| t.name == name && t.safety.read_only());
+        let read_only = mcp_device::desc::find(self.device.tools(), name)
+            .ok_or_else(|| rpc_error(-32602, format!("Unknown tool: {name}"), None))?
+            .safety
+            .read_only();
         // A preview or a read can't have an effect, whatever went wrong.
         let effect = |outcome: &str| match (meta.dry_run, read_only) {
             (true, _) => json!({"dryRun": true}),
@@ -370,10 +369,12 @@ impl<D: Device> Host<D> {
             ));
         }
         let digest = args_digest(name, arguments, &meta);
+        // Without an answer the challenge stays open, and the person is asked again.
+        let response = &params["inputResponses"][CONFIRM_KEY];
         if matches!(era, Era::Modern { elicitation: true })
+            && !response.is_null()
             && self.take_confirmation(params, &digest, now_ms)
         {
-            let response = &params["inputResponses"][CONFIRM_KEY];
             if response["action"] != "accept" || response["content"]["approve"] != true {
                 return Ok(self.tool_error(
                     era,
@@ -572,6 +573,14 @@ fn call_meta(params: &Value, now_ms: u64) -> Result<CallMeta, Value> {
                 ));
             }
         }
+    }
+    if meta.dry_run && meta.idempotency_key.is_some() {
+        // A preview is not an action, so there is nothing to identify.
+        return Err(rpc_error(
+            -32602,
+            format!("{EXTENSION_ID}: dryRun and idempotencyKey exclude each other"),
+            None,
+        ));
     }
     Ok(meta)
 }

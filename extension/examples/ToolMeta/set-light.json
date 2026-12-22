@@ -1,6 +1,5 @@
 {
   "safety": "adjust",
-  "requiresConfirmation": false,
   "dryRun": true,
   "minIntervalMs": 100,
   "lease": {

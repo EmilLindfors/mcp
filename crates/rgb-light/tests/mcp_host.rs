@@ -507,3 +507,38 @@ fn url_only_elicitation_cannot_approve_a_form() {
     );
     assert_eq!(world.borrow().writes, writes);
 }
+
+#[test]
+fn a_retry_without_an_answer_is_asked_again() {
+    let (world, mut h) = host();
+    let writes = world.borrow().writes;
+    let first = h.handle(&strobe(1, 6.0, json!({})), 0).unwrap();
+    let state = &first["result"]["requestState"];
+    let again = h
+        .handle(&strobe(2, 6.0, json!({"requestState": state})), 10)
+        .unwrap();
+    assert_eq!(again["result"]["resultType"], "input_required", "{again}");
+    let cancel = json!({
+        "requestState": again["result"]["requestState"],
+        "inputResponses": {"confirm": {"action": "cancel"}},
+    });
+    let r = h.handle(&strobe(3, 6.0, cancel), 20).unwrap();
+    assert_eq!(
+        r["result"]["_meta"][EXTENSION_ID]["reason"],
+        "confirmation_declined"
+    );
+    assert_eq!(world.borrow().writes, writes);
+}
+
+#[test]
+fn invalid_requests_are_protocol_errors() {
+    let (_, mut h) = host();
+    let mut meta = modern_meta(false);
+    let unknown = call_params("no_such_tool", json!({"x": []}), meta.clone());
+    meta[EXTENSION_ID] = json!({"dryRun": true, "idempotencyKey": "k"});
+    let both = call_params("set_light", json!({"brightness": 5}), meta);
+    for params in [unknown, both] {
+        let r = h.handle(&req(1, "tools/call", params), 0).unwrap();
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+    }
+}

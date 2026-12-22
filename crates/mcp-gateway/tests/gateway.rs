@@ -25,11 +25,15 @@ struct FakePort {
     out: VecDeque<u8>,
     clock: Rc<Cell<u64>>,
     mute: Rc<Cell<bool>>,
+    drop_calls: Rc<Cell<bool>>,
     fail_flush: Rc<Cell<bool>>,
 }
 
 impl Write for FakePort {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.drop_calls.get() {
+            return Ok(buf.len());
+        }
         let mut out = vec![0u8; DeviceLink::<N>::OUT_LEN];
         for &b in buf {
             if let Some(n) = self
@@ -75,6 +79,7 @@ struct Rig {
     world: Room,
     clock: Rc<Cell<u64>>,
     mute: Rc<Cell<bool>>,
+    drop_calls: Rc<Cell<bool>>,
     fail_flush: Rc<Cell<bool>>,
 }
 
@@ -84,11 +89,13 @@ fn port() -> (Rig, FakePort) {
     light.calibrate(&mut || {}).unwrap();
     let clock = Rc::new(Cell::new(0));
     let mute = Rc::new(Cell::new(false));
+    let drop_calls = Rc::new(Cell::new(false));
     let fail_flush = Rc::new(Cell::new(false));
     let rig = Rig {
         world,
         clock: clock.clone(),
         mute: mute.clone(),
+        drop_calls: drop_calls.clone(),
         fail_flush: fail_flush.clone(),
     };
     (
@@ -99,6 +106,7 @@ fn port() -> (Rig, FakePort) {
             out: VecDeque::new(),
             clock,
             mute,
+            drop_calls,
             fail_flush,
         },
     )
@@ -442,4 +450,31 @@ fn device_reply_can_resolve_a_failed_flush() {
         "{r}"
     );
     assert_eq!(r["result"]["structuredContent"]["brightness"], 70);
+}
+
+#[test]
+fn repeating_a_lost_call_with_its_key_acts_exactly_once() {
+    for lost_request in [true, false] {
+        let (rig, mut d) = connect();
+        let lost = if lost_request {
+            &rig.drop_calls
+        } else {
+            &rig.mute
+        };
+        let before = rig.world.borrow().writes;
+        let mut send = || {
+            let meta = CallMeta {
+                idempotency_key: Some(7),
+                ..CallMeta::default()
+            };
+            let args = &mut [("brightness", Int(70))].into_iter();
+            d.call("set_light", args, meta, &mut String::new())
+        };
+        lost.set(true);
+        assert_eq!(send(), Err(CallError::UnknownDelivery));
+        assert_eq!(rig.world.borrow().writes - before, u32::from(!lost_request));
+        lost.set(false);
+        assert_eq!(send(), Ok(Outcome::Applied));
+        assert_eq!(rig.world.borrow().writes - before, 1);
+    }
 }

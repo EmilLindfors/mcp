@@ -12,7 +12,7 @@
 //!
 //! What goes in the extension block (`_meta["no.lindfors/device"]`): safety
 //! class, units per parameter, lease policy, minimum interval, and whether
-//! confirmation and dry-run are supported.
+//! dry-run is supported.
 
 use core::fmt::{self, Write};
 
@@ -175,9 +175,8 @@ pub fn tool(w: &mut impl Write, t: &Tool) -> fmt::Result {
     string(w, EXTENSION_ID)?;
     write!(
         w,
-        ":{{\"safety\":\"{}\",\"requiresConfirmation\":{},\"dryRun\":{},\"minIntervalMs\":{}",
+        ":{{\"safety\":\"{}\",\"dryRun\":{},\"minIntervalMs\":{}",
         t.safety.as_str(),
-        t.safety.requires_confirmation(),
         t.dry_run,
         t.min_interval_ms
     )?;

@@ -58,6 +58,10 @@ fn every_example_is_valid_and_every_place_has_one() {
 fn contradictions_and_misspellings_are_invalid() {
     let state = json!({"source": "commanded", "age_s": 0, "verification": "pending"});
     check("State", &state);
+    check(
+        "ResultMeta",
+        &json!({"outcome": "rejected", "reason": "com.example/too-hot"}),
+    );
     let with = |field: &str, value: Value| {
         let mut s = state.clone();
         s[field] = value;
@@ -68,14 +72,25 @@ fn contradictions_and_misspellings_are_invalid() {
         ("RequestMeta", json!({"dryRun": "true"})),
         ("RequestMeta", json!({"idempotencyKey": ""})),
         ("ToolMeta", json!({"dryRun": true})),
-        ("ToolMeta", json!({"safety": "hazardous"})),
+        ("ToolMeta", json!({"safety": "dangerous"})),
         (
-            "ToolMeta",
-            json!({"safety": "hazardous", "requiresConfirmation": false}),
+            "RequestMeta",
+            json!({"dryRun": true, "idempotencyKey": "k"}),
+        ),
+        ("State", with("verification", json!("verified"))),
+        (
+            "State",
+            with(
+                "preview",
+                json!({"admitted": true, "reason": "deferred", "retry_after_ms": 1, "would_set": {}}),
+            ),
         ),
         (
-            "ToolMeta",
-            json!({"safety": "actuate", "requiresConfirmation": true}),
+            "State",
+            with(
+                "preview",
+                json!({"admitted": false, "reason": "deferred", "would_set": {}}),
+            ),
         ),
         ("ResultMeta", json!({"dryRun": true, "outcome": "applied"})),
         ("ResultMeta", json!({"dryRun": false})),
