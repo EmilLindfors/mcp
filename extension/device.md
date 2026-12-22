@@ -194,7 +194,7 @@ time, so it doesn't prove which command caused it.
 
 A sensor can drift without its readings looking any different. The state MAY have
 a `calibration` object that says how the measured values were calibrated. Each
-key is the name of a field in the same state:
+key is the name of a field next to `calibration`:
 
 ```json
 {
@@ -211,33 +211,34 @@ key is the name of a field in the same state:
 
 | Field | Meaning |
 |---|---|
-| `status` | Required. `calibrated` (compared with a known reference, here or by the maker), `overdue` (calibrated, but `due` has passed), `uncalibrated` or `unknown` |
-| `at` | UTC date of the calibration. If its points were calibrated on different days, that of the oldest one |
-| `due` | Last UTC date that the calibration is good for. Required with `overdue` |
-| `points` | Reference values that were used, in the unit of the measured field |
+| `status` | Required. `calibrated` (compared with a known reference, here or by the maker), `overdue` (calibrated, but `due` has passed), `uncalibrated` (never compared with one, or erased) or `unknown` (the device can't tell) |
+| `at` | UTC date of the calibration, as `YYYY-MM-DD`. If its points were calibrated on different days, that of the oldest one |
+| `due` | Last UTC date that the calibration is good for, in the same format, if the maker or owner has set one. Required with `overdue` |
+| `points` | Reference values that were used, at least one, in the unit of the measured field |
 
 - With `uncalibrated` or `unknown`, the server MUST leave out the other three.
-- **The device MUST NOT guess.** `at`, `due` and `points` MUST describe the
-  calibration that the sensor has now. If the device can't tell, for example
-  because the sensor was replaced or the clock wasn't set, it MUST leave them
-  out.
-- While a new calibration is running, or if its result is unclear, the device
-  MUST NOT describe the old one as current.
-- `due` is a choice, not a measurement. The device SHOULD only report it if its
-  maker or owner has set how long a calibration lasts.
+- **The device MUST NOT guess.** An entry describes the calibration behind the
+  value shown, as far as the device knows. It MUST leave out each of `at`, `due`
+  and `points` that it has reason to doubt, such as `at` if the clock wasn't set.
+- If the device notices that the sensor was replaced, it MUST NOT report the old
+  calibration any more. The status is `unknown` unless it knows that of the new
+  sensor.
+- While a calibration is running, `status` MUST be `unknown`. After one with an
+  unclear result, it MUST stay `unknown` until the device knows what the sensor
+  has.
+- A device that doesn't know today's date can't report `overdue`. It reports
+  `calibrated`, and the client SHOULD compare `due` with its own date.
+- A value computed from several sensors only has an entry if the result itself
+  was compared with a reference.
 
-For the client:
-
-- A measured field without an entry has the status `unknown`.
-- `calibrated` without `at` means that the age is unknown. Without `due`, the
-  device doesn't say whether it's too old. The client MUST NOT take either to
-  mean that the calibration is recent.
-- Values far outside `points` are less certain than those between them.
+A measured field without an entry has the status `unknown`. Without `at`, the age
+is unknown. Without `due`, the device doesn't say whether the calibration is too
+old. Values far outside `points` are less certain.
 
 An entry MAY have more fields that only fit that sensor, such as the slope of a
-pH probe. Calibrating is an action like any other, with an ordinary tool. If it
-replaces the old calibration, a mistake can't be undone, so the tool SHOULD be
-`hazardous`.
+pH probe. If a tool replaces the old calibration, a mistake can't be undone, so
+the tool SHOULD be `hazardous`. Setting a scale to zero before weighing isn't a
+calibration.
 
 ### Previews
 
@@ -340,8 +341,7 @@ is controlled. A gateway in between can fail or be bypassed.
 
 The producer, model and serial number of the equipment, and when it was last
 serviced, don't change what a client can conclude about an action. A device can
-add them to its state or publish them as a separate resource. When a sensor was
-[calibrated](#calibration) does matter, for how far to trust it. Serial numbers
+add them to its state or publish them as a separate resource. Serial numbers
 can identify a household, so a server shouldn't send them by default.
 
 ## Example

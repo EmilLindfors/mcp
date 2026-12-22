@@ -243,7 +243,7 @@
         },
         "calibration": {
           "type": "object",
-          "description": "How the measured fields were calibrated. Each key names a field of the same state. A measured field without an entry is unknown.",
+          "description": "How the measured fields were calibrated. Each key names a field next to this object. A measured field without an entry is unknown.",
           "additionalProperties": {
             "$ref": "#/$defs/Calibration"
           }

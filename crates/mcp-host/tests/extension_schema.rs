@@ -53,8 +53,8 @@ fn every_example_is_valid_and_every_place_has_one() {
         covered.push(def);
     }
     for def in schema()["$defs"].as_object().unwrap().keys() {
-        // These are covered as parts of ResultMeta and State.
-        if !["Outcome", "Preview", "Calibration"].contains(&def.as_str()) {
+        // These two are covered as parts of ResultMeta and State.
+        if def != "Outcome" && def != "Preview" {
             assert!(covered.contains(def), "no example for {def}");
         }
     }
@@ -109,6 +109,27 @@ fn contradictions_and_misspellings_are_invalid() {
         ("State", with("calibration", json!({"ph": {}}))),
         (
             "State",
+            with(
+                "calibration",
+                json!({"ph": {"status": "calibrated", "due": 20_840}}),
+            ),
+        ),
+        (
+            "State",
+            with(
+                "calibration",
+                json!({"ph": {"status": "unknown", "due": "2027-01-21"}}),
+            ),
+        ),
+        (
+            "State",
+            with(
+                "calibration",
+                json!({"ph": {"status": "calibrated", "points": ["7"]}}),
+            ),
+        ),
+        (
+            "State",
             with("calibration", json!({"ph": {"status": "good"}})),
         ),
         (
@@ -157,6 +178,16 @@ fn contradictions_and_misspellings_are_invalid() {
     ] {
         assert!(!errors(def, &bad).is_empty(), "{def} accepts {bad}");
     }
+}
+
+#[test]
+#[should_panic(expected = "no field ph")]
+fn a_calibration_of_nothing_is_noticed() {
+    let state = json!({
+        "source": "measured", "age_s": 0, "verification": "unverified",
+        "calibration": {"ph": {"status": "calibrated"}},
+    });
+    check("State", &state);
 }
 
 struct Session<D> {

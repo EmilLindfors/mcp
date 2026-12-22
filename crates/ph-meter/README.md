@@ -43,8 +43,8 @@ solution. The pH of a solution depends on its temperature, as its label shows.
 
 - **The circuit doesn't know when it was calibrated**, or with which solutions. The
   meter remembers that, and `at` is the date of the oldest point.
-- **It never guesses.** The meter leaves out the date and the points if:
-  - it didn't know the time during the calibration,
+- **It never guesses.** The meter leaves out the date if it didn't know the time
+  during the calibration. It leaves out the date and the points if:
   - the power failed before they were saved,
   - the circuit stopped answering before the calibration was confirmed,
   - the result of a calibration was unclear,
@@ -52,6 +52,8 @@ solution. The pH of a solution depends on its temperature, as its label shows.
   - the circuit reports another slope than it did then, so it's another circuit or
     someone else has calibrated it. A new calibration with exactly the same slope
     and offset isn't noticed.
+- **It can't notice a new probe**, since only the circuit answers. Calibrate again
+  after changing the probe.
 - **A swapped circuit is noticed within about a minute**, and always before a
   calibration.
 - **`at` is a UTC date**, so it can be the day before for a calibration at night. It's
