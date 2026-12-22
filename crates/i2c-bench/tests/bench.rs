@@ -280,6 +280,30 @@ fn a_loose_wire_does_not_end_a_watch() {
 }
 
 #[test]
+fn a_watch_gives_up_in_time() {
+    let mut s = setup(Fault::Forgetful);
+    s.call("ezo_watch", json!({"chip": "ph", "samples": 2}));
+    s.wait(4000);
+    let state = s.state();
+    assert_eq!(
+        (&state["status"], &state["sent"]),
+        (&json!("no_data"), &json!(true))
+    );
+    assert!(s.world.borrow().log.len() <= 4);
+}
+
+#[test]
+fn a_register_read_without_an_answer_is_not_applied() {
+    let mut s = setup(Fault::None);
+    let nobody = json!({"address": 80, "register": 0, "count": 1});
+    let (outcome, state) = s.call_as(true, "i2c_read_register", &nobody).unwrap();
+    assert_eq!(
+        (outcome, &state["answered"]),
+        (Outcome::Unknown, &json!(false))
+    );
+}
+
+#[test]
 fn a_watch_tells_how_long_the_bus_is_busy() {
     let mut s = setup(Fault::None);
     let started = s.call("ezo_watch", json!({"chip": "ph", "samples": 10}));

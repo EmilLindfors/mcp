@@ -17,6 +17,10 @@ Status: tested with simulated circuits, **not yet with real ones**.
 | `ezo_calibrate` | Sets or clears a calibration point. A person must approve |
 | `read_state` | Returns the answer to the latest `ezo_*` call |
 
+On the ESP32, a transfer may take at most 20 ms. Some sensors can hold the clock
+line for longer while they measure, and then look like a `bus_error`. Use their
+commands that don't hold it.
+
 ## Atlas Scientific circuits
 
 The `ezo_*` tools know the pH, conductivity (EC), dissolved oxygen (DO) and

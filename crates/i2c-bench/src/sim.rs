@@ -27,6 +27,8 @@ pub enum Fault {
     WornProbe,
     /// Every other transfer that reads or commands is cut off halfway.
     LooseWire,
+    /// Answers get lost, so the circuits never have one.
+    Forgetful,
 }
 
 /// One circuit with its probe.
@@ -259,7 +261,12 @@ impl I2c for SimBus {
                     chip.command(&command, now, fault);
                     world.log.push(command);
                 }
-                Operation::Read(buf) => chip.read(buf, now),
+                Operation::Read(buf) => {
+                    if fault == Fault::Forgetful {
+                        chip.answer = None;
+                    }
+                    chip.read(buf, now);
+                }
             }
         }
         Ok(())

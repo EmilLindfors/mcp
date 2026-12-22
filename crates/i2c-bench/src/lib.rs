@@ -423,6 +423,8 @@ struct Job {
     status: Status,
     /// The circuit has the whole command.
     sent: bool,
+    /// Only in a watch: ask for the reading again, since it's lost.
+    again: bool,
     answer: Line<48>,
     answered_ms: u64,
     /// Of a watch: readings still to come, including this one.
@@ -507,12 +509,13 @@ impl<I: I2c> Bench<I> {
             started_ms: now,
             status: Status::Done,
             sent: false,
+            again: false,
             answer: Line::from_answer(&[]),
             answered_ms: now,
             left: order.samples.unwrap_or(1),
             samples: order.samples.map(|_| Samples::default()),
         };
-        job.status = self.send(&mut job, now, now + PATIENCE_MS);
+        job.status = self.send(&mut job, now, now + u64::from(order.wait_ms) + PATIENCE_MS);
         self.job = Some(job);
     }
 
@@ -523,7 +526,7 @@ impl<I: I2c> Bench<I> {
         match result {
             Ok(()) => Status::Running {
                 due_ms: now + u64::from(job.wait_ms),
-                give_up_ms: give_up_ms + u64::from(job.wait_ms),
+                give_up_ms,
             },
             Err(error) => error.into(),
         }
@@ -532,14 +535,13 @@ impl<I: I2c> Bench<I> {
     /// Fetch an answer that is due, or in a watch, ask again if that failed.
     fn receive(&mut self, job: &mut Job, give_up_ms: u64, now: u64) {
         let mut frame = [0; 40];
-        let result = match job.sent {
-            true => self.i2c.read(job.chip.address, &mut frame),
-            false => {
-                let status = self.send(job, now, give_up_ms);
-                job.status = or_retry(status, give_up_ms, now);
-                return;
-            }
-        };
+        if job.again {
+            let status = self.send(job, now, give_up_ms);
+            job.again = !job.sent;
+            job.status = or_retry(status, give_up_ms, now);
+            return;
+        }
+        let result = self.i2c.read(job.chip.address, &mut frame);
         let [code, answer @ ..] = &frame;
         let status = match (result, code) {
             (Err(error), _) => or_retry(error.into(), give_up_ms, now),
@@ -548,7 +550,7 @@ impl<I: I2c> Bench<I> {
             (Ok(()), 254) => or_retry(Status::NotReady, give_up_ms, now),
             // After a failed read, the answer may be gone.
             (Ok(()), 255) if job.samples.is_some() => {
-                job.sent = false;
+                job.again = true;
                 or_retry(Status::NoData, give_up_ms, now)
             }
             (Ok(()), 255) => Status::NoData,
@@ -572,8 +574,9 @@ impl<I: I2c> Bench<I> {
         let ms = now.saturating_sub(job.started_ms);
         samples.add(value, ms as f64 / 60_000.0);
         if job.left > 0 {
-            let give_up_ms = now + PATIENCE_MS;
+            let give_up_ms = now + u64::from(job.wait_ms) + PATIENCE_MS;
             let status = self.send(job, now, give_up_ms);
+            job.again = !job.sent;
             job.status = or_retry(status, give_up_ms, now);
         }
     }
@@ -616,7 +619,7 @@ impl<I: I2c> Bench<I> {
         write!(out, ",\"hint\":\"{hint}\"}}")
     }
 
-    fn read(&mut self, args: &Args<'_>, out: &mut dyn Write) -> Result<fmt::Result, CallError> {
+    fn read(&mut self, args: &Args<'_>, out: &mut dyn Write) -> Result<Outcome, CallError> {
         let address = byte_arg(args, "address")?;
         let count = usize::from(byte_arg(args, "count")?).min(MAX_READ);
         let mut buf = [0; MAX_READ];
@@ -628,7 +631,13 @@ impl<I: I2c> Bench<I> {
                 self.i2c.write_read(address, &register, bytes)
             }
         };
-        Ok(write_read(result.map_err(Status::from), bytes, out))
+        let result = result.map_err(Status::from);
+        let _ = write_read(result, bytes, out);
+        Ok(match result {
+            Ok(()) => Outcome::Applied,
+            // The register may have been sent.
+            Err(_) => Outcome::Unknown,
+        })
     }
 
     fn write(&mut self, args: &Args<'_>, out: &mut dyn Write) -> Result<Outcome, CallError> {
@@ -822,10 +831,7 @@ impl<I: I2c> Device for Bench<I> {
                     let _ = self.scan(out);
                     Ok(Outcome::Applied)
                 }
-                _ => {
-                    let _ = self.read(&args, out)?;
-                    Ok(Outcome::Applied)
-                }
+                _ => self.read(&args, out),
             };
         };
         self.start(order, now);
