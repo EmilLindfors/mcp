@@ -436,9 +436,7 @@ gateway and simulator use `std`.
 
 ## Next steps
 
-1. Report findings 1–3 to the DCP maintainer; finding 1 privately, as their
-   SECURITY.md asks.
-2. Validate on hardware with the RGB light with a BH1750 or photoresistor on an
+1. Validate on hardware with the RGB light with a BH1750 or photoresistor on an
    ESP32.
-3. Open a discussion with MCP's Triggers & Events working group (device
+2. Open a discussion with MCP's Triggers & Events working group (device
    events) and propose the extension through the extensions process.
