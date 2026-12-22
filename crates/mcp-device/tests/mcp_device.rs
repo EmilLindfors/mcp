@@ -1,5 +1,5 @@
 use mcp_device::desc::find_collision;
-use mcp_device::guard::Request;
+use mcp_device::guard::{REVERT_RETRY_MS, Request};
 use mcp_device::json::{self, SliceWriter};
 use mcp_device::units::{CELSIUS, MINUTE};
 use mcp_device::validate::validate;
@@ -157,6 +157,14 @@ fn guard_leases_expire_on_device() {
     assert_eq!(g.take_expired(10_999), None);
     assert_eq!(g.take_expired(11_000), Some(SET.id()));
     assert_eq!(g.take_expired(11_000), None, "reported once");
+
+    // The driver could not revert: report it again later, until cancelled.
+    g.retry_expired(&SET, 11_000);
+    assert_eq!(g.take_expired(11_000 + REVERT_RETRY_MS - 1), None);
+    assert_eq!(g.take_expired(11_000 + REVERT_RETRY_MS), Some(SET.id()));
+    g.retry_expired(&SET, 20_000);
+    g.cancel_lease(&SET);
+    assert_eq!(g.take_expired(u64::MAX), None);
 }
 
 #[test]

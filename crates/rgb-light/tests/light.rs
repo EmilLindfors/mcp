@@ -308,6 +308,337 @@ fn temporary_setting_is_restored_by_the_device() {
 }
 
 #[test]
+fn failed_restore_is_retried_until_the_driver_recovers() {
+    let (world, mut l) = setup();
+    let args = [("brightness", Int(100)), ("for_min", Int(1))];
+    call(&mut l, "set_light", &args, at(0)).unwrap();
+    world.borrow_mut().fault = Fault::DriverError;
+    let events = run(&mut l, 60_000, 60_500);
+    assert_eq!(events, ["restore_failed"], "reported once, then backs off");
+    assert_ne!(world.borrow().led, Rgb::OFF);
+
+    world.borrow_mut().fault = Fault::None;
+    let events = run(&mut l, 60_510, 120_000);
+    assert_eq!(events, ["lease_expired"]);
+    assert_eq!(world.borrow().led, Rgb::OFF);
+}
+
+#[test]
+fn failed_off_keeps_the_pending_restore() {
+    let (world, mut l) = setup();
+    let args = [("brightness", Int(100)), ("for_min", Int(1))];
+    call(&mut l, "set_light", &args, at(0)).unwrap();
+    world.borrow_mut().fault = Fault::DriverError;
+    assert_eq!(
+        call(&mut l, "off", &[], at(1_000)).unwrap_err(),
+        CallError::Transmit
+    );
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 1_000, 60_500);
+    assert_eq!(world.borrow().led, Rgb::OFF, "the lease still ends");
+}
+
+#[test]
+fn failed_restore_still_returns_to_an_earlier_setting() {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(30))], at(0)).unwrap();
+    let before = world.borrow().led;
+    let args = [("brightness", Int(100)), ("for_min", Int(1))];
+    call(&mut l, "set_light", &args, at(1_000)).unwrap();
+    world.borrow_mut().fault = Fault::DriverError;
+    run(&mut l, 1_000, 62_000);
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 62_010, 70_000);
+    assert_eq!(world.borrow().led, before);
+}
+
+#[test]
+fn a_fade_on_a_dead_driver_fails_and_keeps_the_lease() {
+    let (world, mut l) = setup();
+    let args = [("brightness", Int(100)), ("for_min", Int(1))];
+    call(&mut l, "set_light", &args, at(0)).unwrap();
+    world.borrow_mut().fault = Fault::DriverError;
+    let args = [("brightness", Int(0)), ("fade_ms", Int(500))];
+    assert_eq!(
+        call(&mut l, "set_light", &args, at(1_000)).unwrap_err(),
+        CallError::Transmit
+    );
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 1_000, 61_000);
+    assert_eq!(world.borrow().led, Rgb::OFF, "the lease still ends");
+}
+
+#[test]
+fn a_fade_that_fails_midway_is_finished_later() {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+    let args = [("brightness", Int(0)), ("fade_ms", Int(1_000))];
+    call(&mut l, "set_light", &args, at(1_000)).unwrap();
+    run(&mut l, 1_000, 1_500);
+    world.borrow_mut().fault = Fault::DriverError;
+    let events = run(&mut l, 1_510, 3_000);
+    assert_eq!(events, ["write_failed", "mismatch"]);
+    let (_, s) = call(&mut l, "read_state", &[], at(3_000)).unwrap();
+    assert_eq!(s["verification"], "mismatch", "it is still lit: {s}");
+
+    world.borrow_mut().fault = Fault::None;
+    assert_eq!(run(&mut l, 3_010, 10_000), ["write_recovered"]);
+    assert_eq!(world.borrow().led, Rgb::OFF);
+    assert_eq!(l.verification(), Verification::Verified);
+}
+
+#[test]
+fn failed_off_during_a_fade_or_effect_still_reaches_the_reported_state() {
+    for effect in [false, true] {
+        let (world, mut l) = setup();
+        if effect {
+            let args = [("rate_hz", Int(1)), ("count", Int(5))];
+            call(&mut l, "blink", &args, at(1_000)).unwrap();
+        } else {
+            call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+            let args = [("brightness", Int(0)), ("fade_ms", Int(10_000))];
+            call(&mut l, "set_light", &args, at(1_000)).unwrap();
+        }
+        run(&mut l, 1_000, 2_000);
+        world.borrow_mut().fault = Fault::DriverError;
+        call(&mut l, "off", &[], at(2_000)).unwrap_err();
+        world.borrow_mut().fault = Fault::None;
+        run(&mut l, 2_000, 9_000);
+        assert!(!l.state().value.on);
+        assert_eq!(world.borrow().led, Rgb::OFF, "effect: {effect}");
+    }
+}
+
+#[test]
+fn failed_end_of_an_effect_is_retried() {
+    let (world, mut l) = setup();
+    let args = [("rate_hz", Int(1)), ("count", Int(1))];
+    let (_, s) = call(&mut l, "blink", &args, at(0)).unwrap();
+    assert_eq!(s["verification"], "pending", "checked after the effect");
+    run(&mut l, 0, 100);
+    world.borrow_mut().fault = Fault::DriverError;
+    run(&mut l, 110, 1_500);
+    assert_ne!(world.borrow().led, Rgb::OFF);
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 1_510, 8_000);
+    assert_eq!(world.borrow().led, Rgb::OFF);
+}
+
+#[test]
+fn light_stays_off_after_a_power_cut_as_reported() {
+    let (world, mut l) = setup();
+    let args = [("brightness", Int(100)), ("for_min", Int(1))];
+    call(&mut l, "set_light", &args, at(0)).unwrap();
+    run(&mut l, 0, 5_000);
+    world.borrow_mut().powered = false;
+    assert_eq!(run(&mut l, 5_010, 9_000), ["external_change"]);
+    world.borrow_mut().powered = true;
+    run(&mut l, 9_010, 120_000);
+    assert!(!l.state().value.on);
+    assert_eq!(world.borrow().emitted(), Rgb::OFF);
+}
+
+#[test]
+fn an_owed_write_is_never_verified_even_within_tolerance() {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(2))], at(0)).unwrap();
+    let args = [("brightness", Int(0)), ("fade_ms", Int(500))];
+    call(&mut l, "set_light", &args, at(1_000)).unwrap();
+    world.borrow_mut().fault = Fault::DriverError;
+    run(&mut l, 1_000, 4_000);
+    assert_ne!(world.borrow().led, Rgb::OFF);
+    assert!(matches!(l.verification(), Verification::Pending { .. }));
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 4_010, 10_000);
+    assert_eq!(l.verification(), Verification::Verified);
+}
+
+#[test]
+fn dusk_and_a_weak_channel_are_not_a_wall_switch() {
+    for dusk in [true, false] {
+        let (world, led, sensor) = room();
+        world.borrow_mut().ambient_lux = 500.0;
+        let mut l = RgbLight::new(led, sensor);
+        l.calibrate(&mut || {}).unwrap();
+        let args = [
+            ("brightness", Int(if dusk { 30 } else { 100 })),
+            ("kelvin", Int(6500)),
+        ];
+        call(&mut l, "set_light", &args, at(0)).unwrap();
+        run(&mut l, 0, 2_000);
+        if dusk {
+            world.borrow_mut().ambient_lux = 350.0;
+        } else {
+            world.borrow_mut().fault = Fault::DeadGreen;
+        }
+        let events = run(&mut l, 2_010, 20_000);
+        assert!(!events.contains(&"external_change"), "{events:?}");
+        assert!(l.state().value.on);
+        assert_ne!(world.borrow().emitted(), Rgb::OFF);
+        if dusk {
+            assert_eq!(l.verification(), Verification::Verified);
+        }
+    }
+}
+
+#[test]
+fn a_power_cut_with_a_failing_driver_is_not_verified() {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+    run(&mut l, 0, 2_000);
+    assert_eq!(l.verification(), Verification::Verified);
+    world.borrow_mut().powered = false;
+    world.borrow_mut().fault = Fault::DriverError;
+    run(&mut l, 2_010, 6_000);
+    assert!(matches!(l.verification(), Verification::Mismatch { .. }));
+    world.borrow_mut().fault = Fault::None;
+    assert_eq!(run(&mut l, 6_010, 10_000), ["external_change"]);
+}
+
+/// Cut the power and stop while the light checks whether it is still lit.
+fn during_power_check() -> (Room, Light, u64) {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+    run(&mut l, 0, 2_000);
+    world.borrow_mut().powered = false;
+    let mut now = 2_000;
+    while l.output() != Rgb::OFF {
+        now += 10;
+        assert!(now < 10_000, "never checked");
+        l.poll(now, &mut String::new());
+    }
+    (world, l, now)
+}
+
+#[test]
+fn a_command_or_calibration_replaces_a_running_power_check() {
+    for calibrate in [true, false] {
+        let (world, mut l, now) = during_power_check();
+        world.borrow_mut().powered = true;
+        if calibrate {
+            l.calibrate(&mut || {}).unwrap();
+        } else {
+            call(&mut l, "set_light", &[("brightness", Int(60))], at(now)).unwrap();
+        }
+        assert!(run(&mut l, now, now + 5_000).is_empty());
+        assert!(l.state().value.on);
+        assert_eq!(world.borrow().emitted(), l.state().value.rgb());
+    }
+}
+
+#[test]
+fn a_dead_channel_does_not_make_the_light_blink_forever() {
+    let (world, mut l) = setup();
+    let args = [("brightness", Int(100)), ("kelvin", Int(6500))];
+    call(&mut l, "set_light", &args, at(0)).unwrap();
+    run(&mut l, 0, 2_000);
+    world.borrow_mut().fault = Fault::DeadGreen;
+    let writes = world.borrow().writes;
+    run(&mut l, 2_010, 120_000);
+    assert_eq!(
+        world.borrow().writes,
+        writes + 2,
+        "checked once: off and on"
+    );
+}
+
+#[test]
+fn an_effect_on_a_dead_driver_fails() {
+    let (world, mut l) = setup();
+    world.borrow_mut().fault = Fault::DriverError;
+    let args = [("rate_hz", Int(1)), ("count", Int(1))];
+    assert_eq!(
+        call(&mut l, "blink", &args, at(0)).unwrap_err(),
+        CallError::Transmit
+    );
+}
+
+#[test]
+fn boot_state_is_estimated_until_the_led_was_written() {
+    let (world, led, sensor) = room();
+    let mut l = RgbLight::new(led, sensor);
+    assert_eq!(l.state().source, Source::Estimated);
+    // The driver dies while calibration has the LED at full white.
+    let mut steps = 0;
+    l.calibrate(&mut || {
+        steps += 1;
+        if steps == 2 {
+            world.borrow_mut().fault = Fault::DriverError;
+        }
+    });
+    assert_eq!(world.borrow().led, Rgb::WHITE);
+    assert_eq!(l.state().source, Source::Estimated);
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 0, 6_000);
+    assert_eq!(world.borrow().led, Rgb::OFF);
+    assert_eq!(l.state().source, Source::Commanded);
+}
+
+/// Random calls and faults. The light may be late or unsure, never wrong.
+#[test]
+fn random_faults_never_leave_the_light_in_an_unreported_state() {
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut rand = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n) as i64
+    };
+    for case in 0..200 {
+        let (world, mut l) = setup();
+        let mut now = 0;
+        for _ in 0..12 {
+            let meta = CallMeta {
+                confirmed: true,
+                ..at(now)
+            };
+            let level = ("brightness", Int(rand(101)));
+            let _ = match rand(6) {
+                0 => call(&mut l, "set_light", &[level], meta),
+                1 => call(&mut l, "set_light", &[level, ("for_min", Int(1))], meta),
+                2 => {
+                    let fade = ("fade_ms", Int(rand(4_000)));
+                    call(&mut l, "set_light", &[level, fade], meta)
+                }
+                3 => {
+                    let args = [("rate_hz", Int(1 + rand(3))), ("count", Int(1 + rand(4)))];
+                    call(&mut l, "blink", &args, meta)
+                }
+                4 => {
+                    let args = [("rate_hz", Int(4 + rand(7))), ("count", Int(1 + rand(9)))];
+                    call(&mut l, "strobe", &args, meta)
+                }
+                _ => call(&mut l, "off", &[], meta),
+            };
+            world.borrow_mut().fault = match rand(4) {
+                0 => Fault::DriverError,
+                1 => Fault::SensorDead,
+                _ => Fault::None,
+            };
+            world.borrow_mut().powered = rand(5) != 0;
+            world.borrow_mut().ambient_lux = 20.0 + rand(100) as f64;
+            let until = now + 10 + rand(6_000) as u64;
+            while now < until {
+                l.poll(now, &mut String::new());
+                if l.verification() == Verification::Verified {
+                    assert_eq!(l.output(), l.state().value.rgb(), "case {case} at {now}");
+                }
+                now += 10;
+            }
+        }
+        world.borrow_mut().fault = Fault::None;
+        world.borrow_mut().powered = true;
+        // Past any effect, lease and retry.
+        run(&mut l, now, now + 90_000);
+        assert_eq!(
+            world.borrow().emitted(),
+            l.state().value.rgb(),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
 fn fade_reaches_target_then_verifies() {
     let (world, mut l) = setup();
     call(

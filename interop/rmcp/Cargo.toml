@@ -10,5 +10,7 @@ publish = false
 
 [dependencies]
 rmcp = { version = "=3.16.0", default-features = false, features = ["transport-child-process"] }
+# Without the default features, which fetch remote schemas over HTTP.
+jsonschema = { version = "0.67", default-features = false }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "time"] }

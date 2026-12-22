@@ -10,9 +10,14 @@
 //! - strict arguments: whole degrees 16–30 °C, known modes and fan speeds;
 //! - optional heating/cooling lease (`for_min`): when it ends the device
 //!   restores the state from before the call, even if no gateway is connected;
-//! - compressor protection: no power-on within 3 minutes of a power-off;
+//! - compressor protection: no power-on within 3 minutes of sending a
+//!   power-off (not remembered across a restart of the device);
 //! - at most one IR command every 2 s;
 //! - idempotency keys: a retried call is answered from memory, not re-sent.
+//!
+//! It has no sensor, so its state is always `unverified`: a client can read
+//! back what was commanded and when, never whether the unit obeyed. Previews
+//! run the same policy checks as a live call without transmitting.
 //!
 //! The crate is `no_std`. IR encoding is behind the [`IrSink`] trait; with
 //! the `panasonic` feature, [`panasonic::PanasonicIr`] produces real frames
@@ -26,9 +31,10 @@ pub mod panasonic;
 use core::fmt::{self, Write};
 
 use mcp_device::desc::{Field, LeaseSpec, Param, ParamKind, SafetyClass, Tool, find};
+use mcp_device::device::Device;
 use mcp_device::guard::{Decision, Guard, Request};
 use mcp_device::units::{CELSIUS, MINUTE, SECOND};
-use mcp_device::validate::{ArgValue, validate};
+use mcp_device::validate::{ArgValue, Args, validate};
 use mcp_device::{Observed, Outcome, Source, json};
 
 /// Operating mode.
@@ -197,7 +203,7 @@ pub const SET_CLIMATE: Tool = Tool {
     output: STATE_FIELDS,
     safety: SafetyClass::Actuate,
     idempotent: true,
-    dry_run: false,
+    dry_run: true,
     lease: Some(LeaseSpec {
         max_ms: 240 * 60_000,
         default_ms: None,
@@ -226,7 +232,7 @@ pub const READ_STATE: Tool = Tool {
     ..Tool::observe(
         "read_state",
         "Read heat pump state",
-        "The last state the device commanded over IR (not measured), its age, the outcome of the last command, and any running temporary period.",
+        "The last state the device commanded over IR (not measured; assumed off after a restart), its age, the outcome of the last command, and any running temporary period.",
     )
 };
 
@@ -257,19 +263,22 @@ const STATE_FIELDS: &[Field] = &[
     },
     Field {
         name: "source",
-        description: "Provenance of the values",
-        kind: ParamKind::Enum(&["commanded", "measured", "estimated"]),
+        description: "Whether the values were commanded, or only assumed because nothing was sent since the device started",
+        kind: ParamKind::Enum(&["commanded", "estimated"]),
+    },
+    Field {
+        name: "verification",
+        description: "Always unverified: nothing measures whether the unit obeyed",
+        kind: ParamKind::Enum(&["unverified"]),
     },
     Field {
         name: "outcome",
         description: "Outcome of the last command",
-        kind: ParamKind::Enum(&[
-            "verified", "applied", "unknown", "rejected", "deferred", "failed",
-        ]),
+        kind: ParamKind::Enum(&["unknown", "failed"]),
     },
     Field {
         name: "age_s",
-        description: "Seconds since the state was commanded",
+        description: "Seconds since the state was commanded or assumed",
         kind: ParamKind::Integer {
             min: 0,
             max: i64::MAX,
@@ -278,7 +287,7 @@ const STATE_FIELDS: &[Field] = &[
     },
     Field {
         name: "lease_s",
-        description: "Seconds left of a temporary run (0 if none)",
+        description: "Seconds until a temporary run ends, or ending it is tried again after a failure (0 if none)",
         kind: ParamKind::Integer {
             min: 0,
             max: i64::MAX,
@@ -292,6 +301,15 @@ pub const TOOLS: &[Tool] = &[SET_CLIMATE, POWER_OFF, READ_STATE];
 
 pub use mcp_device::device::{CallError, CallMeta};
 
+/// The predicted effect of a call that was not made.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Preview {
+    /// The state the call would command.
+    pub command: Command,
+    /// What the device's policy would decide right now.
+    pub decision: Decision,
+}
+
 /// What the device reports after every call.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Snapshot {
@@ -303,6 +321,9 @@ pub struct Snapshot {
     pub lease_remaining_ms: Option<u64>,
     /// Time of the snapshot.
     pub now_ms: u64,
+    /// The prediction, if the call was a dry run. The other fields still
+    /// describe the current state.
+    pub preview: Option<Preview>,
 }
 
 /// The heat pump device.
@@ -325,7 +346,8 @@ impl<IR: IrSink> HeatPump<IR> {
             state: Observed {
                 value: Command::OFF,
                 at_ms: 0,
-                source: Source::Commanded,
+                // Nothing was sent yet, so "off" is only an assumption.
+                source: Source::Estimated,
             },
             last_outcome: Outcome::Unknown,
             last_off_ms: None,
@@ -345,6 +367,7 @@ impl<IR: IrSink> HeatPump<IR> {
             last_outcome: self.last_outcome,
             lease_remaining_ms: self.guard.lease_remaining(&SET_CLIMATE, now_ms),
             now_ms,
+            preview: None,
         }
     }
 
@@ -356,57 +379,42 @@ impl<IR: IrSink> HeatPump<IR> {
         meta: CallMeta,
     ) -> Result<Snapshot, CallError> {
         let tool = find(TOOLS, tool).ok_or(CallError::UnknownTool)?;
-        if meta.dry_run {
-            return Err(CallError::DryRunUnsupported);
-        }
         let args = validate(tool, args).map_err(CallError::Invalid)?;
         let now = meta.now_ms;
 
+        if meta.dry_run && !tool.dry_run {
+            return Err(CallError::DryRunUnsupported);
+        }
         if tool.safety.read_only() {
             return Ok(self.snapshot(now));
         }
 
         let lease_ms = args.int("for_min").map(|m| (m as u32) * 60_000);
-        let req = Request {
+        let mut req = Request {
             tool,
             now_ms: now,
             idempotency_key: meta.idempotency_key,
             lease_ms,
             confirmed: meta.confirmed,
         };
-        let decision = self.guard.admit(&req);
+        let next = self.requested(tool, &args);
+        if meta.dry_run {
+            // Predict the action itself, not the replay of an earlier one.
+            req.idempotency_key = None;
+            return Ok(Snapshot {
+                preview: Some(Preview {
+                    command: next,
+                    decision: self.admit(&req, &next),
+                }),
+                ..self.snapshot(now)
+            });
+        }
+        let decision = self.admit(&req, &next);
         match decision {
             Decision::Proceed { .. } => {}
             Decision::Replay(_) => return Ok(self.snapshot(now)),
             other => return Err(CallError::Policy(other)),
         }
-
-        let next = if tool.name == POWER_OFF.name {
-            Command {
-                power: false,
-                ..self.state.value
-            }
-        } else {
-            let next = Command {
-                power: true,
-                mode: Mode::parse(args.variant("mode").unwrap_or("auto")),
-                target_c: args.int("target").unwrap_or(20) as u8,
-                fan: FanSpeed::parse(args.variant("fan").unwrap_or("auto")),
-            };
-            // Compressor protection: only applies when starting from off.
-            if !self.state.value.power {
-                if let Some(off) = self.last_off_ms {
-                    let rest = now.saturating_sub(off);
-                    if rest < COMPRESSOR_REST_MS {
-                        let d = Decision::Deferred {
-                            retry_after_ms: (COMPRESSOR_REST_MS - rest) as u32,
-                        };
-                        return Err(CallError::Policy(d));
-                    }
-                }
-            }
-            next
-        };
 
         let previous = self.state.value;
         let outcome = self.transmit(next, now);
@@ -415,22 +423,55 @@ impl<IR: IrSink> HeatPump<IR> {
             return Err(CallError::Transmit);
         }
 
-        if tool.name == POWER_OFF.name {
-            self.guard.cancel_lease(&SET_CLIMATE);
-            self.restore = None;
-        } else if lease_ms.is_some() {
+        if lease_ms.is_some() {
             // Nested temporary runs restore the state from before the first one.
             self.restore.get_or_insert(previous);
         } else {
-            // An open-ended setting replaces any temporary run.
+            // power_off or an open-ended setting replaces any temporary run.
             self.guard.cancel_lease(&SET_CLIMATE);
             self.restore = None;
         }
         Ok(self.snapshot(now))
     }
 
+    fn requested(&self, tool: &Tool, args: &Args<'_>) -> Command {
+        if tool.name == POWER_OFF.name {
+            return Command {
+                power: false,
+                ..self.state.value
+            };
+        }
+        Command {
+            power: true,
+            mode: Mode::parse(args.variant("mode").unwrap_or("auto")),
+            target_c: args.int("target").unwrap_or(20) as u8,
+            fan: FanSpeed::parse(args.variant("fan").unwrap_or("auto")),
+        }
+    }
+
+    /// The guard's decision, plus compressor protection when `next` would
+    /// start the unit from off.
+    fn admit(&self, req: &Request<'_>, next: &Command) -> Decision {
+        let decision = self.guard.admit(req);
+        if let (Decision::Proceed { .. }, true, false, Some(off)) = (
+            decision,
+            next.power,
+            self.state.value.power,
+            self.last_off_ms,
+        ) {
+            let rest = req.now_ms.saturating_sub(off);
+            if rest < COMPRESSOR_REST_MS {
+                return Decision::Deferred {
+                    retry_after_ms: (COMPRESSOR_REST_MS - rest) as u32,
+                };
+            }
+        }
+        decision
+    }
+
     /// Drive time-based policy. Call regularly from the main loop. Returns a
-    /// snapshot when a temporary run ended and the previous state was restored.
+    /// snapshot when a temporary run ended. Its `last_outcome` is `Failed` if
+    /// the previous state could not be sent; the device then tries again.
     pub fn poll(&mut self, now_ms: u64) -> Option<Snapshot> {
         let id = self.guard.take_expired(now_ms)?;
         if id != SET_CLIMATE.id() {
@@ -439,8 +480,12 @@ impl<IR: IrSink> HeatPump<IR> {
         // Restoring is the safe direction, so it bypasses the rate limit.
         // (power_off cancels the lease, so the unit is still on here and a
         // restore never cold-starts the compressor.)
-        let back = self.restore.take().unwrap_or(Command::OFF);
-        self.transmit(back, now_ms);
+        let back = self.restore.unwrap_or(Command::OFF);
+        if self.transmit(back, now_ms) == Outcome::Failed {
+            self.guard.retry_expired(&SET_CLIMATE, now_ms);
+        } else {
+            self.restore = None;
+        }
         Some(self.snapshot(now_ms))
     }
 
@@ -450,7 +495,8 @@ impl<IR: IrSink> HeatPump<IR> {
             Err(IrError) => Outcome::Failed,
         };
         if outcome.may_have_acted() {
-            if self.state.value.power && !cmd.power {
+            // Even if we believed it was off: an earlier command may be lost.
+            if !cmd.power {
                 self.last_off_ms = Some(now);
             }
             self.state = Observed {
@@ -464,22 +510,87 @@ impl<IR: IrSink> HeatPump<IR> {
     }
 }
 
+impl<IR: IrSink> Device for HeatPump<IR> {
+    fn tools(&self) -> &'static [Tool] {
+        TOOLS
+    }
+
+    fn info(&self) -> (&'static str, &'static str) {
+        ("heatpump", env!("CARGO_PKG_VERSION"))
+    }
+
+    fn call<'a>(
+        &mut self,
+        tool: &str,
+        args: &mut dyn Iterator<Item = (&'a str, ArgValue<'a>)>,
+        meta: CallMeta,
+        mut out: &mut dyn Write,
+    ) -> Result<Outcome, CallError> {
+        let snapshot = HeatPump::call(self, tool, args, meta)?;
+        let _ = snapshot.write_json(&mut out);
+        // Reads and previews complete on the device. A sent IR command, or
+        // the replay of one, is never known to have taken effect.
+        Ok(if meta.dry_run || tool == READ_STATE.name {
+            Outcome::Applied
+        } else {
+            Outcome::Unknown
+        })
+    }
+
+    fn poll(&mut self, now_ms: u64, mut out: &mut dyn Write) -> Option<&'static str> {
+        let snapshot = HeatPump::poll(self, now_ms)?;
+        let name = match snapshot.last_outcome {
+            Outcome::Failed => "restore_failed",
+            _ => "lease_expired",
+        };
+        let _ = write!(out, "{{\"event\":\"{name}\",\"state\":");
+        let _ = snapshot.write_json(&mut out);
+        let _ = out.write_char('}');
+        Some(name)
+    }
+}
+
+impl Command {
+    /// Write the fields without the surrounding braces.
+    fn write_fields(&self, w: &mut impl Write) -> fmt::Result {
+        write!(
+            w,
+            "\"power\":{},\"mode\":\"{}\",\"target\":{},\"fan\":\"{}\"",
+            self.power,
+            self.mode.as_str(),
+            self.target_c,
+            self.fan.as_str()
+        )
+    }
+}
+
 impl Snapshot {
     /// Write the MCP `structuredContent` object for this snapshot.
     pub fn write_json(&self, w: &mut impl Write) -> fmt::Result {
-        let c = self.state.value;
+        w.write_char('{')?;
+        self.state.value.write_fields(w)?;
         write!(
             w,
-            "{{\"power\":{},\"mode\":\"{}\",\"target\":{},\"fan\":\"{}\",\"source\":\"{}\",\"outcome\":\"{}\",\"age_s\":{},\"lease_s\":{}}}",
-            c.power,
-            c.mode.as_str(),
-            c.target_c,
-            c.fan.as_str(),
+            ",\"source\":\"{}\",\"verification\":\"unverified\",\"outcome\":\"{}\",\"age_s\":{},\"lease_s\":{}",
             self.state.source.as_str(),
             self.last_outcome.as_str(),
             self.state.age_ms(self.now_ms) / 1000,
             self.lease_remaining_ms.unwrap_or(0) / 1000,
-        )
+        )?;
+        if let Some(p) = &self.preview {
+            write!(
+                w,
+                ",\"dry_run\":true,\"admitted\":{}",
+                matches!(p.decision, Decision::Proceed { .. })
+            )?;
+            if let Decision::Deferred { retry_after_ms } = p.decision {
+                write!(w, ",\"retry_after_ms\":{retry_after_ms}")?;
+            }
+            w.write_str(",\"would_set\":{")?;
+            p.command.write_fields(w)?;
+            w.write_char('}')?;
+        }
+        w.write_char('}')
     }
 }
 

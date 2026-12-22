@@ -62,6 +62,12 @@ to run if the firmware was built from a different tool description.
   open, which resets the C6 through its USB-Serial-JTAG. The gateway opens
   the port with DTR off; if it still happens, start the gateway, wait a
   second, and retry.
+- **Light goes off for an instant when the room gets darker?** That's
+  intended. The sensor reading dropped as if someone had cut the power, so the
+  device turns the LED off for about 200 ms to see whether it was still lit.
+  It can happen repeatedly at dusk with a dim setting in a bright room. If
+  another lamp is switched on in that instant, the device can wrongly conclude
+  that the power was cut, and stays off. Shielding the sensor avoids both.
 - **Always `mismatch` with the sensor fitted?** Room light changes between
   calibration and use. Shield the sensor or recalibrate by resetting the board.
 
