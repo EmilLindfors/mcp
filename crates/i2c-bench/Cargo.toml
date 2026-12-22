@@ -1,0 +1,30 @@
+[package]
+name = "i2c-bench"
+description = "MCP tools for setting up I2C sensors on a microcontroller, with extra help for Atlas Scientific EZO circuits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+# Host-side simulated bus with Atlas circuits (std).
+sim = []
+
+[dependencies]
+embedded-hal = "1"
+mcp-device.workspace = true
+
+[dev-dependencies]
+serde_json = "1"
+mcp-host = { path = "../mcp-host" }
+
+[[example]]
+name = "bench_stdio"
+required-features = ["sim"]
+
+[[test]]
+name = "bench"
+required-features = ["sim"]

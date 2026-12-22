@@ -42,3 +42,7 @@ pub const METRE: Unit = Unit("m");
 pub const DEGREE: Unit = Unit("deg");
 /// Hertz.
 pub const HERTZ: Unit = Unit("Hz");
+/// pH.
+pub const PH: Unit = Unit("[pH]");
+/// Microsiemens per centimetre, for conductivity.
+pub const US_PER_CM: Unit = Unit("uS/cm");

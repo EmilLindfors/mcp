@@ -12,6 +12,8 @@ name = "wifi"
 required-features = ["wifi"]
 
 [features]
+# The `wifi` program with tools for setting up I2C sensors, instead of the light.
+bench = ["wifi", "dep:i2c-bench"]
 wifi = [
     "dep:embassy-executor",
     "dep:embassy-net",
@@ -36,6 +38,7 @@ smart-leds = "0.4"
 embedded-hal = "1"
 nb = "1"
 rgb-light = { path = "../../crates/rgb-light" }
+i2c-bench = { path = "../../crates/i2c-bench", optional = true }
 mcp-serial = { path = "../../crates/mcp-serial" }
 mcp-device = { path = "../../crates/mcp-device" }
 

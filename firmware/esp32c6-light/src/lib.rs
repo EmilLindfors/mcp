@@ -9,10 +9,10 @@
 
 use esp_hal::Blocking;
 use esp_hal::delay::Delay;
-use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+use esp_hal::i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout};
 use esp_hal::peripherals::{GPIO6, GPIO7, GPIO8, I2C0, RMT};
 use esp_hal::rmt::Rmt;
-use esp_hal::time::{Instant, Rate};
+use esp_hal::time::{Duration, Instant, Rate};
 use esp_hal_smartled::{RmtSmartLeds, WS2812_TIMING, buffer_size, color_order};
 use rgb_light::{DriverError, Led, LightSensor, Rgb, RgbLight};
 use smart_leds::{RGB8, SmartLedsWrite};
@@ -75,6 +75,28 @@ pub fn now_ms() -> u64 {
     Instant::now().duration_since_epoch().as_millis()
 }
 
+fn i2c_bus(i2c: I2C0<'static>, sda: GPIO6<'static>, scl: GPIO7<'static>) -> I2c<'static, Blocking> {
+    // The network waits meanwhile, so don't wait long for a broken bus.
+    let limit = SoftwareTimeout::Transaction(Duration::from_millis(20));
+    let config = I2cConfig::default()
+        .with_frequency(Rate::from_khz(100))
+        .with_software_timeout(limit);
+    I2c::new(i2c, config)
+        .expect("I2C")
+        .with_sda(sda)
+        .with_scl(scl)
+}
+
+/// Tools for setting up sensors on the I2C pins, instead of the light.
+#[cfg(feature = "bench")]
+pub type Bench = i2c_bench::Bench<I2c<'static, Blocking>>;
+
+/// Get the I2C pins ready for these tools.
+#[cfg(feature = "bench")]
+pub fn bench(i2c: I2C0<'static>, sda: GPIO6<'static>, scl: GPIO7<'static>) -> Bench {
+    Bench::new(i2c_bus(i2c, sda, scl))
+}
+
 /// Set up the light and measure the room. Takes about half a second.
 pub fn light(
     rmt: RMT<'static>,
@@ -85,11 +107,7 @@ pub fn light(
 ) -> Light {
     let rmt = Rmt::new(rmt, Rate::from_mhz(80)).expect("RMT");
     let led = Ws2812::new(WS2812_TIMING, rmt.channel0, led, Rate::from_mhz(80)).expect("LED");
-    let config = I2cConfig::default().with_frequency(Rate::from_khz(100));
-    let i2c = I2c::new(i2c, config)
-        .expect("I2C")
-        .with_sda(sda)
-        .with_scl(scl);
+    let i2c = i2c_bus(i2c, sda, scl);
     let mut light = RgbLight::new(OnboardLed(led), Bh1750::new(i2c));
     // Each step waits for a full BH1750 integration period.
     let _ = light.calibrate(&mut || Delay::new().delay_millis(200));
