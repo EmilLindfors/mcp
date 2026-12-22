@@ -22,7 +22,7 @@ pub use http::serve_http;
 const STATE: usize = 8 * 1024;
 
 /// An MCP host for one device.
-pub struct Host<D>(Server<D, STATE>);
+pub struct Host<D>(Server<D>);
 
 impl<D: Device> Host<D> {
     /// Wrap a device.
@@ -52,7 +52,10 @@ impl<D: Device> Host<D> {
 
     /// The same for a message as it was received.
     pub fn handle_line(&mut self, message: &str, now_ms: u64) -> Option<String> {
-        let reply = self.0.handle(message.as_bytes(), None, now_ms)?;
+        let mut state = [0; STATE];
+        let reply = self
+            .0
+            .handle(message.as_bytes(), None, now_ms, &mut state)?;
         Some(reply.to_string())
     }
 

@@ -9,10 +9,23 @@ rust-version.workspace = true
 keywords = ["mcp", "no_std", "embedded", "iot"]
 categories = ["embedded", "no-std"]
 
+[features]
+# A server on the embassy-net network stack.
+embassy-net = ["dep:embassy-net", "dep:embassy-time"]
+
 [dependencies]
 mcp-device.workspace = true
+embassy-net = { version = "0.9", features = ["medium-ethernet", "proto-ipv4", "tcp"], optional = true }
+embassy-time = { version = "0.5", optional = true }
 
 [dev-dependencies]
 heatpump = { path = "../heatpump" }
 rgb-light = { path = "../rgb-light", features = ["sim"] }
 serde_json = "1"
+embassy-futures = "0.1"
+embassy-net-driver-channel = "0.4"
+embassy-time = { version = "0.5", features = ["generic-queue-8", "std"] }
+
+[[test]]
+name = "net"
+required-features = ["embassy-net"]

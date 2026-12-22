@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use mcp_device::device::Device;
 use mcp_embedded::http::{Config, Progress, Receiver, answer, refuse};
 
-use crate::Host;
+use crate::{Host, STATE};
 
 const CONNECTIONS: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -81,7 +81,9 @@ impl Connection {
             }
             self.response = match self.request.received(n, config) {
                 Progress::More => continue,
-                Progress::Ready => answer(&mut host.0, &self.request, now).to_string(),
+                Progress::Ready => {
+                    answer(&mut host.0, &self.request, now, &mut [0; STATE]).to_string()
+                }
                 Progress::Refused(status) => refuse(status).to_string(),
             }
             .into_bytes();

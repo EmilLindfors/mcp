@@ -1,5 +1,6 @@
 //! Requests as they arrive on a socket, for a simulated light.
 
+use mcp_device::device::Device;
 use mcp_embedded::http::{Access, Config, Progress, Receiver, answer, refuse};
 use mcp_embedded::{Server, fill, length};
 use rgb_light::RgbLight;
@@ -38,7 +39,7 @@ fn send(server: &mut Light, request: &str, step: usize) -> (u16, Value) {
         rest = &rest[n..];
         match receiver.received(n, &CONFIG) {
             Progress::More => {}
-            Progress::Ready => break answer(server, &receiver, 0).to_string(),
+            Progress::Ready => break answer(server, &receiver, 0, &mut [0; 1024]).to_string(),
             Progress::Refused(status) => break refuse(status).to_string(),
         }
     };
@@ -294,7 +295,10 @@ fn a_reply_can_be_sent_in_small_pieces() {
     let request = with_body(&body, &[("tools/call", "tools/list")]);
     receiver.space()[..request.len()].copy_from_slice(request.as_bytes());
     assert_eq!(receiver.received(request.len(), &CONFIG), Progress::Ready);
-    let response = answer(&mut server, &receiver, 0);
+    let mut state = [0; 1024];
+    let response = answer(&mut server, &receiver, 0, &mut state);
+    // The device goes on while the reply is sent.
+    server.device_mut().poll(1, &mut String::new());
     let whole = response.to_string();
     assert_eq!(length(&response), whole.len());
     for size in [1, 7, 512, 1460, 100_000] {

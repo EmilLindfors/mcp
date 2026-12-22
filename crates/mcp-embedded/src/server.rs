@@ -17,14 +17,11 @@ const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const QUESTIONS: usize = 4;
 const ANSWER_WITHIN_MS: u64 = 5 * 60 * 1000;
 
-/// An MCP server for one device. `STATE` is the size of the buffer for the
-/// JSON that the device writes. If it's too small, results are lost: an action
-/// is then reported as `delivery_unknown`.
-pub struct Server<D, const STATE: usize = 1024> {
+/// An MCP server for one device.
+pub struct Server<D> {
     device: D,
     random: fn(&mut [u8]),
     questions: [Option<Question>; QUESTIONS],
-    state: [u8; STATE],
 }
 
 /// A question to a person that waits for an answer. It approves one action,
@@ -55,7 +52,7 @@ struct Era {
     can_ask: bool,
 }
 
-impl<D: Device, const STATE: usize> Server<D, STATE> {
+impl<D: Device> Server<D> {
     /// Serve `device`. `random` fills a buffer with bytes that nobody can
     /// guess. An approval is only as safe as they are.
     pub fn new(device: D, random: fn(&mut [u8])) -> Self {
@@ -63,7 +60,6 @@ impl<D: Device, const STATE: usize> Server<D, STATE> {
             device,
             random,
             questions: [None; QUESTIONS],
-            state: [0; STATE],
         }
     }
 
@@ -76,11 +72,19 @@ impl<D: Device, const STATE: usize> Server<D, STATE> {
     /// Handle one message. Returns `None` for a notification. `headers` are
     /// those of an HTTP request. `now_ms` is the device's clock, which never
     /// goes back.
+    ///
+    /// The device writes its state to `state`. If that's too small, the state
+    /// is lost, and an action is reported as `delivery_unknown`. 1 KB is
+    /// plenty for a simple device.
+    ///
+    /// The reply doesn't borrow the server, so the device can be polled while
+    /// a slow client receives it.
     pub fn handle<'a>(
-        &'a mut self,
+        &mut self,
         message: &'a [u8],
         headers: Option<Headers<'a>>,
         now_ms: u64,
+        state: &'a mut [u8],
     ) -> Option<Reply<'a>> {
         let mut reply = Reply {
             id: None,
@@ -116,7 +120,7 @@ impl<D: Device, const STATE: usize> Server<D, STATE> {
             headers,
             now_ms,
         };
-        match self.run(&request, &mut reply.modern) {
+        match self.run(&request, &mut reply.modern, state) {
             Ok(body) => reply.body = body,
             Err(fault) => reply.body = Body::Fault(fault),
         }
@@ -124,9 +128,10 @@ impl<D: Device, const STATE: usize> Server<D, STATE> {
     }
 
     fn run<'a>(
-        &'a mut self,
+        &mut self,
         request: &Request<'a>,
         modern: &mut bool,
+        state: &'a mut [u8],
     ) -> Result<Body<'a>, Fault<'a>> {
         request.check_headers()?;
         let method = request.method;
@@ -149,7 +154,7 @@ impl<D: Device, const STATE: usize> Server<D, STATE> {
         } else if method == *"tools/list" {
             Ok(Body::Tools)
         } else if method == *"tools/call" {
-            self.call(request, era)
+            self.call(request, era, state)
         } else if method == *"resources/list" {
             Ok(Body::Resources)
         } else if method == *"resources/templates/list" && state_tool.is_some() {
@@ -159,7 +164,7 @@ impl<D: Device, const STATE: usize> Server<D, STATE> {
                 .text("uri")
                 .ok_or(Fault::Params("resources/read needs a URI"))?;
             match state_tool {
-                Some(tool) if uri == *STATE_URI => self.read_state(tool, request.now_ms),
+                Some(tool) if uri == *STATE_URI => self.read_state(tool, request.now_ms, state),
                 _ => Err(Fault::UnknownResource(uri)),
             }
         } else {
@@ -167,20 +172,30 @@ impl<D: Device, const STATE: usize> Server<D, STATE> {
         }
     }
 
-    fn read_state(&mut self, tool: &Tool, now_ms: u64) -> Result<Body<'_>, Fault<'_>> {
+    fn read_state<'a>(
+        &mut self,
+        tool: &Tool,
+        now_ms: u64,
+        state: &'a mut [u8],
+    ) -> Result<Body<'a>, Fault<'a>> {
         let meta = CallMeta {
             now_ms,
             ..CallMeta::default()
         };
         // Never an old state: either the device answers now, or this fails.
         let args = &mut core::iter::empty();
-        match act(&mut self.device, &mut self.state, tool, args, meta) {
+        match act(&mut self.device, state, tool, args, meta) {
             Ok((Outcome::Applied | Outcome::Verified, state)) => Ok(Body::State(state)),
             _ => Err(Fault::NoState),
         }
     }
 
-    fn call<'a>(&'a mut self, request: &Request<'a>, era: Era) -> Result<Body<'a>, Fault<'a>> {
+    fn call<'a>(
+        &mut self,
+        request: &Request<'a>,
+        era: Era,
+        state: &'a mut [u8],
+    ) -> Result<Body<'a>, Fault<'a>> {
         let name = request
             .text("name")
             .ok_or(Fault::Params("tools/call needs a tool name"))?;
@@ -219,8 +234,12 @@ impl<D: Device, const STATE: usize> Server<D, STATE> {
                 .filter(|answer| !answer.is_null());
             // Without an answer, the person is asked again.
             if let Some(answer) = answer {
-                let state = request.text("requestState");
-                let asked = self.take(state, &args, meta.idempotency_key, request.now_ms);
+                let asked = self.take(
+                    request.text("requestState"),
+                    &args,
+                    meta.idempotency_key,
+                    request.now_ms,
+                );
                 let accepted = answer
                     .get("action")
                     .and_then(Json::as_text)
@@ -240,7 +259,7 @@ impl<D: Device, const STATE: usize> Server<D, STATE> {
         }
 
         match (
-            act(&mut self.device, &mut self.state, tool, &mut args, meta),
+            act(&mut self.device, state, tool, &mut args, meta),
             question,
         ) {
             (Ok((outcome, state)), _) => Ok(Body::Done {
@@ -255,10 +274,23 @@ impl<D: Device, const STATE: usize> Server<D, STATE> {
                     idempotency_key: meta.idempotency_key,
                     asked_ms: request.now_ms,
                 };
-                Ok(Body::Ask(ask(&mut self.questions, self.random, question)))
+                Ok(Body::Ask(self.ask(question)))
             }
             (Err(error), _) => Ok(Body::Refused { call, error }),
         }
+    }
+
+    /// Remember a question in place of the oldest one, and identify it.
+    fn ask(&mut self, mut question: Question) -> Question {
+        (self.random)(&mut question.state);
+        let slot = self
+            .questions
+            .iter_mut()
+            .min_by_key(|slot| slot.as_ref().map(|question| question.asked_ms));
+        if let Some(slot) = slot {
+            *slot = Some(question);
+        }
+        question
     }
 
     /// Whether this question was asked about this action and is still open. If
@@ -283,18 +315,6 @@ impl<D: Device, const STATE: usize> Server<D, STATE> {
         });
         found.and_then(Option::take).is_some()
     }
-}
-
-/// Remember a question in place of the oldest one.
-fn ask(
-    questions: &mut [Option<Question>; QUESTIONS],
-    random: fn(&mut [u8]),
-    mut question: Question,
-) -> &Question {
-    random(&mut question.state);
-    let asked = |slot: &Option<Question>| slot.as_ref().map(|question| question.asked_ms);
-    let oldest = (0..QUESTIONS).min_by_key(|&i| asked(&questions[i]));
-    questions[oldest.unwrap_or(0)].insert(question)
 }
 
 /// Run a tool and return the state that the device wrote.

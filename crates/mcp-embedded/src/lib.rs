@@ -8,6 +8,7 @@
 //!   about a client is remembered, except questions that wait for a person.
 //! - [`http`] puts that behind Streamable HTTP. It works on bytes, so it runs
 //!   on any network stack.
+//! - `net` serves it with `embassy-net`, if that feature is enabled.
 //!
 //! A message is read where it was received. A reply is written on demand with
 //! [`fmt::Display`], and [`fill`] cuts it into pieces that fit a send buffer.
@@ -19,6 +20,8 @@
 
 pub mod http;
 pub mod json;
+#[cfg(feature = "embassy-net")]
+pub mod net;
 mod reply;
 mod server;
 

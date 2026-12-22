@@ -129,11 +129,13 @@ impl<const N: usize> Receiver<N> {
     }
 }
 
-/// Handle a request that is [`Progress::Ready`].
-pub fn answer<'a, D: Device, const N: usize, const STATE: usize>(
-    server: &'a mut Server<D, STATE>,
+/// Handle a request that is [`Progress::Ready`]. See [`Server::handle`] for
+/// `now_ms` and `state`.
+pub fn answer<'a, D: Device, const N: usize>(
+    server: &mut Server<D>,
     request: &'a Receiver<N>,
     now_ms: u64,
+    state: &'a mut [u8],
 ) -> Response<'a> {
     let Some((start, end)) = request.body.filter(|&(_, end)| end <= request.len) else {
         return refuse(400);
@@ -142,7 +144,7 @@ pub fn answer<'a, D: Device, const N: usize, const STATE: usize>(
         Ok(headers) => headers,
         Err(status) => return refuse(status),
     };
-    let reply = server.handle(&request.buf[start..end], Some(headers), now_ms);
+    let reply = server.handle(&request.buf[start..end], Some(headers), now_ms, state);
     Response {
         status: reply.as_ref().map_or(202, Reply::status),
         reply,

@@ -25,6 +25,10 @@ pub struct Reply<'a> {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is no heap, and borrowing the question would lock the server"
+)]
 pub(crate) enum Body<'a> {
     Fault(Fault<'a>),
     Initialize {
@@ -48,7 +52,7 @@ pub(crate) enum Body<'a> {
     Declined {
         call: Call,
     },
-    Ask(&'a Question),
+    Ask(Question),
 }
 
 /// What a result says about its call.
