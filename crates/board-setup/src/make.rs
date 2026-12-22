@@ -1,14 +1,15 @@
 //! The key, the certificate and the token.
 #![allow(unsafe_code, reason = "calls Mbed TLS")]
 
-use core::ffi::{CStr, c_int, c_void};
+use core::ffi::{c_char, c_int, c_void};
 use core::fmt::{self, Write};
 
 use mbedtls_rs::Tls;
 use mbedtls_rs::sys::*;
-use mcp_device::json::Escaper;
+use mcp_device::fnv1a64;
+use mcp_device::json::{Escaper, SliceWriter};
 
-use crate::{Name, Request, Settings, names};
+use crate::{ANSWER, Name, Request, Settings, names};
 
 /// An error code of Mbed TLS.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,11 +39,7 @@ pub fn make(_tls: &Tls<'_>, request: &Request, mut random: Random<'_>) -> Result
     };
     let mut secret = [0; 16];
     random(&mut secret);
-    for (byte, digits) in secret.iter().zip(made.token.chunks_exact_mut(2)) {
-        for (digit, half) in digits.iter_mut().zip([byte >> 4, byte & 15]) {
-            *digit = b"0123456789abcdef"[usize::from(half)];
-        }
-    }
+    hex(&secret, &mut made.token);
 
     let mut serial = [0; 16];
     random(&mut serial);
@@ -81,7 +78,10 @@ pub fn make(_tls: &Tls<'_>, request: &Request, mut random: Random<'_>) -> Result
         len: oid.len(),
         p: oid.as_ptr().cast_mut(),
     };
-    let name: &CStr = c"CN=mcp-device";
+    // Its own name. If two certificates have the same one, OpenSSL and Node only
+    // look at the first.
+    let mut name = *b"CN=mcp-0123456789abcdef\0";
+    hex(&serial[..8], &mut name[7..23]);
     let rng: *mut c_void = (&raw mut random).cast();
 
     let mut pair = Pair::new();
@@ -105,9 +105,12 @@ pub fn make(_tls: &Tls<'_>, request: &Request, mut random: Random<'_>) -> Result
         mbedtls_x509write_crt_set_issuer_key(writer, key);
         check(mbedtls_x509write_crt_set_subject_name(
             writer,
-            name.as_ptr(),
+            name.as_ptr().cast::<c_char>(),
         ))?;
-        check(mbedtls_x509write_crt_set_issuer_name(writer, name.as_ptr()))?;
+        check(mbedtls_x509write_crt_set_issuer_name(
+            writer,
+            name.as_ptr().cast::<c_char>(),
+        ))?;
         check(mbedtls_x509write_crt_set_serial_raw(
             writer,
             serial.as_mut_ptr(),
@@ -180,6 +183,14 @@ impl Drop for Pair {
     }
 }
 
+fn hex(bytes: &[u8], to: &mut [u8]) {
+    for (byte, digits) in bytes.iter().zip(to.chunks_exact_mut(2)) {
+        for (digit, half) in digits.iter_mut().zip([byte >> 4, byte & 15]) {
+            *digit = b"0123456789abcdef"[usize::from(half)];
+        }
+    }
+}
+
 fn check(code: c_int) -> Result<(), Error> {
     if code == 0 { Ok(()) } else { Err(Error(code)) }
 }
@@ -219,16 +230,19 @@ impl Made {
             certificate: &self.certificate[..self.certificate_length],
         }
     }
-}
 
-/// The answer to the computer, without the key.
-impl fmt::Display for Made {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let token = core::str::from_utf8(&self.token).unwrap_or("");
-        write!(f, "{{\"made\":{{\"token\":\"{token}\",\"certificate\":\"")?;
+    /// The answer to the computer, without the key. See [`checked`](crate::checked).
+    pub fn answer<'a>(&self, buffer: &'a mut [u8; ANSWER]) -> Option<&'a str> {
+        let mut to = SliceWriter::new(buffer);
+        let token = core::str::from_utf8(&self.token).ok()?;
         let certificate = Pem(&self.certificate[..self.certificate_length]);
-        write!(Escaper(&mut *f), "{certificate}")?;
-        f.write_str("\"}}")
+        write!(to, "{{\"made\":{{\"token\":\"{token}\",\"certificate\":\"").ok()?;
+        write!(Escaper(&mut to), "{certificate}").ok()?;
+        to.write_str("\"}}").ok()?;
+        let sum = fnv1a64(to.as_bytes());
+        write!(to, " {sum:016x}").ok()?;
+        let length = to.as_bytes().len();
+        core::str::from_utf8(&buffer[..length]).ok()
     }
 }
 

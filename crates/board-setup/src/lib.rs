@@ -10,11 +10,13 @@
 #![no_std]
 #![deny(unsafe_code)]
 
+mod answer;
 #[cfg(feature = "make")]
 mod make;
 mod request;
 mod settings;
 
+pub use answer::{ANSWER, checked};
 #[cfg(feature = "make")]
 pub use make::{Error, Made, make};
 pub use request::{Name, Request, names};

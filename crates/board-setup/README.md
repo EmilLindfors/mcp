@@ -22,12 +22,20 @@ a password. Then it shows how to connect Claude Code.
 Run it again with a new directory to change anything. The board then makes a new
 key and token, so clients need the new ones.
 
+`NODE_EXTRA_CA_CERTS` takes one file. If you have several boards, put their
+certificates in the same one:
+
+```sh
+cat "$HOME/rgb-light/cert.pem" "$HOME/ph-meter/cert.pem" > "$HOME/boards.pem"
+NODE_EXTRA_CA_CERTS="$HOME/boards.pem" claude
+```
+
 ## Who can read what
 
 | | On the board | On your computer |
 |---|---|---|
 | WiFi password | Yes | No, it's only passed on |
-| Token | Yes | In `token`, which only you can read |
+| Token | Yes | In `token`, which only you can read on Linux and macOS. Claude Code also stores it in its settings |
 | Private key | Yes, it never leaves the board | No |
 | Certificate | Yes | In `cert.pem`. It isn't secret |
 

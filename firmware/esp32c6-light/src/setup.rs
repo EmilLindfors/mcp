@@ -3,7 +3,7 @@
 //! It's always possible, since whoever has the USB port can also flash other
 //! firmware.
 
-use board_setup::{LINE, Request, SIZE, Settings, make};
+use board_setup::{ANSWER, LINE, Request, SIZE, Settings, make};
 use embassy_time::Timer;
 use esp_hal::peripherals::USB_DEVICE;
 use esp_hal::rng::Trng;
@@ -47,8 +47,6 @@ pub async fn listen(
             let text = line.get(..length).unwrap_or(&[]);
             let request = core::str::from_utf8(text).ok().and_then(Request::parse);
             let result = request.map(|request| set_up(&request?, &sector, tls));
-            // Don't leave the password in memory.
-            line.fill(0);
             length = 0;
             match result {
                 None => {}
@@ -57,7 +55,7 @@ pub async fn listen(
                     Timer::after_millis(500).await;
                     software_reset()
                 }
-                Some(Err(problem)) => println!("{{\"problem\":\"{problem}\"}}"),
+                Some(Err(problem)) => println!("board-setup failed: {problem}"),
             }
         }
         // The port holds back what doesn't fit yet.
@@ -72,12 +70,19 @@ pub async fn listen(
 fn set_up(request: &Request, sector: &Sector, tls: &Tls<'_>) -> Result<(), &'static str> {
     let random = Trng::try_new().map_err(|_| "no source of random numbers")?;
     let mut fill = |bytes: &mut [u8]| random.read(bytes);
-    let made = make(tls, request, &mut fill).map_err(|_| "can't make a certificate")?;
+    let made = make(tls, request, &mut fill).map_err(|error| {
+        println!("Mbed TLS: {error:?}");
+        "can't make a certificate"
+    })?;
     let bytes = made.settings(request).to_bytes();
     let bytes = Aligned(bytes.ok_or("the settings are too long")?);
     if !sector.erase() || !sector.write(&bytes) {
         return Err("can't write to the flash memory");
     }
-    println!("{made}");
+    let mut buffer = [0; ANSWER];
+    println!(
+        "{}",
+        made.answer(&mut buffer).ok_or("the answer is too long")?
+    );
     Ok(())
 }

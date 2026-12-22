@@ -79,7 +79,8 @@ async fn main(spawner: Spawner) -> ! {
     esp_alloc::heap_allocator!(size: 36 * 1024 + TLS_HEAP);
     esp_rtos::start(TimerGroup::new(p.TIMG0).timer0, p.FROM_CPU_INTR0);
 
-    let sectors = esp32c6_light::flash::sectors(p.FLASH).expect("a partition for settings");
+    let sectors =
+        esp32c6_light::flash::sectors(p.FLASH).expect("an nvs partition, for the settings");
     let settings = esp32c6_light::setup::load(&sectors.settings);
     #[cfg(feature = "ph")]
     let record = {

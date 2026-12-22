@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use board_setup::{Request, SIZE, Settings, make};
+use board_setup::{ANSWER, Request, SIZE, Settings, checked, make};
 // Mbed TLS needs it.
 use critical_section as _;
 use mbedtls_rs::{Certificate, PrivateKey, Tls, X509};
@@ -36,9 +36,13 @@ fn a_board_makes_its_own_key_and_certificate() {
     assert!(Settings::from_bytes(&bytes) == Some(settings));
 
     // The answer has the token and the certificate, but not the key.
-    let answer = made.to_string();
-    assert!(!answer.contains('\n'));
-    let answer = Json::parse(&answer).unwrap().get("made").unwrap();
+    let mut buffer = [0; ANSWER];
+    let line = made.answer(&mut buffer).unwrap();
+    assert!(!line.contains('\n'));
+    let answer = Json::parse(checked(line).unwrap().unwrap())
+        .unwrap()
+        .get("made")
+        .unwrap();
     let mut fields = answer
         .members()
         .map(|(name, _)| name.chars().collect::<String>());
@@ -102,8 +106,26 @@ fn a_board_makes_its_own_key_and_certificate() {
     let from_key = ["pkey", "-inform", "DER", "-in", &key, "-check", "-pubout"];
     assert!(openssl(&from_key).contains(public.trim()));
 
-    // The next one has nothing in common with it.
+    // The next one has nothing in common with it, and a client can trust both.
     let other = make(&tls, &request, &mut random).unwrap();
+    let mut buffer = [0; ANSWER];
+    let line = other.answer(&mut buffer).unwrap();
+    let answer = Json::parse(checked(line).unwrap().unwrap()).unwrap();
+    let answer = answer.get("made").unwrap().get("certificate").unwrap();
+    let other_pem = answer.as_text().unwrap().chars().collect::<String>();
     let other = other.settings(&request);
     assert!(other.token != settings.token && other.key != settings.key);
+    let (second, both) = (file("second.pem"), file("both.pem"));
+    std::fs::write(&second, &other_pem).unwrap();
+    std::fs::write(&both, std::fs::read_to_string(&pem).unwrap() + &other_pem).unwrap();
+    for certificate in [&pem, &second] {
+        openssl(&[
+            "verify",
+            "-attime",
+            "1800000000",
+            "-CAfile",
+            &both,
+            certificate,
+        ]);
+    }
 }

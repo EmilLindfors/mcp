@@ -80,7 +80,7 @@ impl Request {
     ) -> Result<Self, &'static str> {
         let request = Self {
             ssid: Text::new(ssid).ok_or("the network's name is longer than 32 bytes")?,
-            password: Text::new(password).ok_or("the password is longer than 64 bytes")?,
+            password: Text::new(password).ok_or("the password is longer than 63 bytes")?,
             names: Text::new(names).ok_or("the names are longer than 200 bytes in all")?,
         };
         if request.ssid().is_empty() {
@@ -88,6 +88,10 @@ impl Request {
         }
         if request.password().len() < 8 {
             return Err("the password is shorter than 8 bytes");
+        }
+        let is_key = request.password().bytes().all(|b| b.is_ascii_hexdigit());
+        if request.password().len() > 63 && !is_key {
+            return Err("the password is longer than 63 bytes");
         }
         if self::names(request.names()).any(|name| name.is_err()) {
             return Err("a name or address isn't valid");
@@ -157,10 +161,12 @@ mod tests {
     #[test]
     fn a_request_arrives_as_it_was_sent() {
         // Every byte of the password becomes six.
-        let password = "\u{1}".repeat(64);
+        let password = "\u{1}".repeat(63);
+        let key = "0123456789abcdef".repeat(4);
         for (ssid, password) in [
             ("Bjørk \"2.4\" \\ {}", "pass, word\t\u{1}ø"),
             ("0123456789abcdef0123456789abcdef", &password),
+            ("net", &key),
         ] {
             let sent = Request::new(ssid, password, "192.168.1.50,ph-meter");
             let line = sent.unwrap().to_string();
@@ -182,6 +188,7 @@ mod tests {
             (&long[..33], "password", "a"),
             ("net", "passwor", "a"),
             ("net", &long, "a"),
+            ("net", &long[..64], "a"),
             ("net", "password", ""),
             ("net", "password", "a,"),
             ("net", "password", "a b"),

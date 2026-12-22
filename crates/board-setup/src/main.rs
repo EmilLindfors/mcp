@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use board_setup::{LINE, Name, Request, names};
+use board_setup::{LINE, Name, Request, checked, names};
 use mcp_embedded::json::Json;
 
 const USAGE: &str = "usage: board-setup <serial port> <new directory> <name or address>...
@@ -43,10 +43,15 @@ fn set_up(port: &str, directory: &Path, list: &str) -> Result<(), Box<dyn Error>
     if let Some(Err(name)) = names(list).find(Result::is_err) {
         return Err(format!("'{name}' isn't a name or an IPv4 address").into());
     }
+    if directory.exists() {
+        return Err(format!("{} exists. Use a new directory.", directory.display()).into());
+    }
     let mut serial = open(port)?;
+    let request = ask(list)?;
     fs::create_dir(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
     let mut lines = Lines::default();
-    let result = exchange(&mut serial, &mut lines, list, directory);
+    let patience = Duration::from_secs(20);
+    let result = exchange(&mut serial, &mut lines, &request, directory, patience);
     if result.is_err() {
         // Only if nothing was written.
         let _ = fs::remove_dir(directory);
@@ -77,9 +82,17 @@ fn set_up(port: &str, directory: &Path, list: &str) -> Result<(), Box<dyn Error>
              only supports 2.4 GHz."
         ),
     }
+    // Claude Code doesn't allow dots.
+    let is_dns = |name: &&str| matches!(names(name).next(), Some(Ok(Name::Dns(_))));
+    let called = list
+        .split(',')
+        .find(is_dns)
+        .unwrap_or(&host)
+        .replace('.', "-");
     println!(
         "\nTo use it in Claude Code:\n\n  \
-         claude mcp add --transport http board https://{host}/mcp \\\n    \
+         claude mcp remove {called}    # if you have added it before\n  \
+         claude mcp add --transport http {called} https://{host}/mcp \\\n    \
          --header \"Authorization: Bearer $(cat '{shown}/token')\"\n  \
          NODE_EXTRA_CA_CERTS='{shown}/cert.pem' claude"
     );
@@ -91,51 +104,52 @@ fn open(port: &str) -> Result<Port, Box<dyn Error>> {
         .timeout(Duration::from_millis(100))
         .open()
         .map_err(|e| format!("{port}: {e}"))?;
-    // Some boards restart when these are set.
-    let _ = serial.write_data_terminal_ready(false);
+    // RTS without DTR restarts the board, so turn that off first.
     let _ = serial.write_request_to_send(false);
+    let _ = serial.write_data_terminal_ready(false);
     Ok(serial)
 }
 
-/// Send the network, and keep the answer.
-fn exchange(
-    serial: &mut Port,
-    lines: &mut Lines,
-    names: &str,
-    directory: &Path,
-) -> Result<(), Box<dyn Error>> {
+fn ask(names: &str) -> Result<Request, Box<dyn Error>> {
     print!("Name of the WiFi network: ");
     io::stdout().flush()?;
     let mut ssid = String::new();
     io::stdin().read_line(&mut ssid)?;
     let password = rpassword::prompt_password("Its password: ")?;
-    let request = Request::new(ssid.trim_end_matches(['\r', '\n']), &password, names)?;
+    let ssid = ssid.trim_end_matches(['\r', '\n']);
+    Ok(Request::new(ssid, &password, names)?)
+}
 
+/// Send the request, and keep the answer.
+fn exchange(
+    serial: &mut (impl Read + Write),
+    lines: &mut Lines,
+    request: &Request,
+    directory: &Path,
+    patience: Duration,
+) -> Result<(), Box<dyn Error>> {
     // The first line ending ends whatever the board has read before.
     serial.write_all(format!("\n{request}\n").as_bytes())?;
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + patience;
     while Instant::now() < deadline {
         let Some(line) = lines.next(serial)? else {
             continue;
         };
-        // It may follow half a line that the board printed before.
-        let starts = ["{\"made\":", "{\"problem\":"];
-        let Some(start) = starts.iter().find_map(|start| line.find(start)) else {
-            continue;
-        };
-        let Ok(answer) = Json::parse(line[start..].trim()) else {
-            continue;
-        };
-        let text = |json: Json<'_>| json.as_text().map(|text| text.chars().collect::<String>());
-        if let Some(problem) = answer.get("problem").and_then(text) {
-            return Err(format!("The board says: {problem}").into());
+        if let Some((_, problem)) = line.split_once("board-setup failed: ") {
+            return Err(format!("The board says: {}", problem.trim()).into());
         }
-        let Some(made) = answer.get("made") else {
+        let Some(answer) = checked(&line) else {
             continue;
         };
-        let field = |name| made.get(name).and_then(text);
+        let made = answer
+            .ok()
+            .and_then(|json| Json::parse(json).ok()?.get("made"));
+        let field = |name| {
+            let text = made?.get(name)?.as_text()?;
+            Some(text.chars().collect::<String>())
+        };
         let (Some(token), Some(certificate)) = (field("token"), field("certificate")) else {
-            return Err("The board's answer is incomplete. Try again.".into());
+            return Err("Some of the board's answer was lost. Try again.".into());
         };
         fs::write(directory.join("cert.pem"), certificate)?;
         save_secret(&directory.join("token"), &token)?;
@@ -200,5 +214,88 @@ impl Lines {
         };
         let line = self.0.drain(..=end).collect::<Vec<_>>();
         Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers when it has got a whole request.
+    struct Board {
+        got: Vec<u8>,
+        answers: Vec<u8>,
+    }
+
+    impl Read for Board {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.answers.is_empty() || !self.got.ends_with(b"}}\n") {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            // In small pieces, as over USB.
+            let n = self.answers.len().min(64);
+            buffer[..n].copy_from_slice(&self.answers[..n]);
+            self.answers.drain(..n);
+            Ok(n)
+        }
+    }
+
+    impl Write for Board {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.got.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The error, or the token and the certificate that were saved.
+    fn answered(name: &str, answers: &str) -> Result<(String, String), String> {
+        let directory = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let mut board = Board {
+            got: vec![],
+            answers: answers.into(),
+        };
+        let request = Request::new("net", "password", "a").unwrap();
+        let mut lines = Lines::default();
+        let patience = Duration::from_millis(50);
+        let result = exchange(&mut board, &mut lines, &request, &directory, patience);
+        let sent = String::from_utf8(board.got).unwrap();
+        assert_eq!(sent, format!("\n{request}\n"));
+        let read = |file| fs::read_to_string(directory.join(file)).unwrap();
+        let result = result.map(|()| (read("token"), read("cert.pem")));
+        if result.is_err() {
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        }
+        fs::remove_dir_all(&directory).unwrap();
+        result.map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn only_a_whole_answer_is_kept() {
+        let json = r#"{"made":{"token":"0123","certificate":"BEGIN X\nabc\n"}}"#;
+        let sum = mcp_device::fnv1a64(json.as_bytes());
+        let good = format!("{json} {sum:016x}\r\n");
+        let saved = Ok(("0123".into(), "BEGIN X\nabc\n".into()));
+        assert_eq!(answered("good", &good), saved);
+        assert_eq!(
+            answered("after-text", &format!("hello\r\n{{\"ha{good}")),
+            saved
+        );
+        for i in 9..good.len() - 2 {
+            let mut lost = good.clone();
+            lost.remove(i);
+            let error = answered("lost", &lost).unwrap_err();
+            assert!(error.contains("was lost"), "{lost}");
+        }
+        assert!(
+            answered("silent", "hello\r\n")
+                .unwrap_err()
+                .contains("didn't answer")
+        );
+        let error = answered("failed", "board-setup failed: no memory\r\n");
+        assert_eq!(error, Err("The board says: no memory".into()));
     }
 }
