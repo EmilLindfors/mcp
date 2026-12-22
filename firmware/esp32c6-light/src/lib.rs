@@ -10,8 +10,12 @@
 #[cfg(all(feature = "bench", feature = "ph"))]
 compile_error!("choose either `bench` or `ph`");
 
+#[cfg(feature = "wifi")]
+pub mod flash;
 #[cfg(feature = "ph")]
 pub mod ph;
+#[cfg(feature = "wifi")]
+pub mod setup;
 
 use esp_hal::Blocking;
 use esp_hal::delay::Delay;

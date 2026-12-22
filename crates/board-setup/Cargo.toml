@@ -1,0 +1,35 @@
+[package]
+name = "board-setup"
+description = "Gives a board its WiFi network over USB, and lets it make its own TLS key and token"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+# Make the key and the certificate, with Mbed TLS. For the board, and for tests.
+make = ["dep:mbedtls-rs"]
+# The program for the computer.
+cli = ["dep:rpassword", "dep:serialport"]
+
+[dependencies]
+mcp-device.workspace = true
+mcp-embedded.workspace = true
+mbedtls-rs = { version = "0.4", optional = true }
+rpassword = { version = "7", optional = true }
+serialport = { version = "4", default-features = false, optional = true }
+
+[dev-dependencies]
+critical-section = { version = "1", features = ["std"] }
+rand = "0.10"
+
+[[bin]]
+name = "board-setup"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "make"
+required-features = ["make"]
