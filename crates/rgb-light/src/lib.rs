@@ -536,10 +536,10 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         self.shining_lux = None;
         let _ = self.drive(Rgb::OFF, 0);
         settle();
-        let ambient = self.sensor.read_lux();
+        let ambient = self.read_lux();
         let _ = self.drive(Rgb::WHITE, 0);
         settle();
-        let white = self.sensor.read_lux();
+        let white = self.read_lux();
         // If this fails, `poll` finishes the job.
         let _ = self.settle(0);
         settle();
@@ -661,8 +661,13 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         Outcome::Applied
     }
 
+    /// A reading that isn't a number is no answer, and has no form in JSON.
+    fn read_lux(&mut self) -> Option<f64> {
+        self.sensor.read_lux().filter(|lux| lux.is_finite())
+    }
+
     fn read_sensor(&mut self, now: u64) -> Option<f64> {
-        let lux = self.sensor.read_lux()?;
+        let lux = self.read_lux()?;
         self.measured = Some(Observed {
             value: lux,
             at_ms: now,

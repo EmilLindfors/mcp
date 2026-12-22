@@ -39,10 +39,18 @@ Device events go to stderr. There are no subscriptions.
 
 `interop/rmcp-server` serves the same devices with `rmcp`, the official Rust
 MCP SDK. The SDK handles the protocol, and the server adds only what the
-extension defines. It needs no change to the SDK. The device has its own thread,
-so slow hardware doesn't block the protocol and leases end on time. If that
-thread dies during a call, the outcome is `unknown` with reason
-`delivery_unknown`.
+extension defines. It needs no change to the SDK.
+
+The device has its own thread, so slow hardware doesn't block the protocol, and
+leases end without a request. While the hardware blocks, nothing else happens on
+that thread, so a lease can then end late.
+
+- If the thread dies during an action, or the device describes its state in
+  invalid JSON, the outcome is `unknown` with reason `delivery_unknown`. Without
+  a device, the server exits.
+- When the client leaves, an action that has started is finished. Calls that are
+  still waiting, or were cancelled, do nothing.
+- Events are logged to stderr. Lines are lost if the client doesn't read them.
 
 Its tests send the same requests to both servers and compare the replies. Known
 differences from `mcp-host`:
@@ -50,9 +58,14 @@ differences from `mcp-host`:
 - **A repeated name in a JSON object isn't noticed.** The SDK's parser keeps the
   last value, so `"dryRun": true, "dryRun": false` acts. `mcp-host` refuses such
   a message with `-32700`.
-- A message that isn't valid JSON gets no reply.
+- The SDK is stricter about the envelope. It gives `-32600` for a wrong
+  `jsonrpc` version or `id`, and `-32602` for a client that sends neither
+  `initialize` nor `_meta`. It gives no reply to invalid JSON or a cancelled
+  call, and has no `ping` on 2026-07-28.
+- After `initialize`, the SDK accepts `_meta: null`.
 - Clients on older versions also see the extension advertised, and the SDK
   accepts `2024-11-05` too.
+- Closing stdin before the first request is an error.
 - Open confirmations are kept in memory under a random ID instead of being
   signed.
 

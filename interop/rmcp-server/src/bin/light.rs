@@ -6,7 +6,7 @@ use rgb_light::RgbLight;
 use rgb_light::sim::{Fault, room};
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let fault = match std::env::var("RGB_SIM_FAULT").as_deref() {
         Err(_) | Ok("") => Fault::None,
         Ok("unplugged") => Fault::Unplugged,

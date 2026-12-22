@@ -49,6 +49,20 @@ fn run(l: &mut Light, from: u64, until: u64) -> Vec<&'static str> {
     events
 }
 
+/// `call` and `run` fail on anything that isn't JSON.
+#[test]
+fn a_reading_that_is_no_number_is_no_reading() {
+    for reading in [f64::NAN, f64::INFINITY] {
+        let (world, mut l) = setup();
+        world.borrow_mut().ambient_lux = reading;
+        call(&mut l, "set_light", &[("brightness", Int(60))], at(0)).unwrap();
+        run(&mut l, 0, 3_000);
+        assert_eq!(l.verification(), Verification::Unverified);
+        call(&mut l, "read_state", &[], at(3_000)).unwrap();
+        assert!(l.calibrate(&mut || {}).is_none());
+    }
+}
+
 #[test]
 fn set_light_is_applied_then_verified_by_the_sensor() {
     let (world, mut l) = setup();

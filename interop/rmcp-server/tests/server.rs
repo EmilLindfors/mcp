@@ -4,7 +4,7 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use device_rmcp_server::{DeviceServer, STATE_URI};
+use device_rmcp_server::STATE_URI;
 use heatpump::{Command, HeatPump, IrError, IrSink};
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::validate::ArgValue;
@@ -16,27 +16,36 @@ use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf, split,
 };
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 const EXT: &str = "no.lindfors/device";
 
+type Ended = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
 struct Client {
     input: WriteHalf<DuplexStream>,
     output: Lines<BufReader<ReadHalf<DuplexStream>>>,
+    server: JoinHandle<Ended>,
 }
 
 impl Client {
-    fn connect(server: DeviceServer) -> Self {
+    fn connect<D: Device + 'static>(build: impl FnOnce() -> D + Send + 'static) -> Self {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
-        tokio::spawn(async move {
-            let running = rmcp::serve_server(server, split(theirs)).await;
-            let _ = running.expect("the session starts").waiting().await;
-        });
+        let server = tokio::spawn(device_rmcp_server::serve(build, split(theirs)));
         let (output, input) = split(ours);
         Self {
             input,
             output: BufReader::new(output).lines(),
+            server,
         }
+    }
+
+    /// Close the connection and wait for the server.
+    async fn ended(mut self) -> Ended {
+        let _ = self.input.shutdown().await;
+        let limit = Duration::from_secs(10);
+        timeout(limit, self.server).await.expect("an end").unwrap()
     }
 
     async fn send(&mut self, message: &Value) {
@@ -115,7 +124,7 @@ impl<D: Device> Both<D> {
         D: 'static,
     {
         Self {
-            sdk: Client::connect(DeviceServer::start(build)),
+            sdk: Client::connect(build),
             host: Host::new(build()),
             start: Instant::now(),
         }
@@ -200,8 +209,8 @@ fn comparable(reply: &Value) -> Value {
         }
     }
     let mut reply = reply.clone();
-    if let Some(code) = reply["error"].get("code").cloned() {
-        reply["error"] = code;
+    if let Some(message) = reply.pointer_mut("/error/message") {
+        *message = "words".into();
     }
     strip(&mut reply);
     reply
@@ -338,7 +347,7 @@ async fn both_servers_say_the_same_about_the_heat_pump() {
 
 #[tokio::test]
 async fn the_extension_is_advertised() {
-    let mut client = Client::connect(DeviceServer::start(light));
+    let mut client = Client::connect(light);
     let reply = client
         .request(&request("server/discover", &can_ask(), json!({})))
         .await;
@@ -407,6 +416,24 @@ async fn an_approval_is_for_one_call() {
 }
 
 #[tokio::test]
+async fn a_preview_does_not_use_an_approval() {
+    let mut client = Client::connect(light);
+    let strobe = json!({"rate_hz": 5, "count": 2});
+    let mut approved = call("strobe", strobe, &can_ask(), Value::Null);
+    let asked = client.request(&approved).await;
+    approved["params"]["requestState"] = asked["result"]["requestState"].clone();
+    approved["params"]["inputResponses"] =
+        json!({"confirm": {"action": "accept", "content": {"approve": true}}});
+    let mut preview = approved.clone();
+    preview["params"]["_meta"][EXT] = json!({"dryRun": true});
+    let reply = client.request(&preview).await;
+    let effect = json!({"dryRun": true, "reason": "dry_run_unsupported"});
+    assert_eq!(reply["result"]["_meta"][EXT], effect, "{reply}");
+    let reply = client.request(&approved).await;
+    assert_eq!(reply["result"]["structuredContent"]["effect"], "strobe");
+}
+
+#[tokio::test]
 async fn only_a_client_that_shows_forms_is_asked() {
     let mut both = Both::new(light);
     let strobe = json!({"rate_hz": 5, "count": 2});
@@ -420,107 +447,185 @@ async fn only_a_client_that_shows_forms_is_asked() {
     }
 }
 
-/// Fails in the middle of an action, as a crashed driver would, and tells when
-/// it's gone.
-struct Fragile(HeatPump<Ir>, mpsc::Sender<()>);
-
-impl Fragile {
-    fn server() -> (DeviceServer, mpsc::Receiver<()>) {
-        let (stopped, wait) = mpsc::channel();
-        let server = DeviceServer::start(move || Fragile(HeatPump::new(Ir), stopped));
-        (server, wait)
-    }
+/// A heat pump whose `set_climate` does what the test says. It tells when it's
+/// gone.
+struct Fake<F> {
+    act: F,
+    _gone: mpsc::Sender<()>,
 }
 
-impl Drop for Fragile {
-    fn drop(&mut self) {
-        let _ = self.1.send(());
-    }
+/// `act` gets the target temperature and returns the JSON the device writes.
+fn fake<F: FnMut(i64) -> &'static str + Send + 'static>(
+    act: F,
+) -> (impl FnOnce() -> Fake<F> + Send, mpsc::Receiver<()>) {
+    let (_gone, gone) = mpsc::channel();
+    (move || Fake { act, _gone }, gone)
 }
 
-impl Device for Fragile {
+impl<F: FnMut(i64) -> &'static str> Device for Fake<F> {
     fn tools(&self) -> &'static [Tool] {
-        Device::tools(&self.0)
+        Device::tools(&HeatPump::new(Ir))
     }
     fn info(&self) -> (&'static str, &'static str) {
-        Device::info(&self.0)
+        ("fake", "1")
     }
     fn call<'a>(
         &mut self,
         tool: &str,
         args: &mut dyn Iterator<Item = (&'a str, ArgValue<'a>)>,
-        meta: CallMeta,
+        _: CallMeta,
         out: &mut dyn std::fmt::Write,
     ) -> Result<Outcome, CallError> {
-        assert_eq!(tool, "read_state", "crashed on purpose");
-        Device::call(&mut self.0, tool, args, meta, out)
+        let target = Iterator::find_map(&mut &mut *args, |(_, value)| match value {
+            ArgValue::Int(target) => Some(target),
+            _ => None,
+        });
+        let json = match tool {
+            "read_state" => "{}",
+            _ => (self.act)(target.unwrap()),
+        };
+        out.write_str(json).unwrap();
+        Ok(Outcome::Applied)
     }
-    fn poll(&mut self, now_ms: u64, out: &mut dyn std::fmt::Write) -> Option<&'static str> {
-        Device::poll(&mut self.0, now_ms, out)
+    fn poll(&mut self, _: u64, _: &mut dyn std::fmt::Write) -> Option<&'static str> {
+        None
     }
 }
 
-#[tokio::test]
-async fn a_device_that_is_gone_is_never_a_success() {
-    let (server, gone) = Fragile::server();
-    let mut client = Client::connect(server);
-    let read = request("resources/read", &can_ask(), json!({"uri": STATE_URI}));
-    assert!(client.request(&read).await["result"].is_object());
-
-    let heat = call(
+fn heat(id: i64) -> Value {
+    let mut message = call(
         "set_climate",
-        json!({"mode": "heat"}),
+        json!({"target": id}),
         &can_ask(),
         Value::Null,
     );
-    let lost = client.request(&heat).await["result"].clone();
-    let effect = json!({"outcome": "unknown", "reason": "delivery_unknown"});
-    assert_eq!(lost["_meta"][EXT], effect);
-    assert_eq!(lost["isError"], true);
-    assert!(lost.get("structuredContent").is_none());
+    message["id"] = id.into();
+    message
+}
 
-    // Now it certainly does nothing.
-    gone.recv_timeout(Duration::from_secs(2)).expect("gone");
-    let after = client.request(&heat).await["result"].clone();
-    let effect = json!({"outcome": "failed", "reason": "transmit_failed"});
-    assert_eq!(after["_meta"][EXT], effect);
-    assert_eq!(client.request(&read).await["error"]["code"], -32603);
+fn is_gone(gone: &mpsc::Receiver<()>) -> bool {
+    gone.try_recv() == Err(mpsc::TryRecvError::Disconnected)
+}
+
+fn assert_lost(reply: &Value) {
+    let effect = json!({"outcome": "unknown", "reason": "delivery_unknown"});
+    assert_eq!(reply["result"]["_meta"][EXT], effect, "{reply}");
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(reply["result"].get("structuredContent").is_none());
+}
+
+#[tokio::test]
+async fn a_crash_during_an_action_is_unknown_and_ends_the_server() {
+    let (device, gone) = fake(|_| panic!("crashed on purpose"));
+    let mut client = Client::connect(device);
+    let read = request("resources/read", &can_ask(), json!({"uri": STATE_URI}));
+    assert!(client.request(&read).await["result"].is_object());
+    assert_lost(&client.request(&heat(20)).await);
+    assert!(client.ended().await.is_err());
+    assert!(is_gone(&gone));
+}
+
+#[tokio::test]
+async fn an_action_without_a_readable_state_is_unknown() {
+    let (device, _gone) = fake(|_| r#"{"lux":NaN}"#);
+    let mut client = Client::connect(device);
+    assert_lost(&client.request(&heat(20)).await);
+    // The device is still there.
+    let read = request("resources/read", &can_ask(), json!({"uri": STATE_URI}));
+    assert!(client.request(&read).await["result"].is_object());
 }
 
 #[tokio::test]
 async fn calls_reach_the_device_in_order() {
-    let mut client = Client::connect(DeviceServer::start(light));
+    let (acted, order) = mpsc::channel();
+    let (device, _gone) = fake(move |target| {
+        acted.send(target).unwrap();
+        "{}"
+    });
+    let mut client = Client::connect(device);
     // Sent together, without waiting for the replies.
-    for i in 1..=20 {
-        let mut message = call(
-            "set_light",
-            json!({"brightness": 40 + i}),
-            &can_ask(),
-            Value::Null,
-        );
-        message["id"] = i.into();
-        client.send(&message).await;
+    let sent: Vec<i64> = (1..=20).map(|i| i * 7 % 23).collect();
+    for &target in &sent {
+        client.send(&heat(target)).await;
     }
-    let mut last = 0;
-    for _ in 1..=20 {
-        let reply = client.reply().await;
-        let result = &reply["result"];
-        if result["_meta"][EXT]["outcome"] == "applied" {
-            let id = reply["id"].as_i64().unwrap();
-            assert_eq!(result["structuredContent"]["brightness"], 40 + id);
-            assert!(id > last, "{id} after {last}");
-            last = id;
-        }
+    for _ in &sent {
+        client.reply().await;
     }
-    assert!(last > 0);
+    assert_eq!(order.try_iter().collect::<Vec<_>>(), sent);
 }
 
+#[tokio::test]
+async fn a_cancelled_call_that_is_still_waiting_does_nothing() {
+    let (acted, order) = mpsc::channel();
+    let (device, _gone) = fake(move |target| {
+        acted.send(target).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        "{}"
+    });
+    let mut client = Client::connect(device);
+    for id in [1, 2, 3] {
+        client.send(&heat(id)).await;
+    }
+    let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 2, "_meta": can_ask()}});
+    client.send(&cancel).await;
+    for id in [1, 3] {
+        assert_eq!(client.reply().await["id"], id);
+    }
+    assert_eq!(order.try_iter().collect::<Vec<_>>(), [1, 3]);
+}
+
+/// The SDK gives running calls five seconds after the connection closes.
+#[tokio::test]
+async fn an_action_that_has_started_is_finished_after_the_client_leaves() {
+    let (acted, order) = mpsc::channel();
+    let (device, gone) = fake(move |target| {
+        acted.send(target).unwrap();
+        std::thread::sleep(Duration::from_millis(5500));
+        acted.send(-target).unwrap();
+        "{}"
+    });
+    let mut client = Client::connect(device);
+    client.send(&heat(1)).await;
+    client.send(&heat(2)).await;
+    while order.try_recv() != Ok(1) {
+        sleep(Duration::from_millis(5)).await;
+    }
+    client.ended().await.expect("a normal end");
+    // The second was still waiting, so it's dropped.
+    assert_eq!(order.try_iter().collect::<Vec<_>>(), [-1]);
+    assert!(is_gone(&gone));
+}
+
+/// The client owns the other end of stderr.
 #[test]
-fn the_device_stops_with_the_server() {
-    let (server, stopped) = Fragile::server();
-    assert!(stopped.recv_timeout(Duration::from_millis(50)).is_err());
-    drop(server);
-    stopped
-        .recv_timeout(Duration::from_secs(2))
-        .expect("stopped");
+fn the_device_outlives_its_log() {
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+    let mut server = Command::new(env!("CARGO_BIN_EXE_light"))
+        .env("RGB_SIM_FAULT", "unplugged")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(server.stderr.take());
+    let mut input = server.stdin.take().unwrap();
+    let mut output = std::io::BufReader::new(server.stdout.take().unwrap());
+    let mut request = |message: Value| -> Value {
+        writeln!(input, "{message}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let on = json!({"brightness": 80});
+    let reply = request(call("set_light", on, &can_ask(), Value::Null));
+    assert_eq!(reply["result"]["_meta"][EXT]["outcome"], "applied");
+    // The check that follows logs a mismatch, which fails.
+    std::thread::sleep(Duration::from_millis(900));
+    let reply = request(call("read_state", json!({}), &can_ask(), Value::Null));
+    let state = &reply["result"]["structuredContent"];
+    assert_eq!(state["verification"], "mismatch", "{reply}");
+    drop(input);
+    assert!(server.wait().unwrap().success());
 }

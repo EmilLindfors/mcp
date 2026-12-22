@@ -2,7 +2,7 @@
 //! MCP SDK. The SDK handles the protocol: versions, lifecycle and the shape of
 //! each result. This crate adds what the extension defines.
 //!
-//! [`DeviceServer`] serves any [`Device`]. Hazardous tools need a client on
+//! [`serve`] works with any [`Device`]. Hazardous tools need a client on
 //! 2026-07-28 that can show a form, and are refused for all others.
 
 mod confirm;
@@ -21,12 +21,13 @@ use rmcp::model::{
     ReadResourceResult, RequestMetaObject, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
+use rmcp::transport::IntoTransport;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use confirm::{Action, Confirmations};
-use worker::{Lost, Worker};
+use worker::{Ended, Worker};
 
 /// The resource with the device's current state.
 pub const STATE_URI: &str = "device://local/state";
@@ -35,24 +36,19 @@ const CONFIRM: &str = "confirm";
 const LIST_TTL_MS: u64 = 3_600_000;
 
 /// Serves one device over MCP.
-pub struct DeviceServer {
+struct DeviceServer {
     worker: Worker,
     confirmations: Mutex<Confirmations>,
 }
 
 impl DeviceServer {
-    /// Build the device on a thread of its own, which also keeps its timers
-    /// running. The device itself doesn't have to be `Send`. It stops when the
-    /// server is dropped.
-    ///
-    /// # Panics
-    ///
-    /// If `build` panics.
-    pub fn start<D: Device>(build: impl FnOnce() -> D + Send + 'static) -> Self {
-        Self {
-            worker: Worker::start(build),
+    fn start<D: Device>(build: impl FnOnce() -> D + Send + 'static) -> (Self, Ended) {
+        let (worker, ended) = Worker::start(build);
+        let server = Self {
+            worker,
             confirmations: Mutex::default(),
-        }
+        };
+        (server, ended)
     }
 
     /// The tool behind [`STATE_URI`].
@@ -145,18 +141,15 @@ impl ServerHandler for DeviceServer {
 
         let reply = self
             .worker
-            .call(tool.name, action.arguments.clone(), meta)
+            .call(tool.name, action.arguments.clone(), meta, context.ct)
             .await;
-        let error = match reply {
-            Ok(Ok((outcome, text))) => return report.done(outcome, text).map(Into::into),
-            Ok(Err(error)) => error,
-            Err(Lost::BeforeCall) => CallError::Transmit,
-            Err(Lost::DuringCall) => CallError::UnknownDelivery,
-        };
-        if error == CallError::Policy(Decision::NeedsConfirmation) && can_ask {
-            return self.ask(tool, action).map(Into::into);
+        match reply {
+            Ok((outcome, state)) => Ok(report.done(outcome, state).into()),
+            Err(CallError::Policy(Decision::NeedsConfirmation)) if can_ask => {
+                self.ask(tool, action).map(Into::into)
+            }
+            Err(error) => Ok(report.refused(tool, error).into()),
         }
-        Ok(report.refused(tool, error).into())
     }
 
     async fn list_resources(
@@ -180,7 +173,7 @@ impl ServerHandler for DeviceServer {
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let tool = self
             .state_tool()
@@ -193,14 +186,20 @@ impl ServerHandler for DeviceServer {
             })?;
         let reply = self
             .worker
-            .call(tool.name, JsonObject::new(), CallMeta::default())
+            .call(
+                tool.name,
+                JsonObject::new(),
+                CallMeta::default(),
+                context.ct,
+            )
             .await;
         // Never an old state: either the device answers now, or this fails.
-        let Ok(Ok((Outcome::Applied | Outcome::Verified, text))) = reply else {
+        let Ok((Outcome::Applied | Outcome::Verified, state)) = reply else {
             return Err(ErrorData::internal_error("Device state unavailable", None));
         };
         let result: ReadResourceResult = from_json(json!({
-            "contents": [{ "uri": STATE_URI, "mimeType": "application/json", "text": text }],
+            "contents": [{ "uri": STATE_URI, "mimeType": "application/json",
+                           "text": Value::Object(state).to_string() }],
             "ttlMs": 0, "cacheScope": "private",
         }))?;
         Ok(result.into())
@@ -323,14 +322,13 @@ impl Report {
         result
     }
 
-    /// The device completed the call and described its state in `text`.
-    fn done(self, outcome: Outcome, text: String) -> Result<CallToolResult, ErrorData> {
-        let state: Value = serde_json::from_str(&text)
-            .map_err(|_| ErrorData::internal_error("The device wrote invalid JSON", None))?;
+    /// The device completed the call and described its state.
+    fn done(self, outcome: Outcome, state: JsonObject) -> CallToolResult {
+        let state = Value::Object(state);
         let effect = self.effect(outcome.as_str());
-        let mut result = self.result(text, outcome.is_error(), effect);
+        let mut result = self.result(state.to_string(), outcome.is_error(), effect);
         result.structured_content = Some(state);
-        Ok(result)
+        result
     }
 
     fn error(self, outcome: &str, reason: &str, text: impl Into<String>) -> CallToolResult {
@@ -375,18 +373,54 @@ fn from_json<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ErrorDat
     serde_json::from_value(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))
 }
 
-/// Serve a device over stdin and stdout until stdin closes. Use a
-/// single-threaded runtime, so that calls reach the device in the order they
-/// were sent.
+/// Serve a device over stdin and stdout until stdin closes. See [`serve`].
 pub async fn serve_stdio<D: Device>(
     build: impl FnOnce() -> D + Send + 'static,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let server = DeviceServer::start(build);
-    rmcp::serve_server(server, rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
-    Ok(())
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve(build, rmcp::transport::stdio()).await
+}
+
+/// Serve a device until the client closes the connection. An action that has
+/// started then runs to its end.
+///
+/// The device is built and used on a thread of its own, which also keeps its
+/// timers running, so it doesn't have to be `Send`. Use a single-threaded
+/// runtime, so that calls reach the device in the order they were sent.
+///
+/// # Errors
+///
+/// If the session can't start, or the device's thread ends. A server without a
+/// device has nothing left to offer.
+///
+/// # Panics
+///
+/// If `build` panics.
+pub async fn serve<D, T, E, A>(
+    build: impl FnOnce() -> D + Send + 'static,
+    transport: T,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    D: Device,
+    T: IntoTransport<RoleServer, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let (server, mut ended) = DeviceServer::start(build);
+    let running = rmcp::serve_server(server, transport).await?;
+    let stop = running.cancellation_token();
+    let session = running.waiting();
+    tokio::pin!(session);
+    tokio::select! {
+        done = &mut session => {
+            done?;
+            ended.wait().await;
+            Ok(())
+        }
+        () = ended.wait() => {
+            stop.cancel();
+            session.await?;
+            Err("the device stopped".into())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -399,8 +433,8 @@ mod tests {
             dry_run: false,
             read_only: false,
         };
-        let result = report.done(Outcome::Mismatch, r#"{"on":true}"#.into());
-        let result = result.unwrap();
+        let state = JsonObject::from_iter([("on".into(), true.into())]);
+        let result = report.done(Outcome::Mismatch, state);
         assert_eq!(result.is_error, Some(true));
         assert_eq!(result.structured_content, Some(json!({"on": true})));
         let meta = result.meta.unwrap();

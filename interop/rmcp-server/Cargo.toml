@@ -19,6 +19,7 @@ rmcp = { version = "=3.16.0", default-features = false, features = ["base64", "s
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
+tokio-util = { version = "0.7", default-features = false }
 
 [dev-dependencies]
 mcp-host = { path = "../../crates/mcp-host" }
