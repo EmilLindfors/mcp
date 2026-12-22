@@ -11,7 +11,7 @@
 
 use atlas_ezo::sim::{Fault, bus};
 use i2c_bench::Bench;
-use mcp_host::{Host, serve_stdio};
+use mcp_rs::host::{Host, serve_stdio};
 
 fn main() {
     let fault = match std::env::var("BENCH_SIM_FAULT").as_deref() {

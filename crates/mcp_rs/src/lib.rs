@@ -1,23 +1,29 @@
-//! # mcp-embedded
+//! # mcp_rs
 //!
 //! An MCP server that runs on the device itself: `no_std`, no allocator and no
-//! `unsafe`. It serves an [`mcp_device::device::Device`] with the device extension.
+//! `unsafe`. It serves a [`Device`](mcp_device::device::Device) with the device
+//! extension.
 //!
 //! - [`Server::handle`] takes one JSON-RPC message and returns a [`Reply`]. It
 //!   serves 2026-07-28 and older versions that start with `initialize`. Nothing
 //!   about a client is remembered, except questions that wait for a person.
 //! - [`http`] puts that behind Streamable HTTP. It works on bytes, so it runs
 //!   on any network stack.
-//! - `net` serves it with `embassy-net`, if that feature is enabled.
+//! - `net` serves it on a microcontroller with `embassy-net`, if that feature is
+//!   enabled.
+//! - `host` serves it on a computer, over stdio or HTTP, if the feature `std` is
+//!   enabled.
 //!
 //! A message is read where it was received. A reply is written on demand with
 //! [`fmt::Display`], and [`fill`] cuts it into pieces that fit a send buffer.
 //! The only memory needed is one buffer for the request and one for the
 //! device's state.
-#![no_std]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "std")]
+pub mod host;
 pub mod http;
 pub mod json;
 #[cfg(feature = "embassy-net")]
@@ -25,6 +31,8 @@ pub mod net;
 mod reply;
 mod server;
 
+/// Describes a device and its tools.
+pub use mcp_device;
 pub use reply::Reply;
 pub use server::{Headers, Server};
 
@@ -87,3 +95,8 @@ pub fn length(value: &impl fmt::Display) -> usize {
     let _ = write!(count, "{value}");
     count.0
 }
+
+// Tests the example in the README.
+#[cfg(all(doctest, feature = "std"))]
+#[doc = include_str!("../README.md")]
+struct Readme;

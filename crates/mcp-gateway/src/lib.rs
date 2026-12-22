@@ -1,13 +1,13 @@
 //! # mcp-gateway
 //!
 //! Presents a device on a serial link as an [`mcp_device::Device`], so
-//! [`mcp_host`] can serve it to MCP clients. The device speaks the
+//! [`mcp_rs::host`] can serve it to MCP clients. The device speaks the
 //! [`mcp_serial`] binary binding; the gateway:
 //!
 //! - checks the device's tool-table digest against the description it was
 //!   built with, and refuses to start on a mismatch (firmware drift);
 //! - forwards calls, including idempotency keys, dry-run and a person's
-//!   confirmation (which [`mcp_host`] obtained through `input_required`);
+//!   confirmation (which [`mcp_rs::host`] obtained through `input_required`);
 //! - reports an actuating call without a conclusive reply as outcome `unknown`
 //!   (the device may have acted), never as success or a plain failure;
 //! - queues device events for the host's poll loop.

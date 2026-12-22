@@ -11,7 +11,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use atlas_ezo::sim::{Fault, bus};
-use mcp_host::{Host, serve_stdio};
+use mcp_rs::host::{Host, serve_stdio};
 use ph_meter::{Config, Memory, PhMeter, RECORD};
 
 struct Forgetful;

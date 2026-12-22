@@ -1,4 +1,4 @@
-//! Full chain in one process: MCP JSON → mcp-host → gateway → binary frames →
+//! Full chain in one process: MCP JSON → mcp_rs → gateway → binary frames →
 //! device link → simulated light. The fake serial port runs the device side.
 
 use std::cell::Cell;
@@ -11,7 +11,7 @@ use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::validate::ArgValue::Int;
 use mcp_device::{EXTENSION_ID, Outcome};
 use mcp_gateway::{GatewayError, SerialDevice};
-use mcp_host::Host;
+use mcp_rs::host::Host;
 use mcp_serial::DeviceLink;
 use rgb_light::sim::{Fault, Room, SimLed, SimSensor, room};
 use rgb_light::{RgbLight, TOOLS};

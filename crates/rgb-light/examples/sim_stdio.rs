@@ -17,7 +17,8 @@
 //!
 //! Device events (verification, lease expiry, external changes) go to stderr.
 
-use mcp_host::{Config, Host, serve_http, serve_stdio};
+use mcp_rs::host::{Host, serve_http, serve_stdio};
+use mcp_rs::http::Config;
 use rgb_light::RgbLight;
 use rgb_light::sim::{Fault, room};
 

@@ -10,7 +10,7 @@ use embassy_net_driver_channel::driver::{HardwareAddress, LinkState};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_time::Instant;
-use mcp_embedded::Server;
+use mcp_rs::Server;
 use rgb_light::RgbLight;
 use rgb_light::sim::{SimLed, SimSensor, room};
 

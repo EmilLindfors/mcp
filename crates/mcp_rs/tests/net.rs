@@ -12,8 +12,8 @@ use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use mcp_device::device::Device;
-use mcp_embedded::http::{Config, TOKEN_WITHIN_MS};
-use mcp_embedded::net::{Connection, Service};
+use mcp_rs::http::{Config, TOKEN_WITHIN_MS};
+use mcp_rs::net::{Connection, Service};
 
 const CONFIG: Config = Config {
     path: "/mcp",

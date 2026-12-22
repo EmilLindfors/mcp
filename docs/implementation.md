@@ -8,8 +8,8 @@ this implementation.
 
 | Part | Crates | Runs on |
 |---|---|---|
-| MCP over JSON-RPC and HTTP, confirmation, resources | `mcp-embedded` | Device or host (`no_std`, no heap) |
-| Its stdio and sockets on a computer | `mcp-host` | Host (`std`) |
+| MCP over JSON-RPC and HTTP, confirmation, resources | `mcp_rs` | Device or host (`no_std`, no heap) |
+| Its stdio and sockets on a computer | `mcp_rs`, feature `std` | Host |
 | The same on the official Rust SDK | `interop/rmcp-server` | Host (`std`) |
 | Serial link to a device | `mcp-gateway`, `mcp-serial` | Host, device |
 | Tool descriptions, validation, policy | `mcp-device` | Device (`no_std`, no heap) |
@@ -28,7 +28,7 @@ way.
 
 ## On the chip
 
-`mcp-embedded` reads a message where it was received, and writes a reply only as
+`mcp_rs` reads a message where it was received, and writes a reply only as
 it is sent. A reply is formatted from the start for each piece that fits the
 send buffer, which costs time but needs no memory for it. `tools/list` for the
 light is 9 KB. Each connection needs one buffer for the request and one for the
@@ -46,7 +46,7 @@ device's state.
 
 ### TLS
 
-The `tls` feature of `mcp-embedded` adds TLS 1.3 with
+The `tls` feature of `mcp_rs` adds TLS 1.3 with
 [`mbedtls-rs`](https://github.com/esp-rs/mbedtls-rs), a wrapper around the C
 library Mbed TLS. The rest of the crate still has no heap and no `unsafe`.
 
@@ -97,10 +97,10 @@ that thread, so a lease can then end late.
 - Events are logged to stderr. Lines are lost if the client doesn't read them.
 
 Its tests send the same requests to both servers and compare the replies. Known
-differences from `mcp-host`:
+differences from `mcp_rs`:
 
 - **A repeated name in a JSON object isn't noticed.** The SDK's parser keeps the
-  last value, so `"dryRun": true, "dryRun": false` acts. `mcp-host` refuses such
+  last value, so `"dryRun": true, "dryRun": false` acts. `mcp_rs` refuses such
   a message with `-32700`.
 - The SDK is stricter about the envelope. It gives `-32600` for a wrong
   `jsonrpc` version or `id`, and `-32602` for a client that sends neither

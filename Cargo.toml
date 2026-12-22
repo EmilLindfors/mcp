@@ -4,18 +4,17 @@ members = [
     "crates/dcp-wire",
     "crates/dcp-device",
     "crates/mcp-device",
-    "crates/mcp-embedded",
+    "crates/mcp_rs",
     "crates/heatpump",
     "crates/board-setup",
     "crates/ph-meter",
     "crates/rgb-light",
     "crates/atlas-ezo",
     "crates/i2c-bench",
-    "crates/mcp-host",
     "crates/mcp-serial",
     "crates/mcp-gateway",
 ]
-# legacy/ is the original tokio-based mcp_rs crate, kept for reference.
+# legacy/ is mcp_rs 0.1, which was based on tokio. It's kept for reference.
 exclude = ["legacy", "footprint", "firmware"]
 
 [workspace.package]
@@ -27,9 +26,8 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 dcp-wire = { path = "crates/dcp-wire", default-features = false }
-dcp-device = { path = "crates/dcp-device", default-features = false }
-mcp-device = { path = "crates/mcp-device", default-features = false }
-mcp-embedded = { path = "crates/mcp-embedded" }
+mcp-device = { version = "0.1.0", path = "crates/mcp-device" }
+mcp_rs = { version = "0.2.0", path = "crates/mcp_rs" }
 hmac = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 

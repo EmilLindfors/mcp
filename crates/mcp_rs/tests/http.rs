@@ -1,8 +1,8 @@
 //! Requests as they arrive on a socket, for a simulated light.
 
 use mcp_device::device::Device;
-use mcp_embedded::http::{Config, Progress, Receiver, answer, refuse};
-use mcp_embedded::{Server, fill, length};
+use mcp_rs::http::{Config, Progress, Receiver, answer, refuse};
+use mcp_rs::{Server, fill, length};
 use rgb_light::RgbLight;
 use rgb_light::sim::{Room, SimLed, SimSensor, room};
 use serde_json::{Value, json};

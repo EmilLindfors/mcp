@@ -26,20 +26,6 @@ pub enum ArgValue<'a> {
     Null,
 }
 
-#[cfg(feature = "dcp")]
-impl<'a> From<dcp_wire::cbor::Value<'a>> for ArgValue<'a> {
-    fn from(v: dcp_wire::cbor::Value<'a>) -> Self {
-        use dcp_wire::cbor::Value;
-        match v {
-            Value::Int(i) => ArgValue::Int(i),
-            Value::Float(f) => ArgValue::Number(f),
-            Value::Bool(b) => ArgValue::Bool(b),
-            Value::Str(s) => ArgValue::Str(s),
-            Value::Null => ArgValue::Null,
-        }
-    }
-}
-
 /// Why a call was rejected before reaching the actuator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reject {

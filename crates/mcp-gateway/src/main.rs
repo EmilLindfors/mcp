@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use mcp_gateway::SerialDevice;
-use mcp_host::{Host, serve_stdio};
+use mcp_rs::host::{Host, serve_stdio};
 
 fn main() {
     let mut args = std::env::args().skip(1);

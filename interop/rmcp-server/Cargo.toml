@@ -22,5 +22,5 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false }
 
 [dev-dependencies]
-mcp-host = { path = "../../crates/mcp-host" }
+mcp_rs = { path = "../../crates/mcp_rs", features = ["std"] }
 tokio = { version = "1", features = ["io-util", "time"] }

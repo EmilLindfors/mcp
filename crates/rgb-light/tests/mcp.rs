@@ -1,7 +1,7 @@
-//! MCP protocol behaviour of `mcp-host`, driven with the simulated light.
+//! MCP protocol behaviour of `mcp_rs`, driven with the simulated light.
 
 use mcp_device::EXTENSION_ID;
-use mcp_host::Host;
+use mcp_rs::host::Host;
 use rgb_light::RgbLight;
 use rgb_light::sim::{Room, SimLed, SimSensor, room};
 use serde_json::{Value, json};

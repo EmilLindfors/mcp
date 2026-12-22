@@ -18,7 +18,7 @@ mcp-device.workspace = true
 
 [dev-dependencies]
 serde_json = "1"
-mcp-host = { path = "../mcp-host" }
+mcp_rs = { workspace = true, features = ["std"] }
 
 [[example]]
 name = "sim_stdio"
@@ -29,5 +29,5 @@ name = "light"
 required-features = ["sim"]
 
 [[test]]
-name = "mcp_host"
+name = "mcp"
 required-features = ["sim"]

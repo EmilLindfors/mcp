@@ -1,7 +1,7 @@
 //! Compares the reader with `serde_json` on random and damaged input.
 
 use mcp_device::ArgValue;
-use mcp_embedded::json::{Json, MAX_DEPTH, MAX_MEMBERS};
+use mcp_rs::json::{Json, MAX_DEPTH, MAX_MEMBERS};
 use serde_json::Value;
 
 struct Random(u64);

@@ -9,7 +9,7 @@ use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
 use mcp_device::outcome::Outcome;
 use mcp_device::validate::{ArgValue, Reject};
-use mcp_host::Host;
+use mcp_rs::host::Host;
 use serde_json::{Value, json};
 
 struct Setup {

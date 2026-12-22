@@ -211,7 +211,7 @@ fn handle<D: Device + ?Sized>(
     let mut args = body
         .filter_map(Result::ok)
         .filter(|(k, _)| !k.starts_with('_'))
-        .map(|(k, v)| (k, ArgValue::from(v)));
+        .map(|(k, v)| (k, argument(v)));
 
     let mut w = SliceWriter::new(text);
     let result = dev.call(tool.name, &mut args, meta, &mut w);
@@ -233,6 +233,16 @@ fn handle<D: Device + ?Sized>(
             }
             Ok(())
         }),
+    }
+}
+
+fn argument(value: Value<'_>) -> ArgValue<'_> {
+    match value {
+        Value::Int(i) => ArgValue::Int(i),
+        Value::Float(f) => ArgValue::Number(f),
+        Value::Bool(b) => ArgValue::Bool(b),
+        Value::Str(s) => ArgValue::Str(s),
+        Value::Null => ArgValue::Null,
     }
 }
 

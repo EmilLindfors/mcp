@@ -11,7 +11,7 @@ use heatpump::{HeatPump, IrError, IrSink};
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::validate::ArgValue;
 use mcp_device::{Outcome, Tool};
-use mcp_host::Host;
+use mcp_rs::host::Host;
 use rgb_light::RgbLight;
 use rgb_light::sim::{SimLed, SimSensor, room};
 use serde_json::{Value, json};

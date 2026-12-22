@@ -1,8 +1,6 @@
-//! # mcp-host
-//!
-//! Runs an [`mcp_embedded::Server`] on a computer: over stdio, or over HTTP
-//! for a device that is reached through the network. The protocol itself is in
-//! `mcp-embedded`, so a computer and a microcontroller give the same answers.
+//! Runs a [`Server`] on a computer: over stdio, or over HTTP for a device that is
+//! reached through the network. A computer and a microcontroller give the same
+//! answers.
 
 mod http;
 
@@ -11,10 +9,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use mcp_device::device::Device;
-use mcp_embedded::Server;
-pub use mcp_embedded::http::Config;
-pub use mcp_embedded::{LEGACY, MODERN, STATE_URI};
 use serde_json::Value;
+
+use crate::Server;
 
 pub use http::serve_http;
 

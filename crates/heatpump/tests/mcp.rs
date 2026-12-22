@@ -1,11 +1,12 @@
-//! The heat pump behind `mcp-host`: an actuator nobody can observe.
+//! The heat pump behind `mcp_rs`: an actuator nobody can observe.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use heatpump::{Command, HeatPump, IrError, IrSink};
 use mcp_device::EXTENSION_ID;
-use mcp_host::{Host, STATE_URI};
+use mcp_rs::STATE_URI;
+use mcp_rs::host::Host;
 use serde_json::{Value, json};
 
 #[derive(Clone, Default)]

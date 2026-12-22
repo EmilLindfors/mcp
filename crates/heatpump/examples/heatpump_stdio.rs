@@ -11,7 +11,7 @@
 //! - `driver_error`: the IR LED driver fails and nothing is transmitted.
 
 use heatpump::{Command, HeatPump, IrError, IrSink};
-use mcp_host::{Host, serve_stdio};
+use mcp_rs::host::{Host, serve_stdio};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Fault {

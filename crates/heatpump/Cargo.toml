@@ -19,7 +19,7 @@ panasonic-ac = { git = "https://github.com/EmilLindfors/panasonic-ac", optional 
 
 [dev-dependencies]
 serde_json = "1"
-mcp-host = { path = "../mcp-host" }
+mcp_rs = { workspace = true, features = ["std"] }
 
 [[example]]
 name = "tools_list"

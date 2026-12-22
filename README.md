@@ -4,7 +4,9 @@ A minimal Rust MCP stack for devices: `no_std`, no heap, sans-IO. A
 microcontroller with a network can serve MCP by itself. One without can be
 reached through a small host, such as a Raspberry Pi.
 
-The original tokio-based `mcp_rs` crate is kept unchanged in [`legacy/`](legacy/).
+`mcp_rs` 0.2 and `mcp-device` are meant for crates.io, but aren't published yet. The
+other crates are only for use here. `mcp_rs` 0.1 was a different library, based on
+tokio. It's kept unchanged in [`legacy/`](legacy/).
 
 ## Design direction
 
@@ -33,8 +35,7 @@ across resets.
 |---|---|
 | [`mcp-device`](crates/mcp-device) | Physical-world semantics for MCP tools: static tool descriptors, strict validation, a device-side guard (leases, idempotency, rate limits, confirmation), outcome/provenance types, and MCP 2026-07-28 `tools/list` JSON generation |
 | [`rgb-light`](crates/rgb-light) | Test device: a dimmable RGB light with a light sensor for read-back. Verification (`pending` → `verified`/`mismatch`), external-change detection, a hazardous `strobe` tool, dry-run, leases, fades. Includes a room simulator (`sim` feature) |
-| [`mcp-embedded`](crates/mcp-embedded) | The MCP server, for microcontrollers and computers: `no_std`, no heap, no `unsafe`. Serves any `Device` over JSON-RPC and Streamable HTTP. Supports 2026-07-28 (stateless, `server/discover`, confirmation via `input_required`) and older clients (`initialize`), with live state resources. Feature `embassy-net` adds a ready network loop |
-| [`mcp-host`](crates/mcp-host) | Runs `mcp-embedded` on a computer, over stdio or HTTP |
+| [`mcp_rs`](crates/mcp_rs) | The MCP server, for microcontrollers and computers: `no_std`, no heap, no `unsafe`. Serves any `Device` over JSON-RPC and Streamable HTTP. Supports 2026-07-28 (stateless, `server/discover`, confirmation via `input_required`) and older clients (`initialize`), with live state resources. Feature `embassy-net` adds a ready network loop, and `std` serves over stdio or HTTP on a computer |
 | [`mcp-serial`](crates/mcp-serial) | Binary binding of MCP tool calls over DCP v0.3 framing (COBS + CRC + CBOR), for devices on serial links: no JSON parser on the device, tool-table digest for drift detection |
 | [`mcp-gateway`](crates/mcp-gateway) | Serves a serial-attached device as an MCP server on stdio; a silent device yields outcome `unknown` for actions |
 | [`atlas-ezo`](crates/atlas-ezo) | Atlas Scientific EZO circuits over I2C, without waiting for them. Has simulated ones for tests |

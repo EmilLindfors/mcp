@@ -55,3 +55,8 @@ pub const fn fnv1a64(bytes: &[u8]) -> u64 {
     }
     h
 }
+
+// Tests the example in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
