@@ -141,6 +141,8 @@ None are on by default.
 | `embassy-net` | `net`, to serve it from a microcontroller with [`embassy-net`](https://crates.io/crates/embassy-net) |
 | `tls` | TLS 1.3 for `embassy-net`, with Mbed TLS. Needs a heap. On targets without a prebuilt library, such as computers, it also needs clang, cmake and ninja to build |
 
+It needs Rust 1.85, or 1.91 with `embassy-net` or `tls`.
+
 Every HTTP request needs a token. **Without `tls`, the token and everything else is sent
 unencrypted,** so use that only on your own computer or behind something that encrypts.
 

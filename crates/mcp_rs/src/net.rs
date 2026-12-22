@@ -1,6 +1,6 @@
 //! Streamable HTTP on `embassy-net`, for boards with WiFi or Ethernet.
 //!
-//! With the `tls` feature, [`Connection::serve_tls`] encrypts it. TLS comes
+//! With the `tls` feature, `Connection::serve_tls` encrypts it. TLS comes
 //! from Mbed TLS, a C library that needs a heap.
 
 use core::cell::RefCell;
