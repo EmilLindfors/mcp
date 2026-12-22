@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use rmcp::model::JsonObject;
+use mcp_device::validate::Args;
 
 const TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_OPEN: usize = 32;
@@ -13,8 +13,7 @@ const MAX_OPEN: usize = 32;
 /// What the person is asked to approve.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Action {
-    pub tool: &'static str,
-    pub arguments: JsonObject,
+    pub args: Args<'static>,
     pub idempotency_key: Option<String>,
 }
 
@@ -59,12 +58,16 @@ impl Confirmations {
 
 #[cfg(test)]
 mod tests {
+    use mcp_device::Tool;
+    use mcp_device::validate::validate;
+
     use super::*;
+
+    static TOOL: Tool = Tool::observe("strobe", "Strobe", "Flash.");
 
     fn action(key: Option<&str>) -> Action {
         Action {
-            tool: "strobe",
-            arguments: JsonObject::new(),
+            args: validate(&TOOL, []).unwrap(),
             idempotency_key: key.map(Into::into),
         }
     }

@@ -8,7 +8,8 @@ this implementation.
 
 | Part | Crates | Runs on |
 |---|---|---|
-| MCP over stdio, confirmation, resources | `mcp-host` | Host (`std`) |
+| MCP over JSON-RPC and HTTP, confirmation, resources | `mcp-embedded` | Device or host (`no_std`, no heap) |
+| Its stdio and sockets on a computer | `mcp-host` | Host (`std`) |
 | The same on the official Rust SDK | `interop/rmcp-server` | Host (`std`) |
 | Serial link to a device | `mcp-gateway`, `mcp-serial` | Host, device |
 | Tool descriptions, validation, policy | `mcp-device` | Device (`no_std`, no heap) |
@@ -16,7 +17,7 @@ this implementation.
 
 One static tool table drives argument checking, the policy guard and the
 `tools/list` JSON. The device writes its structured result once, as JSON text.
-The host adds the metadata.
+The server adds the metadata.
 
 An MCP session and the physical state have different lifetimes. Leases, sensor
 readings and recent keys live on the device. A device behind the serial link
@@ -25,13 +26,52 @@ as the simulators, stops with that server when the client leaves. **Its leases
 don't end and its effects stop halfway**, so don't connect real hardware this
 way.
 
+## On the chip
+
+`mcp-embedded` reads a message where it was received, and writes a reply only as
+it is sent. A reply is formatted from the start for each piece that fits the
+send buffer, which costs time but needs no memory for it. `tools/list` for the
+light is 9 KB. Each connection needs one buffer for the request and one for the
+device's state.
+
+- Each HTTP connection carries one request. Replies are never event streams, and
+  there are no sessions.
+- Requests from web pages, which have an `Origin`, are refused.
+- The device is polled while a slow client receives its reply. After connecting,
+  a client has 10 seconds in all, but only 5 to set up TLS and show that it has
+  the token.
+- The ESP32 serves three clients at a time and refuses others. So anyone on the
+  network, also without the token, can keep others out by connecting again and
+  again. The light itself goes on.
+
+### TLS
+
+The `tls` feature of `mcp-embedded` adds TLS 1.3 with
+[`mbedtls-rs`](https://github.com/esp-rs/mbedtls-rs), a wrapper around the C
+library Mbed TLS. The rest of the crate still has no heap and no `unsafe`.
+
+- **Trust:** the certificate is made by
+  [`make-cert.sh`](../firmware/esp32c6-light/make-cert.sh) and built into the
+  firmware. Clients must be told to trust it. It can't sign others, so a key read
+  from a stolen board can only imitate that board.
+- **Memory:** each connection needs up to 56 KB of heap, mostly for two buffers of
+  16 KB. That was measured on a 64-bit computer, and a 32-bit chip should need less.
+- **Time:** every request sets up a new connection, because each carries one
+  request. The chip has accelerators for AES, SHA and P-256, but clients usually
+  choose X25519, which it has to calculate in software. How long that takes hasn't
+  been measured on a chip.
+- **The device goes on meanwhile:** the firmware polls it from an interrupt, and
+  the server is locked only while a request is handled.
+- **Building it for a computer**, as the tests do, needs `clang`, `cmake` and
+  `ninja`. For the ESP32-C6, `mbedtls-rs` includes a compiled library.
+
 ## Protocol versions
 
-The host serves 2026-07-28 and, through `initialize`, 2025-11-25. Both reach
-the same device call and the same guard. Differences for older clients:
+The server supports 2026-07-28 and, through `initialize`, 2025-11-25,
+2025-06-18 and 2025-03-26. All reach the same device call and the same guard. Differences for older clients:
 
 - The extension isn't advertised, but tool and result metadata are still sent.
-- Hazardous tools are refused, because the host doesn't send requests to the
+- Hazardous tools are refused, because the server doesn't send requests to the
   client.
 - An unknown resource gives `-32002` instead of `-32602`.
 
@@ -72,8 +112,6 @@ differences from `mcp-host`:
 - Clients on older versions also see the extension advertised, and the SDK
   accepts `2024-11-05` too.
 - Closing stdin before the first request is an error.
-- Open confirmations are kept in memory under a random ID instead of being
-  signed.
 
 ## Limits
 
@@ -81,11 +119,13 @@ differences from `mcp-host`:
 |---|---|
 | Remembered idempotency keys | The last 8 per device, in RAM. Lost on restart |
 | Key and argument comparison | 64-bit FNV-1a hashes |
-| Outstanding confirmations | 32, valid for 5 minutes, lost when the host restarts |
+| Outstanding confirmations | The last 4 (32 on the official SDK), valid for 5 minutes. Lost on restart |
+| Request over HTTP, with its headers | 4 KB on the ESP32, 8 KB on a computer |
+| JSON message | 32 levels deep, 64 object members in all |
 | Retry after a failed write or restoration | Every 5 seconds |
 
-`mcp-host` signs each confirmation request with a per-process HMAC key and
-accepts it once.
+A confirmation is kept on the server under a random ID. It approves one call
+with the same arguments and controls, once.
 
 ## Behaviour of the devices
 
@@ -136,7 +176,7 @@ version negotiation, resource registry or JSON parser.
   trusted point-to-point connection such as USB. A shared bus first needs
   authenticated transport with replay protection.
 
-See [the light's memory budget](../firmware/esp32c6-light/README.md#link-memory-budget).
+See [the light's memory budget](../firmware/esp32c6-light/README.md#link-memory-budget-over-usb).
 
 ## Trying it
 
@@ -146,6 +186,10 @@ cargo build -p heatpump --example heatpump_stdio
 python3 interop/device_stdio.py
 cargo run --manifest-path interop/rmcp/Cargo.toml
 ```
+
+`cargo test --workspace` runs the tests, except those for the server on
+`embassy-net`. These need `--all-features`, and that needs the tools for
+[TLS](#tls) and `openssl`.
 
 The harness can also test the server on the official SDK:
 
@@ -157,15 +201,17 @@ cargo run --manifest-path interop/rmcp/Cargo.toml -- \
 
 `device_stdio.py` previews and sends a command to an unplugged light, and reads
 back `mismatch`. The Rust harness does this with both devices and both protocol
-versions. The heat pump's infrared is blocked, which it can't detect, so it
+versions, and with the light also over HTTP. The heat pump's infrared is blocked, which it can't detect, so it
 must stay `unverified`. The harness checks every result against the tool's
 output schema and the extension's schema.
 
 ## Next steps
 
-1. Run the light on an ESP32 with a BH1750 or photoresistor.
-2. Discuss the extension with an MCP working or interest group. Tool
+1. Run the light on an ESP32 with a BH1750 or photoresistor, over WiFi and USB.
+2. Measure how long TLS takes on the chip. If it's too slow, let a connection
+   carry several requests.
+3. Discuss the extension with an MCP working or interest group. Tool
    Annotations and Triggers & Events are closest. Every official extension
    needs such a group.
-3. If it becomes official: move to the `io.modelcontextprotocol` prefix and the
+4. If it becomes official: move to the `io.modelcontextprotocol` prefix and the
    Apache 2.0 licence. This repository uses MIT.

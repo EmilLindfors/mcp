@@ -31,7 +31,7 @@ pub mod outcome;
 pub mod units;
 pub mod validate;
 
-pub use desc::{Field, LeaseSpec, Param, ParamKind, SafetyClass, Tool};
+pub use desc::{Field, Fnv, LeaseSpec, Param, ParamKind, SafetyClass, Tool};
 pub use guard::{Decision, Guard};
 pub use outcome::{Observed, Outcome, Source};
 pub use units::Unit;

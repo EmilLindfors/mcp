@@ -128,7 +128,7 @@ fn logger() -> mpsc::SyncSender<String> {
     log
 }
 
-fn arg(value: &Value) -> ArgValue<'_> {
+pub fn arg(value: &Value) -> ArgValue<'_> {
     match value {
         Value::Bool(b) => ArgValue::Bool(*b),
         Value::Number(n) => match n.as_i64() {

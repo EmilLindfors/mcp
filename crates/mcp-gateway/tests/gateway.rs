@@ -216,7 +216,7 @@ fn tools_call(id: u64, name: &str, args: Value, extra: Value) -> Value {
 #[test]
 fn mcp_end_to_end_with_confirmation_and_events() {
     let (rig, d) = connect();
-    let mut h = Host::with_secret(d, [1; 32]);
+    let mut h = Host::new(d);
 
     let r = h
         .handle(
@@ -287,7 +287,7 @@ fn mcp_end_to_end_with_confirmation_and_events() {
 fn arguments_cannot_supply_serial_control_fields() {
     for key in ["_confirmed", "_idem", "_other"] {
         let (rig, d) = connect();
-        let mut h = Host::with_secret(d, [1; 32]);
+        let mut h = Host::new(d);
         let writes = rig.world.borrow().writes;
         let r = h
             .handle(
@@ -311,7 +311,7 @@ fn arguments_cannot_supply_serial_control_fields() {
 #[test]
 fn malformed_call_controls_never_become_live_commands() {
     let (rig, d) = connect();
-    let mut h = Host::with_secret(d, [1; 32]);
+    let mut h = Host::new(d);
     let writes = rig.world.borrow().writes;
     for extra in [
         json!({"arguments":null}),
@@ -338,7 +338,7 @@ fn malformed_call_controls_never_become_live_commands() {
 #[test]
 fn state_resource_reads_live_verification_without_actuating() {
     let (rig, d) = connect();
-    let mut h = Host::with_secret(d, [1; 32]);
+    let mut h = Host::new(d);
     let request =
         |method, params: Value| json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
     let modern = meta(false);
@@ -386,7 +386,7 @@ fn state_resource_reads_live_verification_without_actuating() {
 #[test]
 fn failed_flush_leaves_effect_unknown_and_read_back_available() {
     let (rig, d) = connect();
-    let mut h = Host::with_secret(d, [1; 32]);
+    let mut h = Host::new(d);
     rig.fail_flush.set(true);
     rig.mute.set(true);
     let r = h
@@ -438,7 +438,7 @@ fn failed_flush_leaves_effect_unknown_and_read_back_available() {
 #[test]
 fn device_reply_can_resolve_a_failed_flush() {
     let (rig, d) = connect();
-    let mut h = Host::with_secret(d, [1; 32]);
+    let mut h = Host::new(d);
     rig.fail_flush.set(true);
     let r = h
         .handle(

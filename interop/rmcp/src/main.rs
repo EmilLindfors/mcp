@@ -4,7 +4,7 @@
 //! the output schema the server advertised for that tool, and every use of the
 //! extension against `extension/device.schema.json`.
 
-use std::{collections::HashMap, error::Error, ffi::OsString, time::Duration};
+use std::{collections::HashMap, error::Error, ffi::OsString, process::Stdio, time::Duration};
 
 use rmcp::{
     ClientHandler, RoleClient, ServiceError,
@@ -15,9 +15,13 @@ use rmcp::{
         ResourceContents, ResultType,
     },
     service::{ClientLifecycleMode, ClientServiceExt, RequestContext, RunningService},
-    transport::TokioChildProcess,
+    transport::{
+        IntoTransport, StreamableHttpClientTransport, TokioChildProcess,
+        streamable_http_client::StreamableHttpClientTransportConfig,
+    },
 };
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::{process::Command, time};
 
 const DEVICE: &str = "no.lindfors/device";
@@ -95,9 +99,17 @@ struct Session {
 }
 
 impl Session {
-    async fn connect(
+    async fn start(
         mut command: Command,
         fault: (&str, &str),
+        modern: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        command.env(fault.0, fault.1);
+        Self::connect(TokioChildProcess::new(command)?, modern).await
+    }
+
+    async fn connect<E: Error + Send + Sync + 'static, A>(
+        transport: impl IntoTransport<RoleClient, E, A>,
         modern: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let version = version(modern);
@@ -108,9 +120,8 @@ impl Session {
         } else {
             ClientLifecycleMode::Initialize
         };
-        command.env(fault.0, fault.1);
         let client = SimulatorClient
-            .serve_with_lifecycle(TokioChildProcess::new(command)?, lifecycle)
+            .serve_with_lifecycle(transport, lifecycle)
             .await?;
         let peer = client.peer_info().expect("server information");
         assert_eq!(peer.protocol_version, version);
@@ -230,8 +241,8 @@ fn version(modern: bool) -> ProtocolVersion {
 }
 
 /// The driver accepts commands, but the sensor sees no light.
-async fn unplugged_light(server: Command, modern: bool) -> Result<(), Box<dyn Error>> {
-    let s = Session::connect(server, ("RGB_SIM_FAULT", "unplugged"), modern).await?;
+async fn unplugged_light(s: Session) -> Result<(), Box<dyn Error>> {
+    let modern = s.modern;
     assert_eq!(s.state().await?["on"], false);
 
     let args = json!({"brightness":100});
@@ -269,9 +280,32 @@ async fn unplugged_light(server: Command, modern: bool) -> Result<(), Box<dyn Er
     s.finish("unplugged light").await
 }
 
+/// The same light, as it is served by itself on a network.
+async fn light_over_http(mut server: Command, modern: bool) -> Result<(), Box<dyn Error>> {
+    let mut server = server
+        .env("RGB_SIM_FAULT", "unplugged")
+        .env("RGB_SIM_HTTP", "127.0.0.1:0")
+        .env("RGB_SIM_TOKEN", "simulator")
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut url = String::new();
+    BufReader::new(server.stdout.take().expect("piped"))
+        .read_line(&mut url)
+        .await?;
+    let config =
+        |token: &str| StreamableHttpClientTransportConfig::with_uri(url.trim()).auth_header(token);
+    let stranger = StreamableHttpClientTransport::from_config(config("wrong"));
+    assert!(Session::connect(stranger, modern).await.is_err());
+    let client = StreamableHttpClientTransport::from_config(config("simulator"));
+    unplugged_light(Session::connect(client, modern).await?).await?;
+    println!("  over HTTP");
+    Ok(())
+}
+
 /// IR is sent but never arrives. The device can't know, and must not claim to.
 async fn unreachable_heat_pump(server: Command, modern: bool) -> Result<(), Box<dyn Error>> {
-    let s = Session::connect(server, ("HEATPUMP_SIM_FAULT", "blocked"), modern).await?;
+    let s = Session::start(server, ("HEATPUMP_SIM_FAULT", "blocked"), modern).await?;
     let boot = s.state().await?;
     assert_eq!(boot["power"], false);
     assert_eq!(boot["source"], "estimated");
@@ -311,7 +345,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let heat_pump = server("target/debug/examples/heatpump_stdio");
     let limit = Duration::from_secs(10);
     for modern in [false, true] {
-        time::timeout(limit, unplugged_light(Command::new(&light), modern)).await??;
+        time::timeout(limit, async {
+            let unplugged = ("RGB_SIM_FAULT", "unplugged");
+            let session = Session::start(Command::new(&light), unplugged, modern).await?;
+            unplugged_light(session).await
+        })
+        .await??;
+        time::timeout(limit, light_over_http(Command::new(&light), modern)).await??;
         time::timeout(
             limit,
             unreachable_heat_pump(Command::new(&heat_pump), modern),

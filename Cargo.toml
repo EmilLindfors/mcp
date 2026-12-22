@@ -4,6 +4,7 @@ members = [
     "crates/dcp-wire",
     "crates/dcp-device",
     "crates/mcp-device",
+    "crates/mcp-embedded",
     "crates/heatpump",
     "crates/rgb-light",
     "crates/mcp-host",
@@ -24,6 +25,7 @@ rust-version = "1.85"
 dcp-wire = { path = "crates/dcp-wire", default-features = false }
 dcp-device = { path = "crates/dcp-device", default-features = false }
 mcp-device = { path = "crates/mcp-device", default-features = false }
+mcp-embedded = { path = "crates/mcp-embedded" }
 hmac = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 
@@ -32,3 +34,7 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
+
+# Setting up a TLS connection takes a second without it.
+[profile.dev.package.mbedtls-rs-sys]
+opt-level = 2

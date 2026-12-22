@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
+use mcp_device::validate::validate;
 use mcp_device::{EXTENSION_ID, Outcome, Tool, json as device_json};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -110,25 +111,32 @@ impl ServerHandler for DeviceServer {
             dry_run: controls.dry_run,
             ..CallMeta::default()
         };
-        let action = Action {
-            tool: tool.name,
-            arguments: request.arguments.unwrap_or_default(),
-            idempotency_key: controls.idempotency_key,
-        };
-        let can_ask = can_ask(&context);
+        let arguments = request.arguments.unwrap_or_default();
+        // What to ask a person, if this action needs it.
+        let mut action = None;
+        if tool.safety.requires_confirmation() && !controls.dry_run && can_ask(&context) {
+            let given = arguments
+                .iter()
+                .map(|(name, value)| (name.as_str(), worker::arg(value)));
+            action = match validate(tool, given) {
+                Ok(args) => Some(Action {
+                    args,
+                    idempotency_key: controls.idempotency_key,
+                }),
+                Err(reject) => {
+                    return Ok(report.refused(tool, CallError::Invalid(reject)).into());
+                }
+            };
+        }
         // Without an answer, the device refuses and the person is asked again.
         let answer = request
             .input_responses
             .as_ref()
             .and_then(|responses| responses.get(CONFIRM))
             .filter(|answer| !answer.is_null());
-        if let Some(answer) = answer
-            && tool.safety.requires_confirmation()
-            && can_ask
-            && !controls.dry_run
-        {
+        if let (Some(answer), Some(action)) = (answer, &action) {
             let state = request.request_state.as_deref().unwrap_or_default();
-            let asked = self.confirmations().take(state, &action, Instant::now());
+            let asked = self.confirmations().take(state, action, Instant::now());
             // A "no" counts even if the question has expired.
             if answer["action"] != "accept" || answer["content"]["approve"] != true {
                 let text = "Action was not approved.";
@@ -141,14 +149,14 @@ impl ServerHandler for DeviceServer {
 
         let reply = self
             .worker
-            .call(tool.name, action.arguments.clone(), meta, context.ct)
+            .call(tool.name, arguments, meta, context.ct)
             .await;
-        match reply {
-            Ok((outcome, state)) => Ok(report.done(outcome, state).into()),
-            Err(CallError::Policy(Decision::NeedsConfirmation)) if can_ask => {
+        match (reply, action) {
+            (Ok((outcome, state)), _) => Ok(report.done(outcome, state).into()),
+            (Err(CallError::Policy(Decision::NeedsConfirmation)), Some(action)) => {
                 self.ask(tool, action).map(Into::into)
             }
-            Err(error) => Ok(report.refused(tool, error).into()),
+            (Err(error), _) => Ok(report.refused(tool, error).into()),
         }
     }
 
@@ -212,7 +220,11 @@ impl DeviceServer {
     }
 
     fn ask(&self, tool: &Tool, action: Action) -> Result<InputRequiredResult, ErrorData> {
-        let arguments = Value::Object(action.arguments.clone());
+        let mut arguments = String::new();
+        action
+            .args
+            .write_json(&mut arguments)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         let state = self
             .confirmations()
             .issue(action, Instant::now())

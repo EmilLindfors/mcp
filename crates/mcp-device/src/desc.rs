@@ -209,7 +209,7 @@ pub const fn find_collision(tools: &[Tool]) -> Option<(usize, usize)> {
 /// constraints. A gateway compares it with the device's to detect firmware
 /// built from a different description (drift) before forwarding any call.
 pub fn table_digest(tools: &[Tool]) -> u64 {
-    let mut h = Fnv::new();
+    let mut h = Fnv::default();
     for t in tools {
         h.bytes(t.name.as_bytes());
         h.bytes(&t.id().to_be_bytes());
@@ -246,14 +246,24 @@ pub fn table_digest(tools: &[Tool]) -> u64 {
     h.0
 }
 
-pub(crate) struct Fnv(pub(crate) u64);
+/// [`fnv1a64`](crate::fnv1a64), given the bytes in several parts.
+#[derive(Debug, Clone)]
+pub struct Fnv(pub(crate) u64);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Fnv(crate::fnv1a64(&[]))
+    }
+}
 
 impl Fnv {
-    pub(crate) fn new() -> Self {
-        Fnv(0xcbf2_9ce4_8422_2325)
+    /// Hash of the bytes so far.
+    pub fn finish(&self) -> u64 {
+        self.0
     }
 
-    pub(crate) fn bytes(&mut self, b: &[u8]) {
+    /// Add more bytes.
+    pub fn bytes(&mut self, b: &[u8]) {
         for &x in b {
             self.0 ^= x as u64;
             self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);

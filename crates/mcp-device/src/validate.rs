@@ -4,6 +4,8 @@
 //! NaN, turns `"false"` into `true` and truncates `10.9` to `10`; each of
 //! those is an error here.
 
+use core::fmt::{self, Write};
+
 use crate::desc::{Fnv, ParamKind, Tool};
 
 /// Maximum parameters per tool (keeps [`Args`] fixed-size).
@@ -104,14 +106,20 @@ enum Typed {
     Variant(&'static str),
 }
 
-/// Validated, typed arguments for one call.
-#[derive(Debug, Clone, Copy)]
+/// Validated, typed arguments for one call. Two are equal if they ask the same
+/// tool for the same thing, however that was written.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Args<'t> {
     tool: &'t Tool,
     values: [Option<Typed>; MAX_PARAMS],
 }
 
 impl<'t> Args<'t> {
+    /// The tool they are for.
+    pub fn tool(&self) -> &'t Tool {
+        self.tool
+    }
+
     fn get(&self, name: &str) -> Option<Typed> {
         let (i, _) = self.tool.param(name)?;
         self.values[i]
@@ -152,7 +160,7 @@ impl<'t> Args<'t> {
     /// Digest of the values, equal for equal calls however the arguments were
     /// ordered or written (`10` and `10.0`). Tells a retry from another call.
     pub fn digest(&self) -> u64 {
-        let mut h = Fnv::new();
+        let mut h = Fnv::default();
         for (i, v) in self.values.iter().enumerate() {
             let Some(v) = v else { continue };
             h.bytes(&[i as u8]);
@@ -168,6 +176,26 @@ impl<'t> Args<'t> {
             }
         }
         h.0
+    }
+
+    /// Write the values as a JSON object, in the order the tool declares them.
+    pub fn write_json(&self, w: &mut impl Write) -> fmt::Result {
+        w.write_char('{')?;
+        let mut comma = "";
+        for (param, value) in self.tool.params.iter().zip(&self.values) {
+            let Some(value) = value else { continue };
+            w.write_str(comma)?;
+            comma = ",";
+            crate::json::string(w, param.name)?;
+            w.write_char(':')?;
+            match *value {
+                Typed::Number(f) => write!(w, "{f}")?,
+                Typed::Int(i) => write!(w, "{i}")?,
+                Typed::Bool(b) => write!(w, "{b}")?,
+                Typed::Variant(s) => crate::json::string(w, s)?,
+            }
+        }
+        w.write_char('}')
     }
 
     /// Whether the argument was supplied.

@@ -26,7 +26,7 @@ impl IrSink for Ir {
 
 fn setup() -> (Ir, Host<HeatPump<Ir>>) {
     let ir = Ir::default();
-    let host = Host::with_secret(HeatPump::new(ir.clone()), [7; 32]);
+    let host = Host::new(HeatPump::new(ir.clone()));
     (ir, host)
 }
 
