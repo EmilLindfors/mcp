@@ -1,0 +1,381 @@
+//! A pH meter with simulated circuits, from the first start to a worn probe.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use atlas_ezo::sim::{Fault, SimBus, World, bus};
+use embedded_hal::i2c::I2c;
+use mcp_device::device::{CallError, CallMeta, Device};
+use mcp_device::guard::Decision;
+use mcp_device::outcome::Outcome;
+use mcp_device::validate::{ArgValue, Reject};
+use mcp_host::Host;
+use ph_meter::{Config, Memory, PhMeter, RECORD};
+use serde_json::{Value, json};
+
+const DAY: u64 = 86_400;
+/// 2026-12-22.
+const TODAY: u64 = 1_797_897_600;
+
+thread_local! {
+    static UNIX: Cell<Option<u64>> = const { Cell::new(Some(TODAY)) };
+}
+
+/// Keeps its content when the meter restarts.
+#[derive(Clone)]
+struct Flash(Rc<RefCell<[u8; RECORD]>>, Rc<Cell<bool>>);
+
+impl Memory for Flash {
+    fn load(&mut self) -> [u8; RECORD] {
+        *self.0.borrow()
+    }
+
+    fn save(&mut self, record: &[u8; RECORD]) -> bool {
+        if self.1.get() {
+            *self.0.borrow_mut() = *record;
+        }
+        self.1.get()
+    }
+}
+
+struct Setup {
+    world: Rc<RefCell<World>>,
+    bus: SimBus,
+    flash: Flash,
+    meter: PhMeter<SimBus, Flash>,
+    now: u64,
+}
+
+const CONFIG: Config = Config {
+    unix_time: || UNIX.get(),
+    calibrate_every_days: Some(30),
+};
+
+fn setup() -> Setup {
+    let (world, bus) = bus(Fault::None);
+    let flash = Flash(
+        Rc::new(RefCell::new([0xff; RECORD])),
+        Rc::new(Cell::new(true)),
+    );
+    let meter = PhMeter::new(bus.clone(), flash.clone(), CONFIG);
+    Setup {
+        world,
+        bus,
+        flash,
+        meter,
+        now: 0,
+    }
+}
+
+impl Setup {
+    fn restart(&mut self) {
+        self.meter = PhMeter::new(self.bus.clone(), self.flash.clone(), CONFIG);
+        self.wait(5);
+    }
+
+    fn wait(&mut self, seconds: u64) {
+        for _ in 0..seconds * 100 {
+            self.now += 10;
+            self.world.borrow_mut().now_ms = self.now;
+            self.meter.poll(self.now, &mut String::new());
+        }
+    }
+
+    fn call(
+        &mut self,
+        confirmed: bool,
+        tool: &str,
+        args: &[(&str, ArgValue<'_>)],
+    ) -> Result<(Outcome, Value), CallError> {
+        let meta = CallMeta {
+            now_ms: self.now,
+            confirmed,
+            ..CallMeta::default()
+        };
+        let mut out = String::new();
+        let outcome = self
+            .meter
+            .call(tool, &mut args.iter().copied(), meta, &mut out)?;
+        Ok((outcome, serde_json::from_str(&out).expect(&out)))
+    }
+
+    fn state(&mut self) -> Value {
+        self.call(false, "read_state", &[]).unwrap().1
+    }
+
+    fn calibrate(&mut self, point: &str, ph: f64) -> Result<Value, CallError> {
+        let args = [
+            ("point", ArgValue::Str(point)),
+            ("ph", ArgValue::Number(ph)),
+        ];
+        let (outcome, state) = self.call(true, "calibrate", &args)?;
+        assert_eq!(outcome, Outcome::Applied);
+        assert_eq!(state["last_calibration"]["result"], "running");
+        Ok(state)
+    }
+
+    fn put(&mut self, ph: f64) {
+        self.world.borrow_mut().put("ph", ph);
+        self.wait(120);
+    }
+
+    fn calibrate_fully(&mut self) {
+        for (point, ph) in [("mid", 7.0), ("low", 4.0), ("high", 10.0)] {
+            self.put(ph);
+            self.calibrate(point, ph).unwrap();
+            self.wait(5);
+            assert_eq!(self.state()["last_calibration"]["result"], "done");
+        }
+    }
+
+    fn sent(&self, prefix: &str) -> usize {
+        let world = self.world.borrow();
+        world.log.iter().filter(|c| c.starts_with(prefix)).count()
+    }
+}
+
+#[test]
+fn a_new_probe_is_uncalibrated() {
+    let mut s = setup();
+    assert_eq!(
+        s.call(false, "read_state", &[]).unwrap_err(),
+        CallError::Transmit
+    );
+    s.wait(10);
+    let state = s.state();
+    assert_eq!(state["ph"], 7.46);
+    assert_eq!(
+        (&state["temperature"], &state["temperature_compensated"]),
+        (&json!(21.5), &json!(true))
+    );
+    assert_eq!(
+        state["calibration"],
+        json!({"ph": {"status": "uncalibrated"}, "temperature": {"status": "unknown"}})
+    );
+    assert_eq!(state["steady"], false);
+    s.wait(30);
+    assert_eq!(s.state()["steady"], true);
+    assert!(s.sent("RT,21.50") > 5);
+}
+
+#[test]
+fn a_calibration_is_remembered() {
+    let mut s = setup();
+    s.calibrate_fully();
+    let expected = json!({
+        "status": "calibrated", "at": "2026-12-22", "due": "2027-01-21",
+        "points": [4, 7, 10], "slope_percent": [99.8, 97.5], "offset_mv": -28.56,
+    });
+    let state = s.state();
+    assert_eq!(state["calibration"]["ph"].to_string(), expected.to_string());
+    assert_eq!(state["ph"], 10.0);
+    s.restart();
+    let state = s.state();
+    assert_eq!(state["calibration"]["ph"].to_string(), expected.to_string());
+    assert!(state.get("last_calibration").is_none());
+}
+
+#[test]
+fn an_old_calibration_is_overdue() {
+    let mut s = setup();
+    s.calibrate_fully();
+    UNIX.set(Some(TODAY + 30 * DAY));
+    assert_eq!(s.state()["calibration"]["ph"]["status"], "calibrated");
+    UNIX.set(Some(TODAY + 31 * DAY));
+    assert_eq!(s.state()["calibration"]["ph"]["status"], "overdue");
+    // Without the time, it can't tell.
+    UNIX.set(None);
+    assert_eq!(s.state()["calibration"]["ph"]["status"], "calibrated");
+}
+
+#[test]
+fn the_oldest_point_counts() {
+    let mut s = setup();
+    s.calibrate_fully();
+    UNIX.set(Some(TODAY + 5 * DAY));
+    s.wait(30);
+    s.calibrate("high", 10.0).unwrap();
+    s.wait(5);
+    assert_eq!(s.state()["calibration"]["ph"]["at"], "2026-12-22");
+    // The middle one starts over.
+    s.put(7.0);
+    s.calibrate("mid", 7.0).unwrap();
+    s.wait(5);
+    let ph = &s.state()["calibration"]["ph"];
+    assert_eq!(
+        (&ph["at"], &ph["points"]),
+        (&json!("2026-12-27"), &json!([7]))
+    );
+}
+
+#[test]
+fn a_date_is_never_made_up() {
+    let mut s = setup();
+    UNIX.set(None);
+    s.calibrate_fully();
+    let ph = &s.state()["calibration"]["ph"];
+    assert_eq!(
+        (&ph["status"], &ph["points"]),
+        (&json!("calibrated"), &json!([4, 7, 10]))
+    );
+    assert!(ph.get("at").is_none() && ph.get("due").is_none());
+}
+
+#[test]
+fn a_calibration_by_someone_else_is_noticed() {
+    let mut s = setup();
+    s.calibrate_fully();
+    // The same number of points, but not the same calibration.
+    for command in ["Cal,mid,7.00", "Cal,low,4.00", "Cal,high,10.00"] {
+        s.bus.write(0x63, command.as_bytes()).unwrap();
+    }
+    s.restart();
+    let ph = s.state()["calibration"]["ph"].take();
+    assert_eq!(ph["status"], "calibrated");
+    assert!(ph.get("at").is_none() && ph.get("points").is_none());
+
+    // A point that the circuit refuses must not make the old date count again.
+    s.wait(30);
+    s.world.borrow_mut().fault = Fault::Refuses;
+    s.calibrate("high", 10.0).unwrap();
+    s.wait(5);
+    s.world.borrow_mut().fault = Fault::None;
+    s.wait(5);
+    let state = s.state();
+    assert_eq!(state["last_calibration"]["result"], "refused");
+    assert!(state["calibration"]["ph"].get("at").is_none(), "{state}");
+}
+
+#[test]
+fn a_refused_point_keeps_the_calibration() {
+    let mut s = setup();
+    s.calibrate_fully();
+    s.wait(30);
+    s.world.borrow_mut().fault = Fault::Refuses;
+    s.calibrate("high", 10.0).unwrap();
+    s.wait(5);
+    s.world.borrow_mut().fault = Fault::None;
+    s.restart();
+    assert_eq!(s.state()["calibration"]["ph"]["at"], "2026-12-22");
+}
+
+#[test]
+fn a_bad_calibration_is_refused_before_anyone_is_asked() {
+    let mut s = setup();
+    let ask = |s: &mut Setup, point, ph| {
+        let args = [
+            ("point", ArgValue::Str(point)),
+            ("ph", ArgValue::Number(ph)),
+        ];
+        s.call(false, "calibrate", &args).unwrap_err()
+    };
+    let invalid = CallError::Invalid;
+    s.wait(10);
+    let CallError::Policy(Decision::Deferred { retry_after_ms }) = ask(&mut s, "mid", 7.0) else {
+        panic!("not steady yet");
+    };
+    s.wait(u64::from(retry_after_ms) / 1000 + 4);
+    assert_eq!(ask(&mut s, "low", 4.0), invalid(Reject::Conflict("point")));
+    assert_eq!(ask(&mut s, "mid", 4.0), invalid(Reject::Range("ph")));
+    assert_eq!(ask(&mut s, "mid", 6.865), invalid(Reject::Range("ph")));
+    assert_eq!(
+        ask(&mut s, "mid", 7.0),
+        CallError::Policy(Decision::NeedsConfirmation)
+    );
+    // Still in the first solution.
+    s.calibrate("mid", 7.0).unwrap();
+    s.wait(40);
+    assert_eq!(ask(&mut s, "low", 4.0), invalid(Reject::Conflict("ph")));
+    // On its way to the next one.
+    s.world.borrow_mut().put("ph", 4.0);
+    s.wait(10);
+    assert!(matches!(
+        ask(&mut s, "low", 4.0),
+        CallError::Policy(Decision::Deferred { .. })
+    ));
+    assert_eq!(s.sent("Cal,mid"), 1);
+    assert_eq!(s.sent("Cal,low"), 0);
+}
+
+#[test]
+fn a_power_cut_during_a_calibration_loses_the_date() {
+    let mut s = setup();
+    s.calibrate_fully();
+    s.wait(30);
+    s.calibrate("high", 10.0).unwrap();
+    s.restart();
+    let ph = s.state()["calibration"]["ph"].take();
+    assert_eq!(ph["status"], "calibrated");
+    assert!(ph.get("at").is_none());
+}
+
+#[test]
+fn it_calibrates_only_if_it_can_remember() {
+    let mut s = setup();
+    s.wait(40);
+    s.flash.1.set(false);
+    assert_eq!(s.calibrate("mid", 7.0).unwrap_err(), CallError::Transmit);
+    s.wait(5);
+    assert_eq!(s.sent("Cal,mid"), 0);
+}
+
+#[test]
+fn an_old_value_is_never_reported() {
+    let mut s = setup();
+    s.wait(10);
+    s.world.borrow_mut().fault = Fault::UartMode;
+    s.wait(5);
+    assert_eq!(s.state()["problem"], "no_answer");
+    s.wait(10);
+    assert_eq!(
+        s.call(false, "read_state", &[]).unwrap_err(),
+        CallError::Transmit
+    );
+    s.world.borrow_mut().fault = Fault::None;
+    s.wait(10);
+    let state = s.state();
+    assert!(state.get("problem").is_none());
+    assert_eq!(state["calibration"]["ph"]["status"], "uncalibrated");
+}
+
+#[test]
+fn it_works_without_a_temperature_circuit() {
+    let mut s = setup();
+    s.world.borrow_mut().unplug("rtd");
+    s.wait(10);
+    let state = s.state();
+    assert_eq!(state["ph"], 7.46);
+    assert!(state.get("temperature").is_none());
+    assert_eq!(
+        state["calibration"],
+        json!({"ph": {"status": "uncalibrated"}})
+    );
+    s.wait(60);
+    assert_eq!(s.state()["steady"], true);
+}
+
+#[test]
+fn it_works_over_mcp() {
+    let mut s = setup();
+    s.wait(40);
+    let mut host = Host::new(PhMeter::new(s.bus.clone(), s.flash.clone(), CONFIG));
+    for now in (s.now..s.now + 40_000).step_by(10) {
+        s.world.borrow_mut().now_ms = now;
+        host.poll(now);
+    }
+    let now = s.now + 40_000;
+    let mut ask = |method: &str, mut params: Value| {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "0"},
+            "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+        });
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        host.handle(&request, now).unwrap()["result"].take()
+    };
+    let state = ask("resources/read", json!({"uri": "device://local/state"}));
+    let text = state["contents"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap()["ph"], 7.46);
+    let calibrate = json!({"name": "calibrate", "arguments": {"point": "mid", "ph": 7}});
+    assert_eq!(ask("tools/call", calibrate)["resultType"], "input_required");
+}

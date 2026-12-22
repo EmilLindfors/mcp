@@ -29,6 +29,8 @@ pub enum Fault {
     LooseWire,
     /// Answers get lost, so the circuits never have one.
     Forgetful,
+    /// Calibration is refused.
+    Refuses,
 }
 
 /// One circuit with its probe.
@@ -39,6 +41,7 @@ pub struct SimChip {
     before: f64,
     moved_ms: u64,
     calibrated: Vec<&'static str>,
+    mids: u8,
     answer: Option<(u64, u8, String)>,
 }
 
@@ -75,6 +78,7 @@ pub fn bus(fault: Fault) -> (Rc<RefCell<World>>, SimBus) {
                 before: truth,
                 moved_ms: 0,
                 calibrated: vec![],
+                mids: 0,
                 answer: None,
             }
         })
@@ -90,6 +94,11 @@ pub fn bus(fault: Fault) -> (Rc<RefCell<World>>, SimBus) {
 }
 
 impl World {
+    /// Remove a circuit from the bus.
+    pub fn unplug(&mut self, chip: &str) {
+        self.chips.retain(|c| c.kind.name != chip);
+    }
+
     /// Move a probe to another solution.
     pub fn put(&mut self, chip: &str, truth: f64) {
         let now = self.now_ms;
@@ -154,6 +163,10 @@ impl SimChip {
             }
         });
         let mut wait = SHORT_MS;
+        if fault == Fault::Refuses && point.is_some() {
+            self.answer = Some((now + u64::from(wait), 2, String::new()));
+            return;
+        }
         let known = ["info", "status", "calibration"].map(|q| self.kind.question(q));
         let own = |q: &str| self.kind.question(q).map(str::to_ascii_lowercase);
         let compensated = lower
@@ -168,6 +181,7 @@ impl SimChip {
                 name => {
                     wait = self.kind.calibrate_ms;
                     if name == "mid" {
+                        self.mids += 1;
                         self.calibrated.clear();
                     }
                     if !self.calibrated.contains(&name) {
@@ -190,10 +204,15 @@ impl SimChip {
             Some(format!("?Cal,{}", self.calibrated.len()))
         } else if Some(&lower) == own("slope").as_ref() {
             let (acid, base) = self.slopes(fault);
-            Some(match self.calibrated.len() {
-                3 => format!("?Slope,{acid},{base},-28.56"),
-                _ => "?Slope,100.0,100.0,0.00".to_string(),
-            })
+            let has = |point| self.calibrated.contains(&point);
+            let acid = if has("low") { acid } else { 100.0 };
+            let base = if has("high") { base } else { 100.0 };
+            // A little different each time.
+            let offset = match self.mids {
+                0 => 0.0,
+                n => -28.46 - 0.1 * f64::from(n),
+            };
+            Some(format!("?Slope,{acid:.1},{base:.1},{offset:.2}"))
         } else if Some(&lower) == own("temperature").as_ref() {
             Some("?T,25.00".to_string())
         } else if Some(&lower) == own("probe_constant").as_ref() {
