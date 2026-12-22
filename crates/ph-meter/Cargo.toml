@@ -15,5 +15,5 @@ mcp-device.workspace = true
 
 [dev-dependencies]
 atlas-ezo = { path = "../atlas-ezo", features = ["sim"] }
-mcp-host = { path = "../mcp-host" }
+mcp_rs = { workspace = true, features = ["std"] }
 serde_json = "1"

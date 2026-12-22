@@ -38,9 +38,9 @@ use mbedtls_rs::{
 };
 use mbedtls_rs_sys_esp::EspAccel;
 use mcp_device::device::Device;
-use mcp_embedded::Server;
-use mcp_embedded::http::Config;
-use mcp_embedded::net::{Connection, Service};
+use mcp_rs::Server;
+use mcp_rs::http::Config;
+use mcp_rs::net::{Connection, Service};
 use static_cell::StaticCell;
 use tinyrlibc as _;
 

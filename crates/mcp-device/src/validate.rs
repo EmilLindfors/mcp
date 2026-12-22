@@ -1,8 +1,7 @@
 //! Strict argument validation against a [`Tool`] description.
 //!
-//! Rejects rather than coerces. The Python DCP Bridge (pydcp 0.3.1) accepts
-//! NaN, turns `"false"` into `true` and truncates `10.9` to `10`; each of
-//! those is an error here.
+//! Rejects rather than coerces: NaN, the string `"false"` for a boolean, and
+//! `10.9` for an integer are all errors.
 
 use core::fmt::{self, Write};
 
@@ -24,20 +23,6 @@ pub enum ArgValue<'a> {
     Str(&'a str),
     /// `null`.
     Null,
-}
-
-#[cfg(feature = "dcp")]
-impl<'a> From<dcp_wire::cbor::Value<'a>> for ArgValue<'a> {
-    fn from(v: dcp_wire::cbor::Value<'a>) -> Self {
-        use dcp_wire::cbor::Value;
-        match v {
-            Value::Int(i) => ArgValue::Int(i),
-            Value::Float(f) => ArgValue::Number(f),
-            Value::Bool(b) => ArgValue::Bool(b),
-            Value::Str(s) => ArgValue::Str(s),
-            Value::Null => ArgValue::Null,
-        }
-    }
 }
 
 /// Why a call was rejected before reaching the actuator.

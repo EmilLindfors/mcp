@@ -9,13 +9,5 @@ rust-version.workspace = true
 keywords = ["mcp", "no_std", "embedded", "iot", "safety"]
 categories = ["embedded", "no-std"]
 
-[features]
-default = []
-# Map DCP/CBOR values into tool arguments.
-dcp = ["dep:dcp-wire"]
-
-[dependencies]
-dcp-wire = { workspace = true, optional = true }
-
 [dev-dependencies]
 serde_json = "1"

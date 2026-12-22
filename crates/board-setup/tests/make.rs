@@ -7,7 +7,7 @@ use board_setup::{ANSWER, Request, SIZE, Settings, checked, make};
 // Mbed TLS needs it.
 use critical_section as _;
 use mbedtls_rs::{Certificate, PrivateKey, Tls, X509};
-use mcp_embedded::json::Json;
+use mcp_rs::json::Json;
 use rand::Rng;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;

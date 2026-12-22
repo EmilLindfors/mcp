@@ -6,7 +6,7 @@ use core::fmt::Write;
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
 use mcp_device::{ArgValue, Outcome, SafetyClass, Tool};
-use mcp_embedded::Server;
+use mcp_rs::Server;
 use serde_json::{Value, json};
 
 static TOOLS: [Tool; 3] = [

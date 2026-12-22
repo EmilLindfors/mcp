@@ -8,7 +8,7 @@
 //!    that failed without emitting anything is not recorded, so its key can
 //!    be used to try again);
 //! 2. hazardous tools need confirmation;
-//! 3. the lease request is checked against the tool's [`LeaseSpec`];
+//! 3. the lease request is checked against the tool's [`LeaseSpec`](crate::LeaseSpec);
 //! 4. the tool's minimum interval is enforced.
 //!
 //! After acting, the device calls [`Guard::record`], and polls

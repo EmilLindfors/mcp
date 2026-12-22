@@ -9,7 +9,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use board_setup::{LINE, Name, Request, checked, names};
-use mcp_embedded::json::Json;
+use mcp_rs::json::Json;
 
 const USAGE: &str = "usage: board-setup <serial port> <new directory> <name or address>...
 

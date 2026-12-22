@@ -450,10 +450,10 @@ behind the second. See [the implementation notes](../docs/implementation.md).
   changing the SDK. The SDK's parser keeps the last of two equal names in a JSON
   object, so this server can't refuse a `dryRun` that is sent twice with
   different values.
-- `crates/mcp-embedded` is small enough for a microcontroller, and needs neither
-  an SDK nor a heap. `crates/mcp-host` runs it on a computer, over stdio or HTTP.
+- `crates/mcp_rs` is small enough for a microcontroller, and needs neither
+  an SDK nor a heap. It also runs on a computer, over stdio or HTTP.
   Tests compare its replies with those of the SDK server.
-- `crates/mcp-host/tests/extension_schema.rs` validates the examples and what
+- `crates/mcp_rs/tests/extension_schema.rs` validates the examples and what
   the devices send against the schema.
 - `interop/rmcp` does the same from a client built with `rmcp`, and can run
   against either server.

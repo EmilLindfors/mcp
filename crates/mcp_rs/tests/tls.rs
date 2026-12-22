@@ -20,8 +20,8 @@ use mbedtls_rs::{
     Certificate, ClientSessionConfig, Credentials, PrivateKey, ServerSessionConfig, Session,
     SessionConfig, SessionError, Tls, TlsVersion, X509,
 };
-use mcp_embedded::http::Config;
-use mcp_embedded::net::{Connection, Service};
+use mcp_rs::http::Config;
+use mcp_rs::net::{Connection, Service};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 

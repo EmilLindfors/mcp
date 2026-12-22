@@ -4,7 +4,7 @@ use crate::validate::Reject;
 
 /// The result of an actuation, as the device knows it.
 ///
-/// DCP and most tool APIs report success or failure. Many actuators can't
+/// Most tool APIs report success or failure. Many actuators can't
 /// know either: an IR blaster gets no acknowledgement, and a timeout after a
 /// send means "may have happened". `Unknown` makes that explicit so callers
 /// read back state instead of retrying a non-idempotent action.

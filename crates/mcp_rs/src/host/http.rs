@@ -5,9 +5,9 @@ use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use mcp_device::device::Device;
-use mcp_embedded::http::{Config, Progress, Receiver, TOKEN_WITHIN_MS, answer, refuse};
 
-use crate::{Host, STATE};
+use super::{Host, STATE};
+use crate::http::{Config, Progress, Receiver, TOKEN_WITHIN_MS, answer, refuse};
 
 const CONNECTIONS: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(10);

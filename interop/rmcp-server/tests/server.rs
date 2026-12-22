@@ -1,6 +1,9 @@
 //! Talks to the SDK server in raw JSON-RPC, so that nothing on the client side
 //! can hide a mistake.
 
+#[path = "../../../crates/mcp_rs/tests/common/json_host.rs"]
+mod json_host;
+
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -8,10 +11,11 @@ use std::time::{Duration, Instant};
 
 use device_rmcp_server::STATE_URI;
 use heatpump::{HeatPump, IrError, IrSink};
+use json_host::JsonHost;
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::validate::ArgValue;
 use mcp_device::{Outcome, Tool};
-use mcp_host::Host;
+use mcp_rs::host::Host;
 use rgb_light::RgbLight;
 use rgb_light::sim::{SimLed, SimSensor, room};
 use serde_json::{Value, json};

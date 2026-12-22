@@ -4,7 +4,7 @@ use core::fmt::{self, Write};
 use core::net::Ipv4Addr;
 
 use mcp_device::json::Escaper;
-use mcp_embedded::json::Json;
+use mcp_rs::json::Json;
 
 /// Short text.
 #[derive(Clone, Copy)]
