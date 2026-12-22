@@ -50,7 +50,7 @@ and the documentation and logs of
 ## Try it without hardware
 
 ```sh
-cargo build -p i2c-bench --features sim --example bench_stdio
+cargo build -p i2c-bench --example bench_stdio
 echo "ph 7.00" > /tmp/probes
 claude mcp add bench --env BENCH_SIM_PROBES=/tmp/probes -- \
   "$PWD/target/debug/examples/bench_stdio"

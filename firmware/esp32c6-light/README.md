@@ -130,6 +130,27 @@ pulls SDA and SCL up to 5 V**: the chip's pins only tolerate 3.3 V.
 Flash the normal program again afterwards. With these tools, a client can write to
 every chip on the bus.
 
+## pH meter
+
+With `--features ph`, the board is a [pH meter](../../crates/ph-meter) instead of the
+light. The steps are the same as for WiFi, but the board asks for the name
+`ph-meter`, so use that in the certificate:
+
+```sh
+WIFI_SSID=... WIFI_PASSWORD=... MCP_TOKEN=... TLS_DIR="$HOME/ph-meter" \
+  CALIBRATE_EVERY_DAYS=30 cargo run --release --features ph --bin wifi
+```
+
+- Connect the Atlas circuits as above, in I2C mode and powered from 3.3 V.
+- `CALIBRATE_EVERY_DAYS` is optional. Without it, a calibration never becomes
+  overdue.
+- **The date comes from the network.** The board asks `pool.ntp.org` once a day. Set
+  `NTP_SERVER` to use another server, such as your router. If the board can't reach
+  it, calibrating still works, but without a date. The answer isn't protected, so
+  someone on your network could give the board a wrong date.
+- **The date is stored in the last 4 KB of the `nvs` partition.** The first
+  calibration erases what another program may have stored there.
+
 ## Things to check on first run
 
 - **No WiFi?** The program sends at 15 dBm. Some routers may need more, and some

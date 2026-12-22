@@ -13,7 +13,7 @@
 //! Anyone with the board or the firmware file can read them.
 //!
 //! With `--features bench`, it has tools for setting up I2C sensors instead of the
-//! light.
+//! light. With `--features ph`, it's a pH meter.
 #![no_std]
 #![no_main]
 // For the types of the TLS tasks.
@@ -66,10 +66,20 @@ const TLS_HEAP: usize = CONNECTIONS * 56 * 1024;
 /// The network waits while the device is polled, not the other way around.
 const DEVICE_PRIORITY: Priority = Priority::Priority1;
 
-#[cfg(not(feature = "bench"))]
+#[cfg(not(any(feature = "bench", feature = "ph")))]
 type Served = esp32c6_light::Light;
 #[cfg(feature = "bench")]
 type Served = esp32c6_light::Bench;
+#[cfg(feature = "ph")]
+type Served = esp32c6_light::ph::Meter;
+
+const HOSTNAME: &str = if cfg!(feature = "ph") {
+    "ph-meter"
+} else {
+    "rgb-light"
+};
+/// One for DHCP, and for the time also DNS and UDP.
+const OTHER_SOCKETS: usize = if cfg!(feature = "ph") { 3 } else { 1 };
 
 type Shared = Mutex<RawPriorityLimitedMutex, RefCell<Server<Served>>>;
 type SharedService = Service<'static, RawPriorityLimitedMutex, Served>;
@@ -82,10 +92,12 @@ async fn main(spawner: Spawner) -> ! {
     esp_alloc::heap_allocator!(size: 36 * 1024 + TLS_HEAP);
     esp_rtos::start(TimerGroup::new(p.TIMG0).timer0, p.FROM_CPU_INTR0);
 
-    #[cfg(not(feature = "bench"))]
+    #[cfg(not(any(feature = "bench", feature = "ph")))]
     let device = esp32c6_light::light(p.RMT, p.GPIO8, p.I2C0, p.GPIO6, p.GPIO7);
     #[cfg(feature = "bench")]
     let device = esp32c6_light::bench(p.I2C0, p.GPIO6, p.GPIO7);
+    #[cfg(feature = "ph")]
+    let device = esp32c6_light::ph::meter(p.FLASH, p.I2C0, p.GPIO6, p.GPIO7);
     // Until this is dropped, the random numbers are fit for keys.
     let _entropy = TrngSource::new(p.RNG, p.ADC1);
     let random = |bytes: &mut [u8]| Rng::new().read(bytes);
@@ -121,11 +133,11 @@ async fn main(spawner: Spawner) -> ! {
     }
 
     let mut dhcp = DhcpConfig::default();
-    dhcp.hostname = "rgb-light".try_into().ok();
+    dhcp.hostname = HOSTNAME.try_into().ok();
     let rng = Rng::new();
     let seed = u64::from(rng.random()) << 32 | u64::from(rng.random());
-    // One more for DHCP.
-    static RESOURCES: StaticCell<StackResources<{ CONNECTIONS + 1 }>> = StaticCell::new();
+    static RESOURCES: StaticCell<StackResources<{ CONNECTIONS + OTHER_SOCKETS }>> =
+        StaticCell::new();
     let (stack, runner) = embassy_net::new(
         interface,
         embassy_net::Config::dhcpv4(dhcp),
@@ -171,6 +183,11 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(stay_connected(controller).expect("one task"));
     spawner.spawn(network(runner).expect("one task"));
     spawner.spawn(tell_address(stack).expect("one task"));
+    #[cfg(feature = "ph")]
+    {
+        spawner.spawn(esp32c6_light::ph::keep_records().expect("one task"));
+        spawner.spawn(esp32c6_light::ph::keep_time(stack).expect("one task"));
+    }
     for _ in 0..CONNECTIONS {
         spawner.spawn(serve(stack, service, tls, tls_config).expect("enough tasks"));
     }

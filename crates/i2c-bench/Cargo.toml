@@ -8,23 +8,12 @@ repository.workspace = true
 rust-version.workspace = true
 publish = false
 
-[features]
-default = []
-# Host-side simulated bus with Atlas circuits (std).
-sim = []
-
 [dependencies]
+atlas-ezo = { path = "../atlas-ezo" }
 embedded-hal = "1"
 mcp-device.workspace = true
 
 [dev-dependencies]
+atlas-ezo = { path = "../atlas-ezo", features = ["sim"] }
 serde_json = "1"
 mcp-host = { path = "../mcp-host" }
-
-[[example]]
-name = "bench_stdio"
-required-features = ["sim"]
-
-[[test]]
-name = "bench"
-required-features = ["sim"]

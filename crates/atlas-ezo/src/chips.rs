@@ -1,11 +1,7 @@
-//! Atlas Scientific EZO circuits in I2C mode.
-//!
-//! A command is text. The answer is read later, and starts with a status byte.
-//! Reading too early gives "not ready". The commands and times are those of
-//! Atlas' own library and of measurements on real circuits.
+//! The circuits and their commands.
 //!
 //! `Sleep`, `Factory` and commands that change the address or leave I2C mode
-//! aren't offered. A pH circuit with firmware 2.15 didn't wake from `Sleep` until
+//! aren't here. A pH circuit with firmware 2.15 didn't wake from `Sleep` until
 //! its power was cut.
 
 /// A kind of circuit, at its default address.

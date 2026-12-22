@@ -14,6 +14,14 @@ required-features = ["wifi"]
 [features]
 # The `wifi` program with tools for setting up I2C sensors, instead of the light.
 bench = ["wifi", "dep:i2c-bench"]
+# The `wifi` program as a pH meter, instead of the light.
+ph = [
+    "wifi",
+    "dep:esp-storage",
+    "dep:ph-meter",
+    "embassy-net/dns",
+    "embassy-net/udp",
+]
 wifi = [
     "dep:embassy-executor",
     "dep:embassy-net",
@@ -38,6 +46,7 @@ smart-leds = "0.4"
 embedded-hal = "1"
 nb = "1"
 rgb-light = { path = "../../crates/rgb-light" }
+ph-meter = { path = "../../crates/ph-meter", optional = true }
 i2c-bench = { path = "../../crates/i2c-bench", optional = true }
 mcp-serial = { path = "../../crates/mcp-serial" }
 mcp-device = { path = "../../crates/mcp-device" }
@@ -50,6 +59,8 @@ esp-alloc = { version = "0.11", features = ["esp32c6"], optional = true }
 esp-println = { version = "0.18", features = ["esp32c6"], optional = true }
 # The last version for esp-hal 1.2, which esp-hal-smartled needs.
 esp-radio = { version = "=1.0.0-beta.1", features = ["esp32c6", "unstable", "wifi"], optional = true }
+# The version that esp-bootloader-esp-idf uses.
+esp-storage = { version = "0.10", features = ["esp32c6"], optional = true }
 esp-rtos = { version = "0.4", features = ["embassy", "esp-radio", "esp32c6"], optional = true }
 # Other features than these would need a C compiler for the chip.
 mbedtls-rs = { version = "0.4", optional = true }

@@ -7,6 +7,12 @@
 //!   0x23), pointed at the LED. Without it, results stay `unverified`.
 #![no_std]
 
+#[cfg(all(feature = "bench", feature = "ph"))]
+compile_error!("choose either `bench` or `ph`");
+
+#[cfg(feature = "ph")]
+pub mod ph;
+
 use esp_hal::Blocking;
 use esp_hal::delay::Delay;
 use esp_hal::i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout};

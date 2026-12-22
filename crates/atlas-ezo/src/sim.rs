@@ -11,7 +11,7 @@ use std::vec::Vec;
 
 use embedded_hal::i2c::{ErrorKind, ErrorType, I2c, NoAcknowledgeSource, Operation};
 
-use crate::ezo::{self, Chip, SHORT_MS};
+use crate::{CHIPS, Chip, SHORT_MS};
 
 /// What's wrong with the setup.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -29,6 +29,10 @@ pub enum Fault {
     LooseWire,
     /// Answers get lost, so the circuits never have one.
     Forgetful,
+    /// Calibration is refused.
+    Refuses,
+    /// The pH circuit never has an answer about its slope.
+    NoSlope,
 }
 
 /// One circuit with its probe.
@@ -39,6 +43,7 @@ pub struct SimChip {
     before: f64,
     moved_ms: u64,
     calibrated: Vec<&'static str>,
+    mids: u8,
     answer: Option<(u64, u8, String)>,
 }
 
@@ -52,14 +57,16 @@ pub struct World {
     pub log: Vec<String>,
     chips: Vec<SimChip>,
     transfers: u32,
+    followed: String,
 }
 
-/// The simulated bus.
+/// The simulated bus. A clone is the same bus, for example after a restart.
+#[derive(Clone)]
 pub struct SimBus(Rc<RefCell<World>>);
 
 /// A bus with all four circuits. The probes are in air, or in pH 7 buffer.
 pub fn bus(fault: Fault) -> (Rc<RefCell<World>>, SimBus) {
-    let chips = ezo::CHIPS
+    let chips = CHIPS
         .iter()
         .map(|kind| {
             let truth = match kind.name {
@@ -74,6 +81,7 @@ pub fn bus(fault: Fault) -> (Rc<RefCell<World>>, SimBus) {
                 before: truth,
                 moved_ms: 0,
                 calibrated: vec![],
+                mids: 0,
                 answer: None,
             }
         })
@@ -84,11 +92,35 @@ pub fn bus(fault: Fault) -> (Rc<RefCell<World>>, SimBus) {
         log: vec![],
         chips,
         transfers: 0,
+        followed: String::new(),
     }));
     (world.clone(), SimBus(world))
 }
 
 impl World {
+    /// Move probes as a file says, with lines such as `ph 4.00`, if it has changed.
+    pub fn follow(&mut self, path: &str) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        if text == self.followed {
+            return;
+        }
+        for line in text.lines() {
+            let probe = line.split_once(' ');
+            if let Some((chip, Ok(value))) = probe.map(|(c, v)| (c, v.trim().parse())) {
+                std::eprintln!("[sim] {chip} probe is now in {value}");
+                self.put(chip, value);
+            }
+        }
+        self.followed = text;
+    }
+
+    /// Remove a circuit from the bus.
+    pub fn unplug(&mut self, chip: &str) {
+        self.chips.retain(|c| c.kind.name != chip);
+    }
+
     /// Move a probe to another solution.
     pub fn put(&mut self, chip: &str, truth: f64) {
         let now = self.now_ms;
@@ -153,9 +185,20 @@ impl SimChip {
             }
         });
         let mut wait = SHORT_MS;
+        if fault == Fault::NoSlope && lower == "slope,?" {
+            self.answer = None;
+            return;
+        }
+        if fault == Fault::Refuses && point.is_some() {
+            self.answer = Some((now + u64::from(wait), 2, String::new()));
+            return;
+        }
         let known = ["info", "status", "calibration"].map(|q| self.kind.question(q));
         let own = |q: &str| self.kind.question(q).map(str::to_ascii_lowercase);
-        let answer = if lower == "r" {
+        let compensated = lower
+            .strip_prefix("rt,")
+            .is_some_and(|t| t.parse::<f64>().is_ok());
+        let answer = if lower == "r" || (compensated && self.kind.name == "ph") {
             wait = self.kind.reading_ms;
             Some(self.reading(now, fault))
         } else if let Some(point) = point {
@@ -164,6 +207,7 @@ impl SimChip {
                 name => {
                     wait = self.kind.calibrate_ms;
                     if name == "mid" {
+                        self.mids += 1;
                         self.calibrated.clear();
                     }
                     if !self.calibrated.contains(&name) {
@@ -186,10 +230,15 @@ impl SimChip {
             Some(format!("?Cal,{}", self.calibrated.len()))
         } else if Some(&lower) == own("slope").as_ref() {
             let (acid, base) = self.slopes(fault);
-            Some(match self.calibrated.len() {
-                3 => format!("?Slope,{acid},{base},-28.56"),
-                _ => "?Slope,100.0,100.0,0.00".to_string(),
-            })
+            let has = |point| self.calibrated.contains(&point);
+            let acid = if has("low") { acid } else { 100.0 };
+            let base = if has("high") { base } else { 100.0 };
+            // A little different each time.
+            let offset = match self.mids {
+                0 => 0.0,
+                n => -28.46 - 0.1 * f64::from(n),
+            };
+            Some(format!("?Slope,{acid:.1},{base:.1},{offset:.2}"))
         } else if Some(&lower) == own("temperature").as_ref() {
             Some("?T,25.00".to_string())
         } else if Some(&lower) == own("probe_constant").as_ref() {
