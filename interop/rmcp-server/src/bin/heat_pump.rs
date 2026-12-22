@@ -15,8 +15,7 @@ impl IrSink for SimIr {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let fault = std::env::var("HEATPUMP_SIM_FAULT").unwrap_or_default();
     if !["", "blocked", "driver_error"].contains(&fault.as_str()) {
         return Err(format!("unknown HEATPUMP_SIM_FAULT '{fault}'").into());
@@ -24,5 +23,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let ir = SimIr {
         broken: fault == "driver_error",
     };
-    device_rmcp_server::serve_stdio(move || HeatPump::new(ir)).await
+    device_rmcp_server::serve_stdio(move || HeatPump::new(ir))
 }

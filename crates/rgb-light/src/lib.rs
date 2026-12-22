@@ -534,6 +534,7 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         self.probe = None;
         self.switched_off = None;
         self.shining_lux = None;
+        self.cal = None;
         let _ = self.drive(Rgb::OFF, 0);
         settle();
         let ambient = self.read_lux();

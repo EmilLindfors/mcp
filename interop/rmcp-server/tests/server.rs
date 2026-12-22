@@ -1,11 +1,13 @@
 //! Talks to the SDK server in raw JSON-RPC, so that nothing on the client side
 //! can hide a mistake.
 
+use std::io::{BufRead, Write};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use device_rmcp_server::STATE_URI;
-use heatpump::{Command, HeatPump, IrError, IrSink};
+use heatpump::{HeatPump, IrError, IrSink};
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::validate::ArgValue;
 use mcp_device::{Outcome, Tool};
@@ -106,7 +108,7 @@ fn light() -> RgbLight<SimLed, SimSensor> {
 struct Ir;
 
 impl IrSink for Ir {
-    fn send(&mut self, _: &Command) -> Result<(), IrError> {
+    fn send(&mut self, _: &heatpump::Command) -> Result<(), IrError> {
         Ok(())
     }
 }
@@ -451,6 +453,7 @@ async fn only_a_client_that_shows_forms_is_asked() {
 /// gone.
 struct Fake<F> {
     act: F,
+    log_lines: u32,
     _gone: mpsc::Sender<()>,
 }
 
@@ -459,7 +462,14 @@ fn fake<F: FnMut(i64) -> &'static str + Send + 'static>(
     act: F,
 ) -> (impl FnOnce() -> Fake<F> + Send, mpsc::Receiver<()>) {
     let (_gone, gone) = mpsc::channel();
-    (move || Fake { act, _gone }, gone)
+    (
+        move || Fake {
+            act,
+            log_lines: 0,
+            _gone,
+        },
+        gone,
+    )
 }
 
 impl<F: FnMut(i64) -> &'static str> Device for Fake<F> {
@@ -487,8 +497,10 @@ impl<F: FnMut(i64) -> &'static str> Device for Fake<F> {
         out.write_str(json).unwrap();
         Ok(Outcome::Applied)
     }
-    fn poll(&mut self, _: u64, _: &mut dyn std::fmt::Write) -> Option<&'static str> {
-        None
+    fn poll(&mut self, _: u64, out: &mut dyn std::fmt::Write) -> Option<&'static str> {
+        self.log_lines = self.log_lines.checked_sub(1)?;
+        out.write_str(&"x".repeat(4096)).unwrap();
+        Some("noise")
     }
 }
 
@@ -581,7 +593,7 @@ async fn an_action_that_has_started_is_finished_after_the_client_leaves() {
     let (acted, order) = mpsc::channel();
     let (device, gone) = fake(move |target| {
         acted.send(target).unwrap();
-        std::thread::sleep(Duration::from_millis(5500));
+        std::thread::sleep(Duration::from_secs(6));
         acted.send(-target).unwrap();
         "{}"
     });
@@ -597,35 +609,117 @@ async fn an_action_that_has_started_is_finished_after_the_client_leaves() {
     assert!(is_gone(&gone));
 }
 
+/// A server in a process of its own. Its stdin stays open.
+struct Process {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    output: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Process {
+    fn start(command: &mut Command) -> Self {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self {
+            input: child.stdin.take().unwrap(),
+            output: std::io::BufReader::new(child.stdout.take().unwrap()),
+            child,
+        }
+    }
+
+    /// This test binary again, running only [`a_server_for_other_tests`].
+    fn fake(kind: &str) -> Self {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        let only = [
+            "--exact",
+            "a_server_for_other_tests",
+            "--ignored",
+            "--nocapture",
+        ];
+        Self::start(command.args(only).env("FAKE", kind))
+    }
+
+    fn request(&mut self, message: &Value) -> Value {
+        writeln!(self.input, "{message}").unwrap();
+        loop {
+            let mut line = String::new();
+            assert_ne!(self.output.read_line(&mut line).unwrap(), 0, "a reply");
+            // The test harness writes to stdout as well.
+            if let Some(start) = line.find('{') {
+                return serde_json::from_str(&line[start..]).unwrap();
+            }
+        }
+    }
+
+    fn exit(&mut self) -> std::process::ExitStatus {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < limit {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the server is still running");
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+#[ignore = "started by other tests"]
+fn a_server_for_other_tests() {
+    let crashes = std::env::var("FAKE").as_deref() == Ok("crashes");
+    let (device, _gone) = fake(move |_| {
+        assert!(!crashes, "crashed on purpose");
+        "{}"
+    });
+    device_rmcp_server::serve_stdio(move || {
+        let mut device = device();
+        // More than the pipe and the queue hold.
+        device.log_lines = if crashes { 0 } else { 500 };
+        device
+    })
+    .unwrap();
+}
+
+#[test]
+fn the_process_exits_without_a_device() {
+    let mut server = Process::fake("crashes");
+    assert_lost(&server.request(&heat(20)));
+    assert!(!server.exit().success());
+}
+
 /// The client owns the other end of stderr.
 #[test]
-fn the_device_outlives_its_log() {
-    use std::io::{BufRead, Write};
-    use std::process::{Command, Stdio};
-    let mut server = Command::new(env!("CARGO_BIN_EXE_light"))
-        .env("RGB_SIM_FAULT", "unplugged")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    drop(server.stderr.take());
-    let mut input = server.stdin.take().unwrap();
-    let mut output = std::io::BufReader::new(server.stdout.take().unwrap());
-    let mut request = |message: Value| -> Value {
-        writeln!(input, "{message}").unwrap();
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
-    };
+fn the_device_keeps_going_when_nobody_reads_the_log() {
+    let mut server = Process::fake("noisy");
+    std::thread::sleep(Duration::from_millis(100));
+    for id in 1..4 {
+        let reply = server.request(&heat(id));
+        assert_eq!(reply["result"]["_meta"][EXT]["outcome"], "applied");
+    }
+}
+
+#[test]
+fn the_device_keeps_going_when_the_log_is_closed() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_light"));
+    let mut server = Process::start(command.env("RGB_SIM_FAULT", "unplugged"));
+    drop(server.child.stderr.take());
     let on = json!({"brightness": 80});
-    let reply = request(call("set_light", on, &can_ask(), Value::Null));
+    let reply = server.request(&call("set_light", on, &can_ask(), Value::Null));
     assert_eq!(reply["result"]["_meta"][EXT]["outcome"], "applied");
     // The check that follows logs a mismatch, which fails.
     std::thread::sleep(Duration::from_millis(900));
-    let reply = request(call("read_state", json!({}), &can_ask(), Value::Null));
+    let reply = server.request(&call("read_state", json!({}), &can_ask(), Value::Null));
     let state = &reply["result"]["structuredContent"];
     assert_eq!(state["verification"], "mismatch", "{reply}");
-    drop(input);
-    assert!(server.wait().unwrap().success());
 }

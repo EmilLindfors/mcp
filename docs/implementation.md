@@ -19,8 +19,11 @@ One static tool table drives argument checking, the policy guard and the
 The host adds the metadata.
 
 An MCP session and the physical state have different lifetimes. Leases, sensor
-readings and recent keys live on the device, so disconnecting a client never
-cancels a pending restoration.
+readings and recent keys live on the device. A device behind the serial link
+therefore ends its leases without a client. A device inside a stdio server, such
+as the simulators, stops with that server when the client leaves. **Its leases
+don't end and its effects stop halfway**, so don't connect real hardware this
+way.
 
 ## Protocol versions
 
@@ -48,8 +51,9 @@ that thread, so a lease can then end late.
 - If the thread dies during an action, or the device describes its state in
   invalid JSON, the outcome is `unknown` with reason `delivery_unknown`. Without
   a device, the server exits.
-- When the client leaves, an action that has started is finished. Calls that are
-  still waiting, or were cancelled, do nothing.
+- When the client leaves, a tool call that has started is finished. Calls that
+  are still waiting are started for up to five more seconds, then dropped. A call
+  that is cancelled before it starts does nothing.
 - Events are logged to stderr. Lines are lost if the client doesn't read them.
 
 Its tests send the same requests to both servers and compare the replies. Known
@@ -63,6 +67,8 @@ differences from `mcp-host`:
   `initialize` nor `_meta`. It gives no reply to invalid JSON or a cancelled
   call, and has no `ping` on 2026-07-28.
 - After `initialize`, the SDK accepts `_meta: null`.
+- `resources/read` without a `uri` gives `-32601` instead of `-32602`. Malformed
+  confirmation fields give `-32602`, also on tools that need no confirmation.
 - Clients on older versions also see the extension advertised, and the SDK
   accepts `2024-11-05` too.
 - Closing stdin before the first request is an error.

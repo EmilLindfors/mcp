@@ -374,14 +374,22 @@ fn from_json<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ErrorDat
 }
 
 /// Serve a device over stdin and stdout until stdin closes. See [`serve`].
-pub async fn serve_stdio<D: Device>(
+/// The process should exit when this returns.
+pub fn serve_stdio<D: Device>(
     build: impl FnOnce() -> D + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    serve(build, rmcp::transport::stdio()).await
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(serve(build, rmcp::transport::stdio()));
+    // Dropping the runtime would wait until the client sends or closes, since
+    // reading stdin can't be interrupted.
+    runtime.shutdown_background();
+    result
 }
 
-/// Serve a device until the client closes the connection. An action that has
-/// started then runs to its end.
+/// Serve a device until the client closes the connection. A tool call that has
+/// started then runs to its end, but leases and effects stop with the server.
 ///
 /// The device is built and used on a thread of its own, which also keeps its
 /// timers running, so it doesn't have to be `Send`. Use a single-threaded
@@ -409,18 +417,18 @@ where
     let stop = running.cancellation_token();
     let session = running.waiting();
     tokio::pin!(session);
-    tokio::select! {
+    let device = tokio::select! {
         done = &mut session => {
             done?;
-            ended.wait().await;
-            Ok(())
+            ended.await
         }
-        () = ended.wait() => {
+        device = &mut ended => {
             stop.cancel();
             session.await?;
-            Err("the device stopped".into())
+            device
         }
-    }
+    };
+    device.map_err(|_| "the device stopped".into())
 }
 
 #[cfg(test)]

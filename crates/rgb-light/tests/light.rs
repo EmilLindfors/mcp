@@ -60,6 +60,12 @@ fn a_reading_that_is_no_number_is_no_reading() {
         assert_eq!(l.verification(), Verification::Unverified);
         call(&mut l, "read_state", &[], at(3_000)).unwrap();
         assert!(l.calibrate(&mut || {}).is_none());
+
+        // The old calibration is gone, also when the sensor is back.
+        world.borrow_mut().ambient_lux = 40.0;
+        call(&mut l, "set_light", &[("brightness", Int(90))], at(4_000)).unwrap();
+        run(&mut l, 4_000, 6_000);
+        assert_eq!(l.verification(), Verification::Unverified);
     }
 }
 

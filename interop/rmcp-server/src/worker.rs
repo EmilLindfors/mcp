@@ -34,30 +34,23 @@ pub struct Worker {
     pub info: (&'static str, &'static str),
 }
 
-/// Resolves when the device's thread has ended, also after a panic.
-pub struct Ended(oneshot::Receiver<()>);
-
-impl Ended {
-    pub async fn wait(&mut self) {
-        // Nothing is ever sent. The thread drops its end.
-        let _ = (&mut self.0).await;
-    }
-}
+/// Resolves when the device's thread has ended. It's an error if it panicked.
+pub type Ended = oneshot::Receiver<()>;
 
 impl Worker {
     pub fn start<D: Device>(build: impl FnOnce() -> D + Send + 'static) -> (Self, Ended) {
         let (calls, inbox) = mpsc::channel();
         let (ready, started) = mpsc::channel();
-        let (running, ended) = oneshot::channel::<()>();
+        let (running, ended) = oneshot::channel();
         thread::spawn(move || {
-            let _running = running;
             let device = build();
             // If nobody is waiting, the inbox is closed as well.
             let _ = ready.send((device.tools(), device.info()));
             run(device, &inbox);
+            let _ = running.send(());
         });
         let (tools, info) = started.recv().expect("the device starts");
-        (Self { calls, tools, info }, Ended(ended))
+        (Self { calls, tools, info }, ended)
     }
 
     /// Run a tool. The device's thread sets the time in `meta`. A call that is
@@ -80,7 +73,7 @@ impl Worker {
         };
         // The device is gone, so it certainly didn't act.
         self.calls.send(call).map_err(|_| CallError::Transmit)?;
-        // It died with the call in its hands and may have acted.
+        // It died before it answered. It may have acted on this call.
         answer.await.unwrap_or(Err(CallError::UnknownDelivery))
     }
 }

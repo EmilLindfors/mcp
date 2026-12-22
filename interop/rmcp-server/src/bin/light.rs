@@ -5,8 +5,7 @@
 use rgb_light::RgbLight;
 use rgb_light::sim::{Fault, room};
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let fault = match std::env::var("RGB_SIM_FAULT").as_deref() {
         Err(_) | Ok("") => Fault::None,
         Ok("unplugged") => Fault::Unplugged,
@@ -22,5 +21,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         world.borrow_mut().fault = fault;
         light
     })
-    .await
 }
