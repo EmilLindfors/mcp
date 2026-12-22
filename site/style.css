@@ -51,8 +51,8 @@ button:disabled { opacity: .5; cursor: default; }
 .stories { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .5rem; }
 .stories [aria-pressed=true] { background: var(--text); border-color: var(--text); color: var(--back); }
 
-#scene { background: #0a0b0d; outline: 1px solid var(--line); border-radius: 6px; overflow: hidden; align-self: start; }
-#scene svg { display: none; width: 100%; }
+#scene { background: linear-gradient(#0a0b0d 79.4%, #15171a 0); outline: 1px solid var(--line); border-radius: 6px; overflow: hidden; align-self: start; }
+#scene svg { display: none; width: 100%; overflow: visible; }
 #scene[data-story=lamp] #lamp, #scene[data-story=fish] #meter { display: block; }
 .halo { opacity: var(--light, 0); transition: opacity .25s; }
 .shade { fill: color-mix(in srgb, var(--glow) calc(var(--light, 0) * 100%), #3a3d42); transition: fill .25s; }
@@ -66,9 +66,10 @@ button:disabled { opacity: .5; cursor: default; }
 [data-probe="7"] .probe { transform: translate(259px, 104px); }
 [data-probe="4"] .probe { transform: translate(349px, 104px); }
 
-.talk { display: flex; flex-direction: column; height: 34rem; }
-#chat { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: .7rem; padding: .25rem; }
-#chat > :first-child { margin-top: auto; }
+.talk { display: flex; flex-direction: column; height: 32rem; }
+#chat { flex: 0 1 auto; overflow-y: auto; display: flex; flex-direction: column; gap: .7rem; padding: .25rem; }
+#chat > * { flex: none; }
+.name { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; white-space: nowrap; }
 .person { align-self: end; max-width: 85%; background: var(--lamp); color: #16181b; border-radius: 12px; padding: .5rem .9rem; }
 .time { color: var(--soft); text-align: center; font-size: .9rem; }
 .call { border-left: 3px solid var(--line); padding-left: .8rem; font-size: .9rem; }
@@ -77,11 +78,13 @@ button:disabled { opacity: .5; cursor: default; }
 .call pre { max-height: 18rem; overflow: auto; margin: .5rem 0 0; font-size: .75rem; }
 .approval { border: 2px solid var(--lamp); border-radius: 6px; padding: .6rem .9rem; overflow-wrap: anywhere; }
 summary { cursor: pointer; }
-#choices { display: flex; flex-wrap: wrap; gap: .5rem; padding: .75rem .25rem 0; min-height: 3.6rem; }
+#choices { display: flex; flex-wrap: wrap; gap: .5rem; padding: .75rem .25rem 0; min-height: 3.6rem; flex: none; outline: none; }
 @media (max-width: 46rem) {
-  #demo { grid-template-columns: minmax(0, 1fr); }
-  #scene { width: min(100%, 17rem); justify-self: center; }
-  .talk { height: 30rem; }
+  /* The picture stays in view above the chat. */
+  #demo { display: flex; flex-direction: column; }
+  #scene { position: sticky; top: 0; z-index: 1; align-self: stretch; }
+  #scene svg { width: 10rem; margin: 0 auto; }
+  .talk { height: clamp(20rem, 100svh - 9.5rem, 32rem); }
 }
 @media (max-width: 34rem) {
   dl { grid-template-columns: 1fr; gap: 0; }

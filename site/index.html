@@ -16,6 +16,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M5 2h6l3 7H2z' fill='%23f5a524'/%3E%3Cpath d='M7 9h2v4h2v1H5v-1h2z' fill='%23777'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 <script type="module" src="demo.js"></script>
+<noscript><style>.stories, .talk { display: none !important; }</style></noscript>
 </head>
 <body>
 <header>
@@ -70,13 +71,12 @@ hardware.</p>
   </div>
   <div class="talk">
     <div id="chat" role="log" tabindex="0" aria-label="Chat"></div>
-    <div id="choices" role="group" aria-label="Your answer"></div>
+    <div id="choices" role="group" tabindex="-1" aria-live="polite" aria-label="Your answer"></div>
   </div>
 </section>
-<p class="note">You play the person. The assistant’s lines were written in advance, based on what Claude
-said when it was given the same devices. Its tool calls are real: they go to the actual server and device
-code, compiled to WebAssembly, and what the assistant says depends on the answers. Open a call to see the MCP
-messages. The hardware is simulated, waiting is sped up, and nothing you do leaves your browser.</p>
+<p class="note">You play the person. There’s no AI on this page: what the assistant says, and which tools it
+calls, was written in advance. The calls go to the real server and device code, compiled to WebAssembly, and
+the assistant’s lines depend on the answers. Open a call to see the MCP messages. The hardware is simulated, waiting is sped up, and nothing you do leaves your browser.</p>
 <noscript><p class="note">The demo needs JavaScript. In it, an assistant is asked to turn on a lamp that is
 unplugged. The lamp answers <code>mismatch</code>: expected 140 lux, measured 40. So the assistant asks if it’s
 plugged in, instead of saying that it’s on.</p></noscript>

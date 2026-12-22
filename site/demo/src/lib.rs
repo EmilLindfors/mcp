@@ -58,6 +58,7 @@ impl Demo {
 
     fn meter() -> Self {
         let (world, i2c) = ezo::bus(ezo::Fault::None);
+        world.borrow_mut().put("rtd", 25.0);
         let config = Config {
             unix_time: || Some(UNIX_TIME.get()),
             calibrate_every_days: Some(30),

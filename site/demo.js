@@ -74,50 +74,68 @@ function put(probe) {
 }
 
 // The chat. A new conversation ends the old one at its next step.
-let conversation = 0, mine = 0;
+let conversation = 0;
 
 class Ended extends Error {}
 
 async function pause(ms = THINK_MS) {
-  const started = mine;
+  const started = conversation;
   await sleep(ms);
   if (started !== conversation) throw new Ended();
-  mine = started;
+}
+
+const toEnd = () => { chat.scrollTop = chat.scrollHeight; };
+
+/** Change something, and follow the chat, unless the visitor has scrolled up to read. */
+function follow(change) {
+  const atEnd = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
+  change();
+  if (atEnd) toEnd();
 }
 
 function add(kind, ...content) {
   const item = document.createElement("div");
   item.className = kind;
   item.append(...content);
-  chat.append(item);
-  chat.scrollTop = chat.scrollHeight;
+  follow(() => chat.append(item));
   return item;
 }
 
-const say = async (text) => {
+/** Colour and place show who is speaking. Screen readers get a name. */
+function speak(kind, name, text) {
+  const speaker = document.createElement("span");
+  speaker.className = "name";
+  speaker.textContent = `${name}: `;
+  add(kind, speaker, text);
+}
+
+const person = (text) => speak("person", "You", text);
+
+async function say(text) {
   await pause();
-  add("assistant", text);
-};
+  speak("assistant", "Assistant", text);
+}
 
 /** Let the visitor choose. The options are `[what is said, what it means, what it does]`. */
 async function ask(...options) {
-  const started = mine;
+  const started = conversation;
   const [text, meaning, act] = await new Promise((chosen) => {
-    choices.replaceChildren(...options.map((option) => {
+    const buttons = options.map((option) => {
       const button = document.createElement("button");
       button.type = "button";
       button.textContent = option[0];
       button.onclick = () => chosen(option);
       return button;
-    }));
+    });
+    follow(() => choices.replaceChildren(...buttons));
   });
   if (started !== conversation) throw new Ended();
-  mine = started;
   choices.replaceChildren();
-  // Keep the place of someone who uses the keyboard.
-  chat.focus({ preventScroll: true });
+  // For the keyboard: the next answers come right after this.
+  choices.focus({ preventScroll: true });
   act?.();
-  add("person", text);
+  person(text);
+  toEnd();
   return meaning;
 }
 
@@ -184,7 +202,7 @@ async function light(args) {
 async function lamp() {
   const reading = { brightness: 35, kelvin: 2700 };
   plug(false);
-  await ask(["I’m reading in bed. Turn on the lamp, but not too bright."]);
+  person("I’m reading in bed. Turn on the lamp, but not too bright.");
   let state = await light(reading);
   await say(`I set the lamp to a warm 35%, but I don’t think it’s lit. Its sensor still measures ${lux(state.mismatch_lux)}, and I expected ${lux(state.expected_lux)}. Is it plugged in?`);
   while (state.verification !== "verified") {
@@ -212,24 +230,29 @@ const meter = (state) => {
   return `pH ${state.ph.toFixed(2)}, ${status}${points ? ` at pH ${points.join(" and ")}` : ""}`;
 };
 
-/** Returns whether it was done. */
+/** Returns what the meter showed before. */
 async function calibrate(point, ph) {
   await later(90, "A minute later, the reading is steady.");
   const before = await use("read_state", {}, meter);
-  while (!await use("calibrate", { point, ph }, () => "started")) {
-    await say("OK, I haven’t changed anything. I can’t trust the meter until it’s calibrated, though.");
-    await ask(["All right, go ahead."]);
+  for (;;) {
+    if (await use("calibrate", { point, ph }, () => "started")) {
+      await pause();
+      skip(6);
+      const { result } = (await use("read_state", {}, meter)).last_calibration;
+      if (result === "done") return before.ph;
+      await say(`That didn’t work. The meter says that the calibration is “${result}”.`);
+      await ask(["Try again."]);
+    } else {
+      await say("OK, I haven’t changed anything. I can’t trust the meter until it’s calibrated, though.");
+      await ask(["All right, go ahead."]);
+    }
   }
-  await pause();
-  skip(6);
-  await use("read_state", {}, meter);
-  return before.ph;
 }
 
 async function fish() {
   put("tank");
   skip(90);
-  await ask(["I put a new pH probe in my fish tank. Is the water OK for my guppies?"]);
+  person("I put a new pH probe in my fish tank. Is the water OK for my guppies?");
   const first = await use("read_state", {}, meter);
   await say(`I can’t say yet. The meter shows ${first.ph.toFixed(1)}, which would be fine for guppies. But the new probe has never been calibrated, so the number could be well off. Do you have pH 7 and pH 4 solutions?`);
   const ready = ["Yes. I’ve rinsed the probe and put it in pH 7.", true, () => put(7)];
@@ -249,13 +272,13 @@ async function fish() {
   await ask(["When do I have to calibrate again?"]);
   const { ph } = (await use("read_state", {}, (state) => `due ${state.calibration.ph.due ?? "unknown"}`)).calibration;
   const date = ph.due && new Date(ph.due).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
-  await say(date ? `By ${date}. The meter remembers when it was calibrated, so any assistant can see it, not just this chat.` : "The meter doesn’t know today’s date, so it can’t say.");
+  await say(date ? `This meter is set to 30 days, so by ${date}. It remembers when it was calibrated, so any assistant can see it, not just this chat.` : "The meter doesn’t know today’s date, so it can’t say.");
 }
 
 const stories = { lamp, fish };
 
 async function tell(name) {
-  mine = ++conversation;
+  conversation++;
   place = {};
   chat.replaceChildren();
   choices.replaceChildren();
@@ -271,8 +294,11 @@ async function tell(name) {
     const next = document.createElement("button");
     next.type = "button";
     next.textContent = other === "fish" ? "Now try the pH meter" : "Now try the lamp";
-    next.onclick = () => tell(other);
-    choices.replaceChildren(next);
+    next.onclick = () => {
+      tell(other);
+      choices.focus({ preventScroll: true });
+    };
+    follow(() => choices.replaceChildren(next));
   } catch (error) {
     if (!(error instanceof Ended)) throw error;
   }
