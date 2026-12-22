@@ -146,3 +146,50 @@ fn a_device_name_is_escaped() {
             .contains("'a \"fake\"'")
     );
 }
+
+#[test]
+fn a_control_that_isnt_understood_stops_the_action() {
+    let act = |controls: &str| {
+        let message = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"act","_meta":{{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{{}},"no.lindfors/device":{controls}}}}}}}"#
+        );
+        let mut state = [0; 100];
+        let mut server = server("{}");
+        let reply = server.handle(message.as_bytes(), None, 0, &mut state);
+        let reply: Value = serde_json::from_str(&reply.unwrap().to_string()).unwrap();
+        reply["error"]["code"].as_i64()
+    };
+    assert_eq!(act("{}"), None);
+    assert_eq!(act(r#"{"idempotencyKey":"a"}"#), None);
+    for (controls, code) in [
+        (r#"{"dry_run":true}"#, -32602),
+        (r#"{"dryrun":true}"#, -32602),
+        (r#"{"dryRun":"true"}"#, -32602),
+        (r#"{"dryRun":null}"#, -32602),
+        (r#"{"idempotencyKey":""}"#, -32602),
+        (r#"{"idempotencyKey":1}"#, -32602),
+        (r#"{"dryRun":true,"idempotencyKey":"a"}"#, -32602),
+        ("null", -32602),
+        ("[]", -32602),
+        (r#"{"dryRun":true,"dryRun":false}"#, -32700),
+    ] {
+        assert_eq!(act(controls), Some(code), "{controls}");
+    }
+}
+
+#[test]
+fn a_message_of_another_kind_is_refused() {
+    for (message, code) in [
+        (r#"{"id":1,"method":"ping"}"#, -32600),
+        (r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#, -32600),
+        (r#"{"jsonrpc":2.0,"id":1,"method":"ping"}"#, -32600),
+        (r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#, -32600),
+        (r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#, -32600),
+        (r#"{"jsonrpc":"2.0","id":1}"#, -32600),
+    ] {
+        let mut server = server("{}");
+        let reply = server.handle(message.as_bytes(), None, 0, &mut []);
+        let reply: Value = serde_json::from_str(&reply.unwrap().to_string()).unwrap();
+        assert_eq!(reply["error"]["code"], code, "{message}");
+    }
+}

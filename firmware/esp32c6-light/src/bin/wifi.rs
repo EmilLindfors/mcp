@@ -32,7 +32,7 @@ use esp_radio::wifi::{
 use esp32c6_light::{Light, now_ms};
 use mcp_device::device::Device;
 use mcp_embedded::Server;
-use mcp_embedded::http::{Access, Config};
+use mcp_embedded::http::Config;
 use mcp_embedded::net::Connection;
 use static_cell::StaticCell;
 
@@ -46,8 +46,7 @@ const _: () = assert!(TOKEN.len() >= 16, "MCP_TOKEN needs at least 16 characters
 const PORT: u16 = 80;
 const CONFIG: Config = Config {
     path: "/mcp",
-    access: Access::Token(TOKEN),
-    origins: &[],
+    token: TOKEN,
 };
 /// Clients that are served at the same time.
 const CONNECTIONS: usize = 3;

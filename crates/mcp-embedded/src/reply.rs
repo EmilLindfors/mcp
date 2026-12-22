@@ -106,7 +106,9 @@ impl Fault<'_> {
 
     fn write_message(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Fault::NotJson => f.write_str("Parse error, or a name occurs twice in an object"),
+            Fault::NotJson => f.write_str(
+                "Parse error, a name occurs twice in an object, or the message is too complex",
+            ),
             Fault::InvalidRequest => f.write_str("Invalid request"),
             Fault::NoMethod(name) => write!(f, "Method not found: {}", name.raw()),
             Fault::Metadata(field) => write!(f, "Missing or malformed request field: {field}"),

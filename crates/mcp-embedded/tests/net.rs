@@ -14,7 +14,7 @@ use embassy_net_driver_channel::driver::{HardwareAddress, LinkState};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use mcp_device::device::Device;
 use mcp_embedded::Server;
-use mcp_embedded::http::{Access, Config};
+use mcp_embedded::http::Config;
 use mcp_embedded::net::Connection;
 use rgb_light::RgbLight;
 use rgb_light::sim::{SimLed, SimSensor, room};
@@ -23,8 +23,7 @@ const MTU: usize = 1514;
 const SERVER: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
 const CONFIG: Config = Config {
     path: "/mcp",
-    access: Access::Token("token"),
-    origins: &[],
+    token: "token",
 };
 const TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -34,7 +33,16 @@ fn now_ms() -> u64 {
     Instant::now().as_millis()
 }
 
-async fn cable(mut from: channel::TxRunner<'_, MTU>, mut to: channel::RxRunner<'_, MTU>) -> ! {
+/// Carry packets one way. `first` comes from someone else.
+async fn cable(
+    mut from: channel::TxRunner<'_, MTU>,
+    mut to: channel::RxRunner<'_, MTU>,
+    first: Option<Vec<u8>>,
+) -> ! {
+    if let Some(packet) = first {
+        to.rx_buf().await[..packet.len()].copy_from_slice(&packet);
+        to.rx_done(packet.len());
+    }
     loop {
         let packet = from.tx_buf().await;
         let n = packet.len();
@@ -54,6 +62,14 @@ fn address(last: u8) -> embassy_net::Config {
 
 /// Serve a light with room for one client, and run `test` on the other end.
 fn with_server<F: Future<Output = ()>>(
+    test: impl FnOnce(Stack<'static>, &'static RefCell<Server<Light>>) -> F,
+) {
+    with_server_and(TIMEOUT, None, test);
+}
+
+fn with_server_and<F: Future<Output = ()>>(
+    timeout: Duration,
+    first: Option<Vec<u8>>,
     test: impl FnOnce(Stack<'static>, &'static RefCell<Server<Light>>) -> F,
 ) {
     let (_, led, sensor) = room();
@@ -79,9 +95,12 @@ fn with_server<F: Future<Output = ()>>(
     let mut connection = Connection::<2048, 1024>::new();
     let network = join(
         join(server_net.run(), client_net.run()),
-        join(cable(server_tx, client_rx), cable(client_tx, server_rx)),
+        join(
+            cable(server_tx, client_rx, None),
+            cable(client_tx, server_rx, first),
+        ),
     );
-    let serve = connection.serve(server_stack, 80, TIMEOUT, &CONFIG, server, now_ms);
+    let serve = connection.serve(server_stack, 80, timeout, &CONFIG, server, now_ms);
     let test = with_timeout(Duration::from_secs(20), test(client_stack, server));
     match block_on(select3(network, serve, test)) {
         embassy_futures::select::Either3::Third(result) => result.expect("no deadlock"),
@@ -208,6 +227,68 @@ fn a_silent_client_is_dropped() {
         let (mut rx, mut tx) = ([0; 1500], [0; 1500]);
         let mut socket = connect(stack, &mut rx, &mut tx).await;
         write_all(&mut socket, request("token", "tools/list", "").as_bytes()).await;
+        body(&read_all(&mut socket).await);
+    });
+}
+
+/// The first packet of a TCP connection, from a machine that says no more.
+fn syn() -> Vec<u8> {
+    fn checksum(parts: &[&[u8]]) -> [u8; 2] {
+        let words = parts.concat();
+        let mut sum: u32 = words
+            .chunks(2)
+            .map(|word| u32::from(u16::from_be_bytes([word[0], word[1]])))
+            .sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        (!(sum as u16)).to_be_bytes()
+    }
+    let (from, to) = ([10, 0, 0, 9], SERVER.octets());
+    let mut tcp = [
+        156, 9, 0, 80, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 2, 4, 0, 0, 0, 0, 0,
+    ];
+    let sum = checksum(&[&from, &to, &[0, 6, 0, 20], &tcp]);
+    tcp[16..18].copy_from_slice(&sum);
+    let mut ip = [0x45, 0, 0, 40, 0, 1, 0, 0, 64, 6, 0, 0];
+    let sum = checksum(&[&ip, &from, &to]);
+    ip[10..].copy_from_slice(&sum);
+    let ethernet = [2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9, 8, 0];
+    [&ethernet[..], &ip, &from, &to, &tcp].concat()
+}
+
+#[test]
+fn an_unfinished_connection_is_dropped() {
+    with_server_and(TIMEOUT, Some(syn()), async |stack, _| {
+        Timer::after_millis(50).await;
+        let started = Instant::now();
+        let (mut rx, mut tx) = ([0; 1500], [0; 1500]);
+        let mut socket = connect(stack, &mut rx, &mut tx).await;
+        write_all(&mut socket, request("token", "tools/list", "").as_bytes()).await;
+        body(&read_all(&mut socket).await);
+        let waited = started.elapsed();
+        assert!(waited > TIMEOUT / 2, "it wasn't in the way");
+        assert!(waited < TIMEOUT * 4, "{waited:?}");
+    });
+}
+
+#[test]
+fn a_client_without_the_token_has_less_time() {
+    with_server_and(Duration::from_secs(60), None, async |stack, _| {
+        let (mut rx, mut tx) = ([0; 1500], [0; 1500]);
+        let mut silent = connect(stack, &mut rx, &mut tx).await;
+        write_all(&mut silent, b"POST /mcp HTTP/1.1\r\n").await;
+        let started = Instant::now();
+        let (mut rx, mut tx) = ([0; 1500], [0; 1500]);
+        let mut socket = connect(stack, &mut rx, &mut tx).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // With the token, a request may take longer to arrive.
+        let request = request("token", "tools/list", "");
+        let (start, rest) = request.split_at(request.len() - 1);
+        write_all(&mut socket, start.as_bytes()).await;
+        Timer::after_secs(4).await;
+        write_all(&mut socket, rest.as_bytes()).await;
         body(&read_all(&mut socket).await);
     });
 }

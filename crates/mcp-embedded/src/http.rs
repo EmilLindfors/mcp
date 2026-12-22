@@ -4,10 +4,12 @@
 //! [`Receiver::received`] until it returns [`Progress::Ready`] or
 //! [`Progress::Refused`]. Then send [`answer`] or [`refuse`] and close the
 //! connection. Each connection carries one request, which keeps this small.
-//! The caller should also close a connection that takes too long.
+//! The caller should also close a connection that takes too long, and after
+//! [`TOKEN_WITHIN_MS`] if [`Receiver::accepted`] is still false.
 //!
 //! Replies are always one JSON object, never an event stream. There are no
-//! sessions, and `GET` and `DELETE` get a 405.
+//! sessions, and `GET` and `DELETE` get a 405. Requests from web pages, which
+//! have an `Origin`, are refused.
 
 use core::fmt::{self, Display, Formatter};
 
@@ -16,35 +18,19 @@ use mcp_device::device::Device;
 use crate::json::Text;
 use crate::{Headers, Reply, Server};
 
-/// Who may send requests, and where to.
-#[derive(Debug, Clone, Copy)]
+/// Longest wait for a client to show that it has the token. Anyone can open a
+/// connection, so don't keep one for long.
+pub const TOKEN_WITHIN_MS: u64 = 3000;
+
+/// Where to send requests, and what they need.
+#[derive(Clone, Copy)]
 pub struct Config<'a> {
     /// The path of the endpoint, such as `/mcp`.
     pub path: &'a str,
-    /// Who may use it.
-    pub access: Access<'a>,
-    /// Web pages that may use it, such as `https://example.com`. A request
-    /// with any other `Origin` is refused. Programs don't send one.
-    pub origins: &'a [&'a str],
-}
-
-/// Who may use the server.
-#[derive(Clone, Copy)]
-pub enum Access<'a> {
-    /// Clients that send `Authorization: Bearer <token>`. Without TLS, anyone
-    /// who can listen to the network can read the token.
-    Token(&'a str),
-    /// Everyone who can reach it.
-    Everyone,
-}
-
-impl fmt::Debug for Access<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Access::Token(_) => "Token(..)",
-            Access::Everyone => "Everyone",
-        })
-    }
+    /// Clients send `Authorization: Bearer <token>`. If it's empty, every
+    /// request is refused. Without TLS, anyone who can listen to the network
+    /// can read it.
+    pub token: &'a str,
 }
 
 /// How far a request has come.
@@ -86,6 +72,11 @@ impl<const N: usize> Receiver<N> {
     pub fn clear(&mut self) {
         self.len = 0;
         self.body = None;
+    }
+
+    /// Whether the headers have arrived, with the right token.
+    pub fn accepted(&self) -> bool {
+        self.body.is_some()
     }
 
     /// Where to put the bytes that arrive next. Never empty while
@@ -140,8 +131,8 @@ pub fn answer<'a, D: Device, const N: usize>(
     let Some((start, end)) = request.body.filter(|&(_, end)| end <= request.len) else {
         return refuse(400);
     };
-    let headers = match Head::parse(&request.buf[..start]).and_then(|head| head.mcp()) {
-        Ok(headers) => headers,
+    let headers = match Head::parse(&request.buf[..start]) {
+        Ok(head) => head.mcp(),
         Err(status) => return refuse(status),
     };
     let reply = server.handle(&request.buf[start..end], Some(headers), now_ms, state);
@@ -183,7 +174,6 @@ impl Display for Response<'_> {
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
-            408 => "Request Timeout",
             411 => "Length Required",
             413 => "Content Too Large",
             415 => "Unsupported Media Type",
@@ -266,21 +256,17 @@ impl<'a> Head<'a> {
 
     /// Whether to read the body, and its length.
     fn check(self, config: &Config<'_>) -> Result<usize, u16> {
-        if let Some(origin) = self.get("Origin")? {
-            if !config.origins.contains(&origin) {
-                return Err(403);
-            }
+        if self.get("Origin")?.is_some() {
+            return Err(403);
         }
-        if let Access::Token(token) = config.access {
-            let sent = self.get("Authorization")?.and_then(|value| {
-                let (scheme, sent) = value.split_once(' ')?;
-                scheme
-                    .eq_ignore_ascii_case("Bearer")
-                    .then(|| sent.trim_matches(' '))
-            });
-            if !sent.is_some_and(|sent| same_secret(sent.as_bytes(), token.as_bytes())) {
-                return Err(401);
-            }
+        let sent = self.get("Authorization")?.and_then(|value| {
+            let (scheme, sent) = value.split_once(' ')?;
+            scheme
+                .eq_ignore_ascii_case("Bearer")
+                .then(|| sent.trim_matches(' '))
+        });
+        if !sent.is_some_and(|sent| same_secret(sent.as_bytes(), config.token.as_bytes())) {
+            return Err(401);
         }
         if self.path != config.path {
             return Err(404);
@@ -304,12 +290,24 @@ impl<'a> Head<'a> {
         length.parse().map_err(|_| 413)
     }
 
-    fn mcp(self) -> Result<Headers<'a>, u16> {
-        Ok(Headers {
-            version: self.get("MCP-Protocol-Version")?,
-            method: self.get("Mcp-Method")?,
-            name: self.get("Mcp-Name")?,
-        })
+    fn mcp(self) -> Headers<'a> {
+        let mut malformed = false;
+        let mut get = |name| {
+            let value = self.get(name);
+            malformed |= value.is_err() || value.is_ok_and(|v| v.is_some_and(|v| !v.is_ascii()));
+            value.ok().flatten()
+        };
+        let (version, method, name) = (
+            get("MCP-Protocol-Version"),
+            get("Mcp-Method"),
+            get("Mcp-Name"),
+        );
+        Headers {
+            version,
+            method,
+            name,
+            malformed,
+        }
     }
 }
 

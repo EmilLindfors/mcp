@@ -36,16 +36,18 @@ device's state.
 
 - Each HTTP connection carries one request. Replies are never event streams, and
   there are no sessions.
-- A web page is refused by its `Origin`, unless it's on the list.
+- Requests from web pages, which have an `Origin`, are refused.
 - The device is polled while a slow client receives its reply. A client has 10
-  seconds in all.
+  seconds in all, but only 3 to show that it has the token.
+- The ESP32 serves three clients at a time and refuses others. So anyone on the
+  network, also without the token, can keep others out by connecting again and
+  again. The light itself goes on.
 - The token travels unencrypted, except for what the WiFi network does.
 
 ## Protocol versions
 
 The server supports 2026-07-28 and, through `initialize`, 2025-11-25,
-2025-06-18 and 2025-03-26. All reach
-the same device call and the same guard. Differences for older clients:
+2025-06-18 and 2025-03-26. All reach the same device call and the same guard. Differences for older clients:
 
 - The extension isn't advertised, but tool and result metadata are still sent.
 - Hazardous tools are refused, because the server doesn't send requests to the
@@ -98,7 +100,7 @@ differences from `mcp-host`:
 | Key and argument comparison | 64-bit FNV-1a hashes |
 | Outstanding confirmations | The last 4 (32 on the official SDK), valid for 5 minutes. Lost on restart |
 | Request over HTTP, with its headers | 4 KB on the ESP32, 8 KB on a computer |
-| Depth of a JSON message | 32 |
+| JSON message | 32 levels deep, 128 object members in all |
 | Retry after a failed write or restoration | Every 5 seconds |
 
 A confirmation is kept on the server under a random ID. It approves one call

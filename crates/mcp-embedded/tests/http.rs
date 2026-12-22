@@ -1,7 +1,7 @@
 //! Requests as they arrive on a socket, for a simulated light.
 
 use mcp_device::device::Device;
-use mcp_embedded::http::{Access, Config, Progress, Receiver, answer, refuse};
+use mcp_embedded::http::{Config, Progress, Receiver, answer, refuse};
 use mcp_embedded::{Server, fill, length};
 use rgb_light::RgbLight;
 use rgb_light::sim::{Room, SimLed, SimSensor, room};
@@ -10,8 +10,7 @@ use serde_json::{Value, json};
 const TOKEN: &str = "correct horse battery staple";
 const CONFIG: Config = Config {
     path: "/mcp",
-    access: Access::Token(TOKEN),
-    origins: &["https://good.example"],
+    token: TOKEN,
 };
 
 type Light = Server<RgbLight<SimLed, SimSensor>>;
@@ -118,7 +117,7 @@ fn a_refused_request_does_nothing() {
         ("Host:", "Origin: null\r\nHost:", 403),
         (
             "Host:",
-            "origin: https://good.example\r\nOrigin: https://evil.example\r\nHost:",
+            "origin: https://a.example\r\nOrigin: https://b.example\r\nHost:",
             400,
         ),
         ("POST", "GET", 405),
@@ -166,7 +165,7 @@ fn a_refused_request_does_nothing() {
 }
 
 #[test]
-fn header_names_are_case_insensitive_and_known_web_pages_are_welcome() {
+fn header_names_are_case_insensitive() {
     let (_, mut server) = light();
     let request = post(&[
         ("MCP-Protocol-Version:", "mcp-protocol-version:"),
@@ -176,7 +175,6 @@ fn header_names_are_case_insensitive_and_known_web_pages_are_welcome() {
             "application/json\r\nAcc",
             "Application/JSON; charset=utf-8\r\nAcc",
         ),
-        ("Host:", "Origin: https://good.example\r\nHost:"),
     ]);
     assert_eq!(send(&mut server, &request, 4096).0, 200);
 }
@@ -191,6 +189,8 @@ fn a_name_can_be_encoded() {
         ("=?base64?c2V0X2xp*2h0?=", 400),
         ("=?BASE64?c2V0X2xpZ2h0?=", 400),
         ("=?base64??=", 400),
+        // One character too many.
+        ("=?base64?c2V0X2xpZ2h0cw==?=", 400),
     ] {
         let (_, mut server) = light();
         let request = post(&[("set_light", header)]);
@@ -312,4 +312,30 @@ fn a_reply_can_be_sent_in_small_pieces() {
         }
         assert_eq!(sent, whole.as_bytes(), "{size}");
     }
+}
+
+/// An empty reply would make a client think that the server is older.
+#[test]
+fn a_malformed_mcp_header_is_explained() {
+    for (from, to) in [
+        ("Mcp-Name:", "mcp-name: set_light\r\nMcp-Name:"),
+        ("Mcp-Method:", "Mcp-Method: tools/call\r\nMcp-Method:"),
+        (
+            "MCP-Protocol-Version:",
+            "Mcp-Protocol-Version: 2026-07-28\r\nMCP-Protocol-Version:",
+        ),
+        ("Name: set_light", "Name: set_l\u{ef}ght"),
+    ] {
+        let (_, mut server) = light();
+        let (status, body) = send(&mut server, &post(&[(from, to)]), 4096);
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (400, &json!(-32020)),
+            "{to}"
+        );
+    }
+    // Also if the message has the same characters.
+    let (_, mut server) = light();
+    let request = with_body(&on().replace("set_light", "é"), &[("set_light", "é")]);
+    assert_eq!(send(&mut server, &request, 4096).1["error"]["code"], -32020);
 }

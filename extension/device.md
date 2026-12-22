@@ -389,15 +389,16 @@ and units.
 ## Reference implementation
 
 This repository has two devices: a light with a sensor, and a heat pump that can
-never confirm anything. Both run as simulators over stdio, behind two servers
-for 2026-07-28. See [the implementation notes](../docs/implementation.md).
+never confirm anything. Both run as simulators, behind two servers for
+2026-07-28. See [the implementation notes](../docs/implementation.md).
 
 - `interop/rmcp-server` is built on `rmcp`, the official Rust SDK, without
   changing the SDK. The SDK's parser keeps the last of two equal names in a JSON
   object, so this server can't refuse a `dryRun` that is sent twice with
   different values.
-- `crates/mcp-host` is written by hand. Tests compare its replies with those of
-  the SDK server.
+- `crates/mcp-embedded` is small enough for a microcontroller, and needs neither
+  an SDK nor a heap. `crates/mcp-host` runs it on a computer, over stdio or HTTP.
+  Tests compare its replies with those of the SDK server.
 - `crates/mcp-host/tests/extension_schema.rs` validates the examples and what
   both devices send against the schema.
 - `interop/rmcp` does the same from a client built with `rmcp`, and can run

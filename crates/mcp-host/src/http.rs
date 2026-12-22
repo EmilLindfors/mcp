@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use mcp_device::device::Device;
-use mcp_embedded::http::{Config, Progress, Receiver, answer, refuse};
+use mcp_embedded::http::{Config, Progress, Receiver, TOKEN_WITHIN_MS, answer, refuse};
 
 use crate::{Host, STATE};
 
@@ -56,7 +56,7 @@ pub fn serve_http<D: Device>(
             }
         }
         connections.retain_mut(|connection| {
-            connection.since.elapsed() < TIMEOUT
+            connection.since.elapsed() < connection.limit()
                 && match connection.advance(&mut host, config, now) {
                     Ok(open) => open,
                     Err(e) => e.kind() == ErrorKind::WouldBlock,
@@ -67,6 +67,14 @@ pub fn serve_http<D: Device>(
 }
 
 impl Connection {
+    fn limit(&self) -> Duration {
+        if self.request.accepted() {
+            TIMEOUT
+        } else {
+            Duration::from_millis(TOKEN_WITHIN_MS)
+        }
+    }
+
     /// Read or write what is possible now. Returns whether there is more to do.
     fn advance<D: Device>(
         &mut self,
@@ -98,7 +106,6 @@ impl Connection {
         }
         // Closing with unread data would reset the connection, and the client
         // could lose the response. So wait until it closes its side.
-        while self.stream.read(&mut [0; 1024])? > 0 {}
-        Ok(false)
+        Ok(self.stream.read(&mut [0; 8192])? > 0)
     }
 }

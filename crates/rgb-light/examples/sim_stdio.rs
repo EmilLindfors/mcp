@@ -17,7 +17,7 @@
 //!
 //! Device events (verification, lease expiry, external changes) go to stderr.
 
-use mcp_host::{Access, Config, Host, serve_http, serve_stdio};
+use mcp_host::{Config, Host, serve_http, serve_stdio};
 use rgb_light::RgbLight;
 use rgb_light::sim::{Fault, room};
 
@@ -76,8 +76,7 @@ fn main() {
     println!("http://{address}/mcp");
     let config = Config {
         path: "/mcp",
-        access: Access::Token(&token),
-        origins: &[],
+        token: &token,
     };
     serve_http(host, &listener, &config, tick).expect("a working listener");
 }

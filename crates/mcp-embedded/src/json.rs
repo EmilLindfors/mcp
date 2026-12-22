@@ -9,7 +9,11 @@ use mcp_device::ArgValue;
 /// Deepest nesting accepted. Bounds the stack that [`Json::parse`] uses.
 pub const MAX_DEPTH: usize = 32;
 
-/// The text isn't JSON, is nested deeper than [`MAX_DEPTH`], or has an object
+/// Most members accepted, in all objects together. Bounds the time to compare
+/// their names, during which a device does nothing else.
+pub const MAX_MEMBERS: usize = 128;
+
+/// The text isn't JSON, exceeds [`MAX_DEPTH`] or [`MAX_MEMBERS`], or has an object
 /// with two members of the same name. The last one could hide a contradiction,
 /// such as `dryRun` given as both `true` and `false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +26,7 @@ pub struct Json<'a>(&'a str);
 impl<'a> Json<'a> {
     /// Check `text` and return the value in it.
     pub fn parse(text: &'a str) -> Result<Self, Invalid> {
-        let mut scan = Scan { text, pos: 0 };
+        let mut scan = Scan::new(text, 0);
         scan.space();
         let start = scan.pos;
         scan.value(0, true)?;
@@ -79,7 +83,7 @@ impl<'a> Json<'a> {
     /// The members of an object, in order. Empty for any other value.
     pub fn members(self) -> Members<'a> {
         let pos = if self.is_object() { 1 } else { self.0.len() };
-        Members(Scan { text: self.0, pos })
+        Members(Scan::new(self.0, pos))
     }
 
     /// A member of an object.
@@ -169,9 +173,19 @@ impl<'a> Iterator for Members<'a> {
 struct Scan<'a> {
     text: &'a str,
     pos: usize,
+    /// Members whose names have been compared.
+    members: usize,
 }
 
-impl Scan<'_> {
+impl<'a> Scan<'a> {
+    fn new(text: &'a str, pos: usize) -> Self {
+        Self {
+            text,
+            pos,
+            members: 0,
+        }
+    }
+
     fn peek(&self) -> Option<u8> {
         self.text.as_bytes().get(self.pos).copied()
     }
@@ -235,6 +249,10 @@ impl Scan<'_> {
             let start = self.pos;
             self.string()?;
             let name = Text(&self.text[start + 1..self.pos - 1]);
+            self.members += usize::from(unique);
+            if self.members > MAX_MEMBERS {
+                return Err(Invalid);
+            }
             if unique
                 && first
                     .clone()

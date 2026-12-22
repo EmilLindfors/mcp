@@ -1,7 +1,7 @@
 //! Compares the reader with `serde_json` on random and damaged input.
 
 use mcp_device::ArgValue;
-use mcp_embedded::json::{Json, MAX_DEPTH};
+use mcp_embedded::json::{Json, MAX_DEPTH, MAX_MEMBERS};
 use serde_json::Value;
 
 struct Random(u64);
@@ -142,7 +142,11 @@ fn it_reads_the_same_as_serde_json() {
             (Err(_), Err(_)) => invalid += 1,
             (Err(_), Ok(theirs)) => {
                 // Members were lost, so some name was there twice.
-                assert!(members(&theirs) < colons(&text), "refused {text}");
+                let written = colons(&text);
+                assert!(
+                    members(&theirs) < written || written > MAX_MEMBERS,
+                    "refused {text}"
+                );
                 repeated += 1;
             }
             // Valid, but too large for `serde_json`. The device refuses it.
@@ -200,4 +204,18 @@ fn nesting_is_limited() {
     assert!(Json::parse(&nested(MAX_DEPTH + 1)).is_ok());
     assert!(Json::parse(&nested(MAX_DEPTH + 2)).is_err());
     assert!(Json::parse(&"[".repeat(100_000)).is_err());
+}
+
+#[test]
+fn the_number_of_members_is_limited() {
+    let object = |from: usize, n: usize| {
+        let members: Vec<_> = (from..from + n).map(|i| format!("\"{i}\":0")).collect();
+        format!("{{{}}}", members.join(","))
+    };
+    assert!(Json::parse(&object(0, MAX_MEMBERS)).is_ok());
+    assert!(Json::parse(&object(0, MAX_MEMBERS + 1)).is_err());
+    // Spread over several objects, they take as long.
+    let two = |n| format!("[{},{}]", object(0, 100), object(0, n));
+    assert!(Json::parse(&two(MAX_MEMBERS - 100)).is_ok());
+    assert!(Json::parse(&two(MAX_MEMBERS - 99)).is_err());
 }

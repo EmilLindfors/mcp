@@ -43,6 +43,8 @@ pub struct Headers<'a> {
     pub method: Option<&'a str>,
     /// `Mcp-Name`
     pub name: Option<&'a str>,
+    /// One of them occurs twice or has characters that aren't allowed.
+    pub malformed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -394,6 +396,9 @@ impl<'a> Request<'a> {
         let Some(headers) = self.headers else {
             return Ok(());
         };
+        if headers.malformed {
+            return Err(Fault::Header("An MCP header is malformed"));
+        }
         let version = self
             .param("_meta")
             .and_then(|meta| meta.get(VERSION))
