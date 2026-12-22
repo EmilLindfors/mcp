@@ -98,7 +98,7 @@ impl<const REQUEST: usize, const STATE: usize> Connection<REQUEST, STATE> {
     /// Serve one client after another over TLS. `tls_config` has the
     /// certificate and its key.
     ///
-    /// Each client needs about 50 KB of heap. If there isn't enough, it's
+    /// Each client needs up to 56 KB of heap. If there isn't enough, it's
     /// disconnected.
     #[cfg(feature = "tls")]
     pub async fn serve_tls<M: RawMutex, D: Device>(

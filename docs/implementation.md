@@ -37,12 +37,33 @@ device's state.
 - Each HTTP connection carries one request. Replies are never event streams, and
   there are no sessions.
 - Requests from web pages, which have an `Origin`, are refused.
-- The device is polled while a slow client receives its reply. A client has 10
-  seconds in all, but only 3 to show that it has the token.
+- The device is polled while a slow client receives its reply. After connecting,
+  a client has 10 seconds in all, but only 5 to set up TLS and show that it has
+  the token.
 - The ESP32 serves three clients at a time and refuses others. So anyone on the
   network, also without the token, can keep others out by connecting again and
   again. The light itself goes on.
-- The token travels unencrypted, except for what the WiFi network does.
+
+### TLS
+
+The `tls` feature of `mcp-embedded` adds TLS 1.3 with
+[`mbedtls-rs`](https://github.com/esp-rs/mbedtls-rs), a wrapper around the C
+library Mbed TLS. The rest of the crate still has no heap and no `unsafe`.
+
+- **Trust:** the certificate is made by
+  [`make-cert.sh`](../firmware/esp32c6-light/make-cert.sh) and built into the
+  firmware. Clients must be told to trust it. It can't sign others, so a key read
+  from a stolen board can only imitate that board.
+- **Memory:** each connection needs up to 56 KB of heap, mostly for two buffers of
+  16 KB. That was measured on a 64-bit computer, and a 32-bit chip should need less.
+- **Time:** every request sets up a new connection, because each carries one
+  request. The chip has accelerators for AES, SHA and P-256, but clients usually
+  choose X25519, which it has to calculate in software. How long that takes hasn't
+  been measured on a chip.
+- **The device goes on meanwhile:** the firmware polls it from an interrupt, and
+  the server is locked only while a request is handled.
+- **Building it for a computer**, as the tests do, needs `clang`, `cmake` and
+  `ninja`. For the ESP32-C6, `mbedtls-rs` includes a compiled library.
 
 ## Protocol versions
 
@@ -166,6 +187,10 @@ python3 interop/device_stdio.py
 cargo run --manifest-path interop/rmcp/Cargo.toml
 ```
 
+`cargo test --workspace` runs the tests, except those for the server on
+`embassy-net`. These need `--all-features`, and that needs the tools for
+[TLS](#tls) and `openssl`.
+
 The harness can also test the server on the official SDK:
 
 ```sh
@@ -183,7 +208,8 @@ output schema and the extension's schema.
 ## Next steps
 
 1. Run the light on an ESP32 with a BH1750 or photoresistor, over WiFi and USB.
-2. Encrypt the connection to the chip, or show that a proxy is enough.
+2. Measure how long TLS takes on the chip. If it's too slow, let a connection
+   carry several requests.
 3. Discuss the extension with an MCP working or interest group. Tool
    Annotations and Triggers & Events are closest. Every official extension
    needs such a group.

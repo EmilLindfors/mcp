@@ -22,8 +22,8 @@ the current snapshot. Check its source, age and verification status before
 retrying an uncertain action.
 
 The serial binding assumes a trusted point-to-point connection. Over HTTP every
-request needs a token, but nothing is encrypted, so use it on a network that you
-trust. The client showing confirmation prompts must also be trusted. The
+request needs a token. The ESP32 encrypts the connection with TLS. The simulated
+light doesn't, so use that only on your own computer. The client showing confirmation prompts must also be trusted. The
 experimental stack has no shared-bus authentication or durable deduplication
 across resets.
 
@@ -62,7 +62,7 @@ cargo build -p rgb-light --features sim --example sim_stdio
 claude mcp add rgb-light -- "$PWD/target/debug/examples/sim_stdio"
 ```
 
-Or over HTTP, as the ESP32 does on WiFi:
+Or over HTTP, as the ESP32 does on WiFi, but without TLS:
 
 ```sh
 RGB_SIM_HTTP=127.0.0.1:8080 RGB_SIM_TOKEN=choose-a-secret target/debug/examples/sim_stdio

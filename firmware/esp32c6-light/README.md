@@ -8,14 +8,15 @@ programs:
   the MCP server.
 
 ```
-Claude ──MCP (HTTP over WiFi)──────────────────────── ESP32-C6 ── WS2812 LED
+Claude ──MCP (HTTPS over WiFi)─────────────────────── ESP32-C6 ── WS2812 LED
 Claude ──MCP (stdio)── mcp-gateway ──USB: DCP frames──────┘ └──── BH1750 (I2C)
 ```
 
 Status: builds against esp-hal 1.2.3, but **not yet run on hardware**. The
 protocol, policy and verification logic are tested on the host with the same
-crates and a simulated LED and sensor. So is the HTTP server, on two simulated
-network stacks. The WiFi connection itself is untested.
+crates and a simulated LED and sensor. So is the HTTPS server, on two simulated
+network stacks. The WiFi connection itself is untested, and so is TLS with the
+chip's accelerators.
 
 ## Hardware
 
@@ -40,14 +41,30 @@ cargo install espflash --locked        # espflash 4.x
 cd firmware/esp32c6-light
 ```
 
-For WiFi, choose a token of at least 16 characters. Clients need it for every
-request. The chip supports 2.4 GHz networks only.
+For WiFi you also need a token and a certificate. The chip supports 2.4 GHz
+networks only.
 
-```sh
-openssl rand -hex 16                   # prints a token you can use
-WIFI_SSID=... WIFI_PASSWORD=... MCP_TOKEN=... \
-  cargo run --release --features wifi --bin wifi
-```
+1. Reserve an IP address for the board in your router, or find out which name the
+   router gives it. The board asks for the name `rgb-light`.
+2. Make a certificate for that address, that name, or both. It's valid only for
+   what you list. You need `openssl`.
+
+   ```sh
+   ./make-cert.sh "$HOME/rgb-light" 192.168.1.50 rgb-light
+   ```
+
+3. Choose a token of at least 16 characters. Clients need it for every request.
+   Then build and flash:
+
+   ```sh
+   openssl rand -hex 16                # prints a token you can use
+   WIFI_SSID=... WIFI_PASSWORD=... MCP_TOKEN=... TLS_DIR="$HOME/rgb-light" \
+     cargo run --release --features wifi --bin wifi
+   ```
+
+If you don't know the board's address yet, flash it with any certificate first.
+`espflash monitor` shows the address. Then make a new certificate in another
+directory and flash again.
 
 For USB:
 
@@ -61,17 +78,26 @@ On boot the LED flashes white briefly while it calibrates the sensor
 ## Connect to Claude Code
 
 Over WiFi, `espflash monitor` shows the address when the chip has joined the
-network. Your router may also list it as `rgb-light`.
+network. Use an address or name that the certificate is valid for:
 
 ```sh
-claude mcp add --transport http esp32-light http://<address>/mcp \
+claude mcp add --transport http esp32-light https://192.168.1.50/mcp \
   --header "Authorization: Bearer <token>"
+NODE_EXTRA_CA_CERTS="$HOME/rgb-light/cert.pem" claude
 ```
 
-**Use this at home only, and never open a port to it from the internet.**
-Requests aren't encrypted beyond what the WiFi network does, so anyone who can
-listen on the network can read the token. The network's password and the token
-are also stored readably in the chip's flash memory.
+Claude Code has to be started with `NODE_EXTRA_CA_CERTS` every time, so you may
+want to set it in your shell's startup file. Other clients have their own way to
+trust a certificate, such as `curl --cacert`.
+
+TLS hides the token and the requests from others on the network, and the
+certificate shows that it's your board. But:
+
+- **The WiFi password, the token and the certificate's key are stored readably** in
+  the chip's flash memory and in the firmware file. Whoever gets hold of
+  either can read them.
+- **Don't open a port to it from the internet.** Anyone who can reach the board can
+  keep others out by connecting again and again.
 
 Over USB:
 
@@ -88,6 +114,11 @@ to run if the firmware was built from a different tool description.
 
 ## Things to check on first run
 
+- **No WiFi?** The program sends at 15 dBm. Some routers may need more, and some
+  boards fail to log in with more than about 16 dBm. Change `set_max_tx_power` in
+  `src/bin/wifi.rs`.
+- **The client doesn't trust the certificate?** Check that the address in its URL is
+  one that you gave to `make-cert.sh`.
 - **Colours swapped?** Change `color_order::Rgb` to `color_order::Grb` in
   `src/lib.rs`.
 - **Board resets when the gateway starts?** Some hosts toggle DTR/RTS on
@@ -108,10 +139,17 @@ to run if the firmware was built from a different tool description.
 
 ## Memory over WiFi
 
-The `wifi` program takes 0.7 MB of flash, of which the USB program's 80 KB is
-the light and the chip's basics. Of 512 KB RAM, it reserves about 220 KB: 100 KB
-of heap for the WiFi driver, 23 KB for three connections, and the rest for the
-driver's code and the network stack. MCP itself uses no heap.
+The `wifi` program takes 1.1 MB of flash. Of 512 KB RAM, it reserves about
+400 KB, and the rest is for the stack:
+
+| Use | RAM |
+|---|---:|
+| Heap for TLS, 56 KB for each of three connections | 168 KB |
+| Heap for the WiFi driver | 100 KB |
+| Buffers for three connections | 28 KB |
+| Code that runs from RAM, the driver's data and the network stack | about 100 KB |
+
+MCP itself uses no heap.
 
 ## Link memory budget over USB
 

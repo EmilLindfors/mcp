@@ -1,40 +1,50 @@
 //! ESP32-C6 RGB light that serves MCP over WiFi by itself, at
-//! `http://<address>/mcp`. No computer is needed. It prints its address on the
+//! `https://<address>/mcp`. No computer is needed. It prints its address on the
 //! USB serial port.
 //!
-//! The network and the token are built into the firmware:
+//! The network, the token and the certificate are built into the firmware.
+//! `TLS_DIR` is the absolute path of what `make-cert.sh` made:
 //!
 //! ```sh
-//! WIFI_SSID=... WIFI_PASSWORD=... MCP_TOKEN=... \
+//! WIFI_SSID=... WIFI_PASSWORD=... MCP_TOKEN=... TLS_DIR=... \
 //!     cargo run --release --features wifi --bin wifi
 //! ```
 //!
-//! Requests aren't encrypted beyond what the WiFi network does. Anyone who can
-//! listen on the network can read the token, so use it at home only, and never
-//! open a port to it from the internet.
+//! Anyone with the board or the firmware file can read them.
 #![no_std]
 #![no_main]
+// For the types of the TLS tasks.
+#![recursion_limit = "256"]
 
 use core::cell::RefCell;
 
 use embassy_executor::Spawner;
 use embassy_net::{DhcpConfig, Runner, Stack, StackResources};
+use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::{Duration, Timer};
 use esp_hal::clock::CpuClock;
+use esp_hal::interrupt::Priority;
 use esp_hal::ram;
-use esp_hal::rng::Rng;
+use esp_hal::rng::{Rng, Trng, TrngSource};
+use esp_hal::sync::RawPriorityLimitedMutex;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{
     AuthenticationMethodConfig, Config as WifiConfig, ControllerConfig, Interface, WifiController,
 };
+use esp_rtos::embassy::InterruptExecutor;
 use esp32c6_light::{Light, now_ms};
+use mbedtls_rs::{
+    Certificate, Credentials, PrivateKey, ServerSessionConfig, SessionConfig, Tls, TlsVersion, X509,
+};
+use mbedtls_rs_sys_esp::EspAccel;
 use mcp_device::device::Device;
 use mcp_embedded::Server;
 use mcp_embedded::http::Config;
-use mcp_embedded::net::Connection;
+use mcp_embedded::net::{Connection, Service};
 use static_cell::StaticCell;
+use tinyrlibc as _;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -43,33 +53,44 @@ const PASSWORD: &str = env!("WIFI_PASSWORD");
 const TOKEN: &str = env!("MCP_TOKEN");
 const _: () = assert!(TOKEN.len() >= 16, "MCP_TOKEN needs at least 16 characters");
 
-const PORT: u16 = 80;
-const CONFIG: Config = Config {
-    path: "/mcp",
-    token: TOKEN,
-};
-/// Clients that are served at the same time.
-const CONNECTIONS: usize = 3;
-/// For a whole request and its response.
-const TIMEOUT: Duration = Duration::from_secs(10);
+const CERTIFICATE: &[u8] = include_bytes!(concat!(env!("TLS_DIR"), "/cert.der"));
+const KEY: &[u8] = include_bytes!(concat!(env!("TLS_DIR"), "/key.der"));
 
-/// Every task runs on the same thread, and none holds a borrow while it waits.
-type Shared = &'static RefCell<Server<Light>>;
+/// Clients that are served at the same time. Each needs heap for TLS.
+const CONNECTIONS: usize = 3;
+const TLS_HEAP: usize = CONNECTIONS * 56 * 1024;
+
+/// The network waits while the light is polled, not the other way around.
+const LIGHT_PRIORITY: Priority = Priority::Priority1;
+
+type Shared = Mutex<RawPriorityLimitedMutex, RefCell<Server<Light>>>;
+type LightService = Service<'static, RawPriorityLimitedMutex, Light>;
 
 #[esp_hal::main]
 async fn main(spawner: Spawner) -> ! {
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
-    // For the WiFi driver. MCP itself doesn't use it.
+    // For the WiFi driver and TLS. MCP itself doesn't use it.
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 36 * 1024);
+    esp_alloc::heap_allocator!(size: 36 * 1024 + TLS_HEAP);
     esp_rtos::start(TimerGroup::new(p.TIMG0).timer0, p.FROM_CPU_INTR0);
 
     let light = esp32c6_light::light(p.RMT, p.GPIO8, p.I2C0, p.GPIO6, p.GPIO7);
-    static SERVER: StaticCell<RefCell<Server<Light>>> = StaticCell::new();
-    // The hardware's random numbers are unpredictable while the radio is on,
-    // and no client gets here without it.
+    // Until this is dropped, the random numbers are fit for keys.
+    let _entropy = TrngSource::new(p.RNG, p.ADC1);
     let random = |bytes: &mut [u8]| Rng::new().read(bytes);
-    let server: Shared = SERVER.init(RefCell::new(Server::new(light, random)));
+    static SERVER: StaticCell<Shared> = StaticCell::new();
+    let server: &'static Shared = SERVER.init(Mutex::const_new(
+        RawPriorityLimitedMutex::new(LIGHT_PRIORITY),
+        RefCell::new(Server::new(light, random)),
+    ));
+
+    // Setting up TLS keeps the processor busy for a while. The light goes on
+    // meanwhile, because it runs in an interrupt.
+    static EXECUTOR: StaticCell<InterruptExecutor<1>> = StaticCell::new();
+    EXECUTOR
+        .init(InterruptExecutor::new(p.FROM_CPU_INTR1))
+        .start(LIGHT_PRIORITY)
+        .spawn(run_light(server).expect("one task"));
 
     let station = StationConfig::default()
         .with_ssid(SSID.try_into().expect("a valid WIFI_SSID"))
@@ -77,11 +98,16 @@ async fn main(spawner: Spawner) -> ! {
             PASSWORD.try_into().expect("a valid WIFI_PASSWORD"),
         ));
     let interface = Interface::station();
-    let controller = WifiController::new(
+    let mut controller = WifiController::new(
         p.WIFI,
         ControllerConfig::default().with_initial_config(WifiConfig::Station(station)),
     )
     .expect("WiFi");
+    // In quarters of a dBm. The router may not hear the default, 5 dBm. Above
+    // 16 dBm, some boards can't log in.
+    if let Err(e) = controller.set_max_tx_power(60) {
+        println!("Low WiFi power: {e:?}");
+    }
 
     let mut dhcp = DhcpConfig::default();
     dhcp.hostname = "rgb-light".try_into().ok();
@@ -96,22 +122,58 @@ async fn main(spawner: Spawner) -> ! {
         seed,
     );
 
+    let mut accelerators = EspAccel::new()
+        .with_sha(p.SHA)
+        .with_rsa(p.RSA)
+        .with_aes(p.AES)
+        .with_ecc(p.ECC);
+    let queues = accelerators.start();
+    // SAFETY: nothing has used Mbed TLS yet, and `main` never returns, so this
+    // stays in use for as long as Mbed TLS.
+    let _hooks = unsafe { queues.hook() };
+
+    static TRNG: StaticCell<Trng> = StaticCell::new();
+    static TLS: StaticCell<Tls<'static>> = StaticCell::new();
+    static TLS_CONFIG: StaticCell<SessionConfig<'static>> = StaticCell::new();
+    static SERVICE: StaticCell<LightService> = StaticCell::new();
+    let trng = TRNG.init(Trng::try_new().expect("a source of entropy"));
+    let tls = TLS.init(Tls::new(trng).expect("the first"));
+    let credentials = Credentials {
+        certificate: Certificate::new_no_copy(CERTIFICATE).expect("a valid certificate"),
+        private_key: PrivateKey::new(X509::DER(KEY), None).expect("a valid key"),
+    };
+    let tls_config = TLS_CONFIG.init(SessionConfig::Server(ServerSessionConfig {
+        min_version: TlsVersion::Tls1_3,
+        ..ServerSessionConfig::new(credentials.into())
+    }));
+    let service = SERVICE.init(Service {
+        config: Config {
+            path: "/mcp",
+            token: TOKEN,
+        },
+        server,
+        now_ms,
+        port: 443,
+        timeout: Duration::from_secs(10),
+    });
+
     spawner.spawn(stay_connected(controller).expect("one task"));
     spawner.spawn(network(runner).expect("one task"));
     spawner.spawn(tell_address(stack).expect("one task"));
     for _ in 0..CONNECTIONS {
-        spawner.spawn(serve(stack, server).expect("enough tasks"));
+        spawner.spawn(serve(stack, service, tls, tls_config).expect("enough tasks"));
     }
+    core::future::pending().await
+}
 
-    // The light goes on whatever the network does.
+#[embassy_executor::task]
+async fn run_light(server: &'static Shared) {
     loop {
         // Clients read the state, so its events aren't sent anywhere.
-        while server
-            .borrow_mut()
-            .device_mut()
-            .poll(now_ms(), &mut Discard)
-            .is_some()
-        {}
+        server.lock(|server| {
+            let mut server = server.borrow_mut();
+            while server.device_mut().poll(now_ms(), &mut Discard).is_some() {}
+        });
         Timer::after_millis(5).await;
     }
 }
@@ -148,18 +210,21 @@ async fn tell_address(stack: Stack<'static>) {
     loop {
         stack.wait_config_up().await;
         if let Some(config) = stack.config_v4() {
-            println!("http://{}:{PORT}{}", config.address.address(), CONFIG.path);
+            println!("https://{}/mcp", config.address.address());
         }
         stack.wait_config_down().await;
     }
 }
 
 #[embassy_executor::task(pool_size = CONNECTIONS)]
-async fn serve(stack: Stack<'static>, server: Shared) {
+async fn serve(
+    stack: Stack<'static>,
+    service: &'static LightService,
+    tls: &'static Tls<'static>,
+    tls_config: &'static SessionConfig<'static>,
+) {
     let mut connection = Connection::<4096, 1024>::new();
-    connection
-        .serve(stack, PORT, TIMEOUT, &CONFIG, server, now_ms)
-        .await
+    connection.serve_tls(stack, service, tls, tls_config).await
 }
 
 #[panic_handler]
