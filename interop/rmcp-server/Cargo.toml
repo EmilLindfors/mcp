@@ -1,0 +1,25 @@
+[package]
+name = "device-rmcp-server"
+description = "The device extension on the official Rust MCP SDK"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+publish = false
+
+# Keep the SDK and Tokio outside the embedded workspace.
+[workspace]
+
+[dependencies]
+getrandom = "0.3"
+heatpump = { path = "../../crates/heatpump" }
+mcp-device = { path = "../../crates/mcp-device" }
+rgb-light = { path = "../../crates/rgb-light", features = ["sim"] }
+rmcp = { version = "=3.16.0", default-features = false, features = ["base64", "server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
+
+[dev-dependencies]
+mcp-host = { path = "../../crates/mcp-host" }
+tokio = { version = "1", features = ["io-util", "time"] }

@@ -83,6 +83,9 @@ the extension's own schema.
 cargo run --manifest-path interop/rmcp/Cargo.toml
 ```
 
+[`interop/rmcp-server`](interop/rmcp-server) serves the same two devices with
+the official Rust SDK. See [the notes](docs/implementation.md#on-the-official-sdk).
+
 On real hardware, see [`firmware/esp32c6-light`](firmware/esp32c6-light/README.md).
 
 Fault injection for the simulator: `RGB_SIM_FAULT=unplugged|dead_green|sensor_dead|driver_error`,
