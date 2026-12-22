@@ -4,7 +4,9 @@
 //! Fixed capacity, no allocation.
 //!
 //! Order of checks for a call:
-//! 1. an idempotency key seen before replays the recorded outcome;
+//! 1. an idempotency key seen before replays the recorded outcome (a call
+//!    that failed without emitting anything is not recorded, so its key can
+//!    be used to try again);
 //! 2. hazardous tools need confirmation;
 //! 3. the lease request is checked against the tool's [`LeaseSpec`];
 //! 4. the tool's minimum interval is enforced.
@@ -17,7 +19,8 @@
 use crate::desc::Tool;
 use crate::outcome::Outcome;
 
-/// Delay before an expired lease is reported again after a failed revert.
+/// How long a device waits before it retries a write that must still happen,
+/// such as reverting an expired lease.
 pub const REVERT_RETRY_MS: u64 = 5_000;
 
 /// Parameters of one admission check.
@@ -166,7 +169,7 @@ impl<const IDEM: usize, const TOOLS: usize> Guard<IDEM, TOOLS> {
             return false;
         };
         let id = req.tool.id();
-        if let Some(key) = req.idempotency_key {
+        if let Some(key) = req.idempotency_key.filter(|_| outcome.may_have_acted()) {
             let Some(slot) = self.idem.get_mut(self.next_idem) else {
                 return false;
             };

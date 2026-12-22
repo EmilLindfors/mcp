@@ -177,11 +177,16 @@ A conforming device MUST meet these requirements.
   gateway disconnects. Renewing a temporary setting preserves the original
   restoration target. An explicit stop supersedes it.
 - Keep a restoration pending if the driver fails when the lease expires, and
-  try again until it succeeds or a newer command supersedes it. A stop that
+  try again until it succeeds, or a newer command or a detected local
+  override (a person using the wall switch) supersedes it. A stop that
   fails supersedes nothing. The reference devices retry every five seconds
   and emit `restore_failed` for each failed attempt.
+- Never report a state whose write failed as if it had landed. If a later
+  step of an accepted action fails, such as the end of a fade, retry it and
+  verify against the reported state, not against the last successful write.
 - Deduplicate keyed commands within the device's retention window. Answer
-  a duplicate from the recorded outcome without acting again.
+  a duplicate from the recorded outcome without acting again. Don't record
+  a call that emitted nothing, so its key can be used to try again.
 
 Gateways SHOULD validate too, for fast feedback, but gateway validation is
 not a safety mechanism.
@@ -253,7 +258,9 @@ unobservable effect, such as a command emitted via IR.
 On a preview the result metadata contains `dryRun: true` and omits the
 actuation outcome. Successful previews must still satisfy `outputSchema`.
 The light returns the required current state fields alongside `would_set`
-and predicted RGB and illuminance values.
+and predicted RGB and illuminance values. The prediction fields (`dry_run`,
+`admitted`, `would_set`) are not part of the declared schema yet, so schema
+validation covers only the state fields.
 
 Verification is usually asynchronous. An actuator and its sensor need time
 to settle. A call can return `applied` with verification `pending`. The light
@@ -295,13 +302,14 @@ across devices if some names are shared. A state object SHOULD contain these.
 | `age_s` | Seconds since that state was measured, commanded or assumed |
 | `verification` | `pending`, `verified`, `mismatch` or `unverified` |
 
-A client reads until `verification` leaves `pending`. `unverified` is final.
-It means there is no evidence, so waiting longer or commanding again won't
-produce any. The output schema lists only the values a device can report. The
-heat pump lists `unverified` alone, so a client can know before acting that
-success can't be confirmed. The light adds `measured_lux` and `measured_age_s`.
+A client reads until `verification` leaves `pending`. `unverified` means that
+no check is under way, so it should stop waiting. Commanding again won't
+produce evidence either. The output schema SHOULD list only the values a
+device can report for these fields. The heat pump lists `unverified` alone, so
+a client can know before acting that success can't be confirmed. The light
+adds `measured_lux` and `measured_age_s`.
 
- State describes the device now. A later command or a wall
+State describes the device now. A later command or a wall
 switch can change it, so it cannot prove which command caused the change.
 
 The reference host logs events to stderr. Subscription support, event
@@ -346,7 +354,7 @@ devices. The unplugged light ends in `mismatch`. The heat pump's IR is
 blocked, which it can't detect, so it must stay `unverified` with outcome
 `unknown`. The same client code reads both back. The harness validates every
 structured result, previews and state reads included, against the advertised
-output schema. It exercises both protocol lifecycles, modern form
+output schema, which doesn't describe the prediction fields. It exercises both protocol lifecycles, modern form
 confirmation and the missing-resource error in each version.
 
 ```sh
@@ -363,6 +371,7 @@ cargo run --manifest-path interop/rmcp/Cargo.toml
 | Read after a lost reply | Current state or explicit read failure |
 | Lose the gateway during a lease | Device still attempts restoration at expiry |
 | Driver fails when a lease expires | Restoration stays pending and succeeds once the driver recovers |
+| Driver fails during a fade or effect | State shows `mismatch` or `pending`, never `verified`, until the write lands |
 | Command a device without a sensor | State stays `commanded` and `unverified`, whatever the physical effect |
 | Client ignores all extension metadata | Tools and resource remain usable, hazardous actions require approval |
 

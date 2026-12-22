@@ -339,6 +339,106 @@ fn failed_off_keeps_the_pending_restore() {
 }
 
 #[test]
+fn failed_restore_still_returns_to_an_earlier_setting() {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(30))], at(0)).unwrap();
+    let before = world.borrow().led;
+    let args = [("brightness", Int(100)), ("for_min", Int(1))];
+    call(&mut l, "set_light", &args, at(1_000)).unwrap();
+    world.borrow_mut().fault = Fault::DriverError;
+    run(&mut l, 1_000, 62_000);
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 62_010, 70_000);
+    assert_eq!(world.borrow().led, before);
+}
+
+#[test]
+fn a_fade_on_a_dead_driver_fails_and_keeps_the_lease() {
+    let (world, mut l) = setup();
+    let args = [("brightness", Int(100)), ("for_min", Int(1))];
+    call(&mut l, "set_light", &args, at(0)).unwrap();
+    world.borrow_mut().fault = Fault::DriverError;
+    let args = [("brightness", Int(0)), ("fade_ms", Int(500))];
+    assert_eq!(
+        call(&mut l, "set_light", &args, at(1_000)).unwrap_err(),
+        CallError::Transmit
+    );
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 1_000, 61_000);
+    assert_eq!(world.borrow().led, Rgb::OFF, "the lease still ends");
+}
+
+#[test]
+fn a_fade_that_fails_midway_is_finished_later() {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+    let args = [("brightness", Int(0)), ("fade_ms", Int(1_000))];
+    call(&mut l, "set_light", &args, at(1_000)).unwrap();
+    run(&mut l, 1_000, 1_500);
+    world.borrow_mut().fault = Fault::DriverError;
+    let events = run(&mut l, 1_510, 3_000);
+    assert_eq!(events, ["write_failed", "mismatch"]);
+    let (_, s) = call(&mut l, "read_state", &[], at(3_000)).unwrap();
+    assert_eq!(s["verification"], "mismatch", "it is still lit: {s}");
+
+    world.borrow_mut().fault = Fault::None;
+    assert_eq!(run(&mut l, 3_010, 10_000), ["write_recovered"]);
+    assert_eq!(world.borrow().led, Rgb::OFF);
+    assert_eq!(l.verification(), Verification::Verified);
+}
+
+#[test]
+fn failed_off_during_a_fade_or_effect_still_reaches_the_reported_state() {
+    for effect in [false, true] {
+        let (world, mut l) = setup();
+        if effect {
+            let args = [("rate_hz", Int(1)), ("count", Int(5))];
+            call(&mut l, "blink", &args, at(1_000)).unwrap();
+        } else {
+            call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+            let args = [("brightness", Int(0)), ("fade_ms", Int(10_000))];
+            call(&mut l, "set_light", &args, at(1_000)).unwrap();
+        }
+        run(&mut l, 1_000, 2_000);
+        world.borrow_mut().fault = Fault::DriverError;
+        call(&mut l, "off", &[], at(2_000)).unwrap_err();
+        world.borrow_mut().fault = Fault::None;
+        run(&mut l, 2_000, 9_000);
+        assert!(!l.state().value.on);
+        assert_eq!(world.borrow().led, Rgb::OFF, "effect: {effect}");
+    }
+}
+
+#[test]
+fn failed_end_of_an_effect_is_retried() {
+    let (world, mut l) = setup();
+    let args = [("rate_hz", Int(1)), ("count", Int(1))];
+    let (_, s) = call(&mut l, "blink", &args, at(0)).unwrap();
+    assert_eq!(s["verification"], "pending", "checked after the effect");
+    run(&mut l, 0, 100);
+    world.borrow_mut().fault = Fault::DriverError;
+    run(&mut l, 110, 1_500);
+    assert_ne!(world.borrow().led, Rgb::OFF);
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 1_510, 8_000);
+    assert_eq!(world.borrow().led, Rgb::OFF);
+}
+
+#[test]
+fn light_stays_off_after_a_power_cut_as_reported() {
+    let (world, mut l) = setup();
+    let args = [("brightness", Int(100)), ("for_min", Int(1))];
+    call(&mut l, "set_light", &args, at(0)).unwrap();
+    run(&mut l, 0, 5_000);
+    world.borrow_mut().powered = false;
+    assert_eq!(run(&mut l, 5_010, 9_000), ["external_change"]);
+    world.borrow_mut().powered = true;
+    run(&mut l, 9_010, 120_000);
+    assert!(!l.state().value.on);
+    assert_eq!(world.borrow().emitted(), Rgb::OFF);
+}
+
+#[test]
 fn fade_reaches_target_then_verifies() {
     let (world, mut l) = setup();
     call(

@@ -32,7 +32,7 @@ use core::fmt::{self, Write};
 pub use color::Rgb;
 use mcp_device::desc::{Field, LeaseSpec, Param, ParamKind, SafetyClass, Tool, find};
 use mcp_device::device::{CallError, CallMeta, Device};
-use mcp_device::guard::{Decision, Guard, Request};
+use mcp_device::guard::{Decision, Guard, REVERT_RETRY_MS, Request};
 use mcp_device::units::{DEGREE, HERTZ, KELVIN, MILLISECOND, MINUTE, PERCENT, SECOND};
 use mcp_device::validate::{ArgValue, Args, Reject, validate};
 use mcp_device::{Observed, Outcome, Source};
@@ -102,7 +102,7 @@ impl LightState {
 /// Result of comparing the sensor with the expected output.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Verification {
-    /// No sensor, no calibration, or an effect is running.
+    /// No sensor or no calibration, so there is nothing to compare.
     Unverified,
     /// Waiting for the output to settle before reading.
     Pending {
@@ -255,8 +255,8 @@ const STATE_FIELDS: &[Field] = &[
     },
     Field {
         name: "source",
-        description: "Whether on/brightness are what was commanded or what the sensor measured",
-        kind: ParamKind::Enum(&["commanded", "measured"]),
+        description: "Whether on/brightness are what was commanded, what the sensor measured, or only assumed at start",
+        kind: ParamKind::Enum(&["commanded", "measured", "estimated"]),
     },
     Field {
         name: "verification",
@@ -274,7 +274,7 @@ const STATE_FIELDS: &[Field] = &[
     },
     Field {
         name: "lease_s",
-        description: "Seconds left before the previous setting is restored (0 if none)",
+        description: "Seconds until the previous setting is restored, or restoring is tried again after a failure (0 if none)",
         kind: ParamKind::Integer {
             min: 0,
             max: i64::MAX,
@@ -418,6 +418,8 @@ pub struct RgbLight<L, S> {
     restore: Option<LightState>,
     dark_reads: u8,
     next_check_ms: u64,
+    /// When to retry if the LED doesn't show `state` (see `settle`).
+    next_write_ms: u64,
 }
 
 impl<L: Led, S: LightSensor> RgbLight<L, S> {
@@ -430,7 +432,7 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
             state: Observed {
                 value: LightState::OFF,
                 at_ms: 0,
-                source: Source::Commanded,
+                source: Source::Estimated,
             },
             output: Rgb::OFF,
             last_outcome: Outcome::Applied,
@@ -442,6 +444,7 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
             restore: None,
             dark_reads: 0,
             next_check_ms: 0,
+            next_write_ms: 0,
         }
     }
 
@@ -450,14 +453,16 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
     /// sensor (no-op in simulation). Returns `None` if the sensor doesn't
     /// answer or barely sees the LED; verification then stays `unverified`.
     pub fn calibrate(&mut self, settle: &mut dyn FnMut()) -> Option<Calibration> {
-        let restore = self.output;
-        let _ = self.led.write(Rgb::OFF);
+        let _ = self.drive(Rgb::OFF);
         settle();
         let ambient = self.sensor.read_lux();
-        let _ = self.led.write(Rgb::WHITE);
+        let _ = self.drive(Rgb::WHITE);
         settle();
         let white = self.sensor.read_lux();
-        let _ = self.led.write(restore);
+        // If this fails, `poll` finishes the job.
+        if self.drive(self.state.value.rgb()).is_ok() {
+            self.state.source = Source::Commanded;
+        }
         settle();
         let (ambient, white) = (ambient?, white?);
         let gain = white - ambient;
@@ -491,22 +496,24 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
 
     fn apply(&mut self, next: LightState, fade_ms: u64, now: u64) -> Outcome {
         let to = next.rgb();
+        // Stop whatever is running even if the write fails. `poll` then
+        // brings the LED back to the state still being reported.
         self.effect = None;
-        let r = if fade_ms > 0 {
+        self.fade = None;
+        let from = self.output;
+        // Start a fade by writing its first step, so a dead driver fails the call.
+        if self.drive(if fade_ms > 0 { from } else { to }).is_err() {
+            self.next_write_ms = now + REVERT_RETRY_MS;
+            self.last_outcome = Outcome::Failed;
+            return Outcome::Failed;
+        }
+        if fade_ms > 0 {
             self.fade = Some(Fade {
-                from: self.output,
+                from,
                 to,
                 start_ms: now,
                 dur_ms: fade_ms,
             });
-            Ok(())
-        } else {
-            self.fade = None;
-            self.drive(to)
-        };
-        if r.is_err() {
-            self.last_outcome = Outcome::Failed;
-            return Outcome::Failed;
         }
         self.state = Observed {
             value: next,
@@ -564,15 +571,27 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
             Rgb::WHITE
         };
         self.fade = None;
+        if self.drive(self.output).is_err() {
+            self.next_write_ms = now + REVERT_RETRY_MS;
+            self.last_outcome = Outcome::Failed;
+            return Outcome::Failed;
+        }
+        let half_period_ms = ((500.0 / rate) as u64).max(1);
         self.effect = Some(Effect {
             name,
             color,
-            half_period_ms: ((500.0 / rate) as u64).max(1),
+            half_period_ms,
             toggles_left: count * 2,
             next_ms: now,
             lit: self.output != Rgb::OFF,
         });
-        self.verification = Verification::Unverified;
+        // The sensor can check the setting again once the effect is done.
+        self.verification = match self.cal {
+            Some(_) => Verification::Pending {
+                at_ms: now + half_period_ms * u64::from(count) * 2 + SETTLE_MS,
+            },
+            None => Verification::Unverified,
+        };
         self.last_outcome = Outcome::Applied;
         Outcome::Applied
     }
@@ -690,8 +709,10 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
             at_ms: now,
             source: Source::Measured,
         });
-        let expected = cal.expected(self.output);
-        if (lux - expected).abs() <= cal.tolerance(self.output) {
+        // Check what is reported, which differs from the output if a write failed.
+        let rgb = self.state.value.rgb();
+        let expected = cal.expected(rgb);
+        if (lux - expected).abs() <= cal.tolerance(rgb) {
             self.verification = Verification::Verified;
             self.last_outcome = Outcome::Verified;
             None
@@ -725,8 +746,13 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         if lux - cal.ambient_lux < 0.3 * led_part {
             self.dark_reads += 1;
             if self.dark_reads >= 2 {
-                // Someone else turned it off. Report what we measure, not what we sent.
+                // Someone else turned it off. Report what we measure, not what we
+                // sent, and stay off when the power returns.
                 self.dark_reads = 0;
+                let expected_lux = cal.expected(self.output);
+                if self.drive(Rgb::OFF).is_err() {
+                    self.next_write_ms = now + REVERT_RETRY_MS;
+                }
                 self.state = Observed {
                     value: LightState {
                         on: false,
@@ -736,7 +762,7 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
                     source: Source::Measured,
                 };
                 self.verification = Verification::Mismatch {
-                    expected_lux: cal.expected(self.output),
+                    expected_lux,
                     measured_lux: lux,
                 };
                 self.last_outcome = Outcome::Mismatch;
@@ -748,6 +774,17 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
             self.dark_reads = 0;
         }
         None
+    }
+
+    /// Make the LED show `state` once nothing is animating. A failed write is
+    /// owed, and retried until it succeeds or a newer command replaces it.
+    fn settle(&mut self, now: u64) -> Result<(), DriverError> {
+        if self.drive(self.state.value.rgb()).is_err() {
+            self.next_write_ms = now + REVERT_RETRY_MS;
+            self.last_outcome = Outcome::Failed;
+            return Err(DriverError);
+        }
+        Ok(())
     }
 
     fn event(&self, name: &'static str, now: u64, w: &mut dyn Write) -> Option<&'static str> {
@@ -877,13 +914,14 @@ impl<L: Led, S: LightSensor> Device for RgbLight<L, S> {
                 e.next_ms += e.half_period_ms;
                 if e.toggles_left == 0 {
                     self.effect = None;
-                    let _ = self.drive(self.state.value.rgb());
+                    let r = self.settle(now);
                     if self.cal.is_some() {
                         self.verification = Verification::Pending {
                             at_ms: now + SETTLE_MS,
                         };
                     }
-                    return self.event("effect_done", now, w);
+                    let done = r.map_or("write_failed", |()| "effect_done");
+                    return self.event(done, now, w);
                 }
                 self.effect = Some(e);
             }
@@ -891,11 +929,28 @@ impl<L: Led, S: LightSensor> Device for RgbLight<L, S> {
         }
         if let Some(f) = self.fade {
             let t = (now.saturating_sub(f.start_ms)) as f64 / f.dur_ms as f64;
-            let _ = self.drive(f.from.lerp(f.to, t));
-            if t >= 1.0 {
-                self.fade = None;
+            if t < 1.0 {
+                let _ = self.drive(f.from.lerp(f.to, t));
+                return None;
             }
-            return None;
+            self.fade = None;
+            return match self.settle(now) {
+                Ok(()) => None,
+                Err(DriverError) => self.event("write_failed", now, w),
+            };
+        }
+        let owed = self.output != self.state.value.rgb();
+        if owed && now >= self.next_write_ms {
+            if self.settle(now).is_err() {
+                return self.event("write_failed", now, w);
+            }
+            self.last_outcome = Outcome::Applied;
+            if self.cal.is_some() {
+                self.verification = Verification::Pending {
+                    at_ms: now + SETTLE_MS,
+                };
+            }
+            return self.event("write_recovered", now, w);
         }
         if let Verification::Pending { at_ms } = self.verification {
             if now >= at_ms {
@@ -904,7 +959,8 @@ impl<L: Led, S: LightSensor> Device for RgbLight<L, S> {
             }
             return None;
         }
-        if now >= self.next_check_ms {
+        // Monitoring assumes that the LED shows the reported state.
+        if !owed && now >= self.next_check_ms {
             self.next_check_ms = now + MONITOR_MS;
             return self.monitor(now, w);
         }

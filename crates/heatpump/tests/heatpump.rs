@@ -324,19 +324,54 @@ fn power_off_supersedes_a_failing_restore() {
 }
 
 #[test]
-fn replay_of_a_failed_send_is_still_a_failure() {
+fn failed_restore_still_returns_to_an_earlier_setting() {
     let mut hp = HeatPump::new(MockIr::default());
+    hp.call("set_climate", heat(20), at(0)).unwrap();
+    let boost = [
+        ("mode", Str("heat")),
+        ("target", Int(30)),
+        ("for_min", Int(1)),
+    ];
+    hp.call("set_climate", boost, at(5_000)).unwrap();
     hp.ir().fail.set(true);
+    hp.poll(5_000 + MIN).expect("restore failed");
+    hp.ir().fail.set(false);
+    let s = hp.poll(20_000 + MIN).expect("restored").state.value;
+    assert_eq!((s.power, s.target_c), (true, 20));
+}
+
+#[test]
+fn every_power_off_starts_the_compressor_rest() {
+    // After a restart the unit may really have been running.
+    let mut hp = HeatPump::new(MockIr::default());
+    hp.call("power_off", [], at(0)).unwrap();
+    // The first command may have been lost, so the second one counts too.
+    hp.call("power_off", [], at(MIN)).unwrap();
+    assert_eq!(
+        hp.call("set_climate", heat(21), at(3 * MIN)).unwrap_err(),
+        CallError::Policy(Decision::Deferred {
+            retry_after_ms: MIN as u32
+        })
+    );
+}
+
+#[test]
+fn a_failed_send_can_be_retried_with_the_same_key() {
+    let mut hp = HeatPump::new(MockIr::default());
     let meta = CallMeta {
         idempotency_key: Some(7),
         ..at(0)
     };
+    hp.ir().fail.set(true);
+    assert_eq!(
+        hp.call("power_off", [], meta).unwrap_err(),
+        CallError::Transmit
+    );
+    hp.ir().fail.set(false);
     for _ in 0..2 {
-        assert_eq!(
-            hp.call("power_off", [], meta).unwrap_err(),
-            CallError::Transmit
-        );
+        hp.call("power_off", [], meta).unwrap();
     }
+    assert_eq!(hp.ir().sent.len(), 1, "sent once, then replayed");
 }
 
 #[test]

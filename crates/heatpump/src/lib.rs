@@ -10,7 +10,8 @@
 //! - strict arguments: whole degrees 16–30 °C, known modes and fan speeds;
 //! - optional heating/cooling lease (`for_min`): when it ends the device
 //!   restores the state from before the call, even if no gateway is connected;
-//! - compressor protection: no power-on within 3 minutes of a power-off;
+//! - compressor protection: no power-on within 3 minutes of sending a
+//!   power-off (not remembered across a restart of the device);
 //! - at most one IR command every 2 s;
 //! - idempotency keys: a retried call is answered from memory, not re-sent.
 //!
@@ -273,9 +274,7 @@ const STATE_FIELDS: &[Field] = &[
     Field {
         name: "outcome",
         description: "Outcome of the last command",
-        kind: ParamKind::Enum(&[
-            "verified", "applied", "unknown", "rejected", "deferred", "failed",
-        ]),
+        kind: ParamKind::Enum(&["unknown", "failed"]),
     },
     Field {
         name: "age_s",
@@ -288,7 +287,7 @@ const STATE_FIELDS: &[Field] = &[
     },
     Field {
         name: "lease_s",
-        description: "Seconds left of a temporary run (0 if none)",
+        description: "Seconds until a temporary run ends, or ending it is tried again after a failure (0 if none)",
         kind: ParamKind::Integer {
             min: 0,
             max: i64::MAX,
@@ -413,7 +412,6 @@ impl<IR: IrSink> HeatPump<IR> {
         let decision = self.admit(&req, &next);
         match decision {
             Decision::Proceed { .. } => {}
-            Decision::Replay(Outcome::Failed) => return Err(CallError::Transmit),
             Decision::Replay(_) => return Ok(self.snapshot(now)),
             other => return Err(CallError::Policy(other)),
         }
@@ -497,7 +495,8 @@ impl<IR: IrSink> HeatPump<IR> {
             Err(IrError) => Outcome::Failed,
         };
         if outcome.may_have_acted() {
-            if self.state.value.power && !cmd.power {
+            // Even if we believed it was off: an earlier command may be lost.
+            if !cmd.power {
                 self.last_off_ms = Some(now);
             }
             self.state = Observed {
