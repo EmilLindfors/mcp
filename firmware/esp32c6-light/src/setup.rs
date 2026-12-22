@@ -3,7 +3,9 @@
 //! It's always possible, since whoever has the USB port can also flash other
 //! firmware.
 
-use board_setup::{ANSWER, LINE, Request, SIZE, Settings, make};
+use core::fmt;
+
+use board_setup::{ANSWER, Error, LINE, Request, SIZE, Settings, make};
 use embassy_time::Timer;
 use esp_hal::peripherals::USB_DEVICE;
 use esp_hal::rng::Trng;
@@ -67,22 +69,38 @@ pub async fn listen(
     }
 }
 
-fn set_up(request: &Request, sector: &Sector, tls: &Tls<'_>) -> Result<(), &'static str> {
+enum Problem {
+    Tls(Error),
+    Other(&'static str),
+}
+
+impl From<&'static str> for Problem {
+    fn from(problem: &'static str) -> Self {
+        Self::Other(problem)
+    }
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tls(Error(code)) => write!(f, "can't make a certificate, Mbed TLS error {code}"),
+            Self::Other(problem) => f.write_str(problem),
+        }
+    }
+}
+
+fn set_up(request: &Request, sector: &Sector, tls: &Tls<'_>) -> Result<(), Problem> {
     let random = Trng::try_new().map_err(|_| "no source of random numbers")?;
     let mut fill = |bytes: &mut [u8]| random.read(bytes);
-    let made = make(tls, request, &mut fill).map_err(|error| {
-        println!("Mbed TLS: {error:?}");
-        "can't make a certificate"
-    })?;
+    let made = make(tls, request, &mut fill).map_err(Problem::Tls)?;
     let bytes = made.settings(request).to_bytes();
     let bytes = Aligned(bytes.ok_or("the settings are too long")?);
-    if !sector.erase() || !sector.write(&bytes) {
-        return Err("can't write to the flash memory");
-    }
+    // Before the old settings are gone.
     let mut buffer = [0; ANSWER];
-    println!(
-        "{}",
-        made.answer(&mut buffer).ok_or("the answer is too long")?
-    );
+    let answer = made.answer(&mut buffer).ok_or("the answer is too long")?;
+    if !sector.erase() || !sector.write(&bytes) {
+        return Err(Problem::Other("can't write to the flash memory"));
+    }
+    println!("{answer}");
     Ok(())
 }

@@ -90,8 +90,8 @@ fn set_up(port: &str, directory: &Path, list: &str) -> Result<(), Box<dyn Error>
         .unwrap_or(&host)
         .replace('.', "-");
     println!(
-        "\nTo use it in Claude Code:\n\n  \
-         claude mcp remove {called}    # if you have added it before\n  \
+        "\nTo use it in Claude Code (skip the first command if the board is new to it):\n\n  \
+         claude mcp remove {called}\n  \
          claude mcp add --transport http {called} https://{host}/mcp \\\n    \
          --header \"Authorization: Bearer $(cat '{shown}/token')\"\n  \
          NODE_EXTRA_CA_CERTS='{shown}/cert.pem' claude"
@@ -155,7 +155,10 @@ fn exchange(
         save_secret(&directory.join("token"), &token)?;
         return Ok(());
     }
-    Err("The board didn't answer. Is it running this project's WiFi firmware?".into())
+    Err(
+        "The board didn't answer. Is it running this project's WiFi firmware? If so, try again."
+            .into(),
+    )
 }
 
 fn save_secret(path: &Path, secret: &str) -> io::Result<()> {
