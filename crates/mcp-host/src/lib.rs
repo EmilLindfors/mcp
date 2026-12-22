@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use mcp_device::device::Device;
 use mcp_embedded::Server;
+pub use mcp_embedded::http::{Access, Config};
 pub use mcp_embedded::{LEGACY, MODERN, STATE_URI};
 use serde_json::Value;
 

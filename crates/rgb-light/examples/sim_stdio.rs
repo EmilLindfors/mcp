@@ -11,9 +11,13 @@
 //!   wall switch, to show the device noticing an external change;
 //! - `RGB_SIM_AMBIENT_LUX=40` sets daylight.
 //!
+//! With `RGB_SIM_HTTP=127.0.0.1:8080` it serves Streamable HTTP at `/mcp`
+//! instead, as the light would do by itself on a network. `RGB_SIM_TOKEN` is
+//! then required, and clients send it as `Authorization: Bearer <token>`.
+//!
 //! Device events (verification, lease expiry, external changes) go to stderr.
 
-use mcp_host::{Host, serve_stdio};
+use mcp_host::{Access, Config, Host, serve_http, serve_stdio};
 use rgb_light::RgbLight;
 use rgb_light::sim::{Fault, room};
 
@@ -51,7 +55,7 @@ fn main() {
         .map(|s| s * 1000);
     eprintln!("[sim] fault: {fault:?}; wall switch off at: {switch_off_ms:?} ms");
 
-    serve_stdio(Host::new(light), move |_, now| {
+    let tick = move |_: &mut _, now| {
         if let Some(t) = switch_off_ms {
             let mut w = world.borrow_mut();
             if now >= t && w.powered {
@@ -59,5 +63,21 @@ fn main() {
                 eprintln!("[sim] wall switch turned the strip off");
             }
         }
-    });
+    };
+    let host = Host::new(light);
+    let Ok(address) = std::env::var("RGB_SIM_HTTP") else {
+        return serve_stdio(host, tick);
+    };
+    let token = std::env::var("RGB_SIM_TOKEN").unwrap_or_default();
+    assert!(!token.is_empty(), "RGB_SIM_TOKEN is required");
+    let listener = std::net::TcpListener::bind(address).expect("a free address");
+    let address = listener.local_addr().expect("an address");
+    // For programs that asked for port 0.
+    println!("http://{address}/mcp");
+    let config = Config {
+        path: "/mcp",
+        access: Access::Token(&token),
+        origins: &[],
+    };
+    serve_http(host, &listener, &config, tick).expect("a working listener");
 }
