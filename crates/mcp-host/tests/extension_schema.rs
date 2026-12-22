@@ -1,4 +1,4 @@
-//! `extension/device.schema.json` against its examples and against what both
+//! `extension/device.schema.json` against its examples and against what the
 //! reference devices really send.
 
 use std::fs;
@@ -31,6 +31,12 @@ fn errors(def: &str, value: &Value) -> Vec<String> {
 fn check(def: &str, value: &Value) {
     let e = errors(def, value);
     assert!(e.is_empty(), "{def}: {e:?}\n{value:#}");
+    // The schema can't compare these names.
+    if let Some(calibration) = value["calibration"].as_object() {
+        for field in calibration.keys() {
+            assert!(value.get(field).is_some(), "no field {field}: {value:#}");
+        }
+    }
 }
 
 #[test]
@@ -47,8 +53,8 @@ fn every_example_is_valid_and_every_place_has_one() {
         covered.push(def);
     }
     for def in schema()["$defs"].as_object().unwrap().keys() {
-        // These two are covered as parts of ResultMeta and State.
-        if def != "Outcome" && def != "Preview" {
+        // These are covered as parts of ResultMeta and State.
+        if !["Outcome", "Preview", "Calibration"].contains(&def.as_str()) {
             assert!(covered.contains(def), "no example for {def}");
         }
     }
@@ -98,6 +104,43 @@ fn contradictions_and_misspellings_are_invalid() {
             with(
                 "preview",
                 json!({"admitted": false, "reason": "deferred", "would_set": {}}),
+            ),
+        ),
+        ("State", with("calibration", json!({"ph": {}}))),
+        (
+            "State",
+            with("calibration", json!({"ph": {"status": "good"}})),
+        ),
+        (
+            "State",
+            with("calibration", json!({"ph": {"status": "overdue"}})),
+        ),
+        (
+            "State",
+            with(
+                "calibration",
+                json!({"ph": {"status": "unknown", "at": "2026-12-22"}}),
+            ),
+        ),
+        (
+            "State",
+            with(
+                "calibration",
+                json!({"ph": {"status": "uncalibrated", "points": [7]}}),
+            ),
+        ),
+        (
+            "State",
+            with(
+                "calibration",
+                json!({"ph": {"status": "calibrated", "at": "22.12.2026"}}),
+            ),
+        ),
+        (
+            "State",
+            with(
+                "calibration",
+                json!({"ph": {"status": "calibrated", "points": []}}),
             ),
         ),
         ("ResultMeta", json!({"dryRun": true, "outcome": "applied"})),
@@ -256,4 +299,80 @@ fn the_heat_pump_conforms() {
     assert_eq!(s.state()["verification"], "unverified");
     let e = s.ext("power_off", json!({}), json!({"dryRun": true}));
     assert_eq!(e["reason"], "dry_run_unsupported");
+}
+
+#[test]
+fn the_ph_meter_conforms() {
+    use atlas_ezo::sim::{Fault, bus};
+    use mcp_device::device::CallMeta;
+    use mcp_device::validate::ArgValue;
+    use ph_meter::{Config, Memory, PhMeter, RECORD};
+    use std::cell::Cell;
+
+    thread_local! {
+        static DAY: Cell<u64> = const { Cell::new(20_809) };
+    }
+    struct Forgetful;
+    impl Memory for Forgetful {
+        fn load(&mut self) -> [u8; RECORD] {
+            [0; RECORD]
+        }
+        fn forget(&mut self) -> bool {
+            true
+        }
+        fn save(&mut self, _: &[u8; RECORD]) {}
+    }
+
+    let (world, i2c) = bus(Fault::None);
+    let config = Config {
+        unix_time: || Some(DAY.get() * 86_400),
+        calibrate_every_days: Some(30),
+    };
+    let mut s = Session {
+        host: Host::new(PhMeter::new(i2c, Forgetful, config)),
+        now: 0,
+    };
+    let wait = |s: &mut Session<_>, seconds: u64| {
+        for _ in 0..seconds * 100 {
+            s.now += 10;
+            world.borrow_mut().now_ms = s.now;
+            s.host.poll(s.now);
+        }
+    };
+    wait(&mut s, 40);
+    s.definitions();
+    assert_eq!(s.state()["calibration"]["ph"]["status"], "uncalibrated");
+
+    let point = json!({"point": "mid", "ph": 7});
+    let r = s.call("calibrate", point, json!({}));
+    assert_eq!(r["resultType"], "input_required");
+    // As if a person had approved.
+    let args = [
+        ("point", ArgValue::Str("mid")),
+        ("ph", ArgValue::Number(7.0)),
+    ];
+    let meta = CallMeta {
+        now_ms: s.now,
+        confirmed: true,
+        ..CallMeta::default()
+    };
+    let mut started = String::new();
+    s.host
+        .device_mut()
+        .call("calibrate", &mut args.into_iter(), meta, &mut started)
+        .unwrap();
+    let started = serde_json::from_str(&started).unwrap();
+    check("State", &started);
+    assert_eq!(started["calibration"]["ph"], json!({"status": "unknown"}));
+    wait(&mut s, 5);
+    let ph = s.state()["calibration"]["ph"].take();
+    assert_eq!(
+        ph,
+        json!({"status": "calibrated", "at": "2026-12-22", "due": "2027-01-21", "points": [7]})
+    );
+    // Still good on the last day.
+    DAY.set(20_809 + 30);
+    assert_eq!(s.state()["calibration"]["ph"]["status"], "calibrated");
+    DAY.set(20_809 + 31);
+    assert_eq!(s.state()["calibration"]["ph"]["status"], "overdue");
 }

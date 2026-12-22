@@ -1,0 +1,16 @@
+{
+  "ph": 7.46,
+  "source": "measured",
+  "age_s": 0,
+  "verification": "unverified",
+  "calibration": {
+    "ph": {
+      "status": "overdue",
+      "at": "2026-12-22",
+      "due": "2027-01-21",
+      "points": [
+        7
+      ]
+    }
+  }
+}

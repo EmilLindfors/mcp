@@ -240,6 +240,13 @@
           "type": "number",
           "minimum": 0,
           "description": "Seconds since the reading behind verified or mismatch."
+        },
+        "calibration": {
+          "type": "object",
+          "description": "How the measured fields were calibrated. Each key names a field of the same state. A measured field without an entry is unknown.",
+          "additionalProperties": {
+            "$ref": "#/$defs/Calibration"
+          }
         }
       },
       "if": {
@@ -325,6 +332,84 @@
             "required": [
               "retry_after_ms"
             ]
+          }
+        }
+      ]
+    },
+    "Calibration": {
+      "description": "One entry of the calibration member of State. Other members are specific to the sensor.",
+      "type": "object",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "calibrated",
+            "overdue",
+            "uncalibrated",
+            "unknown"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "UTC date of the calibration, or of its oldest point."
+        },
+        "due": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Last UTC date that the calibration is good for."
+        },
+        "points": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 1,
+          "description": "Reference values, in the unit of the measured field."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "overdue"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "due"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "uncalibrated",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "at": false,
+              "due": false,
+              "points": false
+            }
           }
         }
       ]

@@ -15,7 +15,7 @@ A tool that switches a heater, light or lock can succeed as software while
 nothing happens in the room. This extension lets a client find out what a
 physical action did, and how the device knows. A client can preview an
 action, tell "sent" from "confirmed", read the state back, and retry without
-acting twice.
+acting twice. A device can also say how its sensors were calibrated.
 
 It adds metadata to `tools/list` and `tools/call`, and names one resource. It
 adds no methods. A client that ignores it still sees ordinary tools.
@@ -190,6 +190,55 @@ be confirmed.
 State describes the device now. Another client or a person can change it at any
 time, so it doesn't prove which command caused it.
 
+### Calibration
+
+A sensor can drift without its readings looking any different. The state MAY have
+a `calibration` object that says how the measured values were calibrated. Each
+key is the name of a field in the same state:
+
+```json
+{
+  "ph": 6.82, "temperature": 21.4,
+  "source": "measured", "age_s": 1, "verification": "unverified",
+  "calibration": {
+    "ph": {
+      "status": "calibrated", "at": "2026-12-22", "due": "2027-01-21",
+      "points": [4, 7, 10]
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `status` | Required. `calibrated` (compared with a known reference, here or by the maker), `overdue` (calibrated, but `due` has passed), `uncalibrated` or `unknown` |
+| `at` | UTC date of the calibration. If its points were calibrated on different days, that of the oldest one |
+| `due` | Last UTC date that the calibration is good for. Required with `overdue` |
+| `points` | Reference values that were used, in the unit of the measured field |
+
+- With `uncalibrated` or `unknown`, the server MUST leave out the other three.
+- **The device MUST NOT guess.** `at`, `due` and `points` MUST describe the
+  calibration that the sensor has now. If the device can't tell, for example
+  because the sensor was replaced or the clock wasn't set, it MUST leave them
+  out.
+- While a new calibration is running, or if its result is unclear, the device
+  MUST NOT describe the old one as current.
+- `due` is a choice, not a measurement. The device SHOULD only report it if its
+  maker or owner has set how long a calibration lasts.
+
+For the client:
+
+- A measured field without an entry has the status `unknown`.
+- `calibrated` without `at` means that the age is unknown. Without `due`, the
+  device doesn't say whether it's too old. The client MUST NOT take either to
+  mean that the calibration is recent.
+- Values far outside `points` are less certain than those between them.
+
+An entry MAY have more fields that only fit that sensor, such as the slope of a
+pH probe. Calibrating is an action like any other, with an ordinary tool. If it
+replaces the old calibration, a mistake can't be undone, so the tool SHOULD be
+`hazardous`.
+
 ### Previews
 
 A `tools/call` with `dryRun: true` predicts the result. The server MUST NOT
@@ -291,7 +340,8 @@ is controlled. A gateway in between can fail or be bypassed.
 
 The producer, model and serial number of the equipment, and when it was last
 serviced, don't change what a client can conclude about an action. A device can
-add them to its state or publish them as a separate resource. Serial numbers
+add them to its state or publish them as a separate resource. When a sensor was
+[calibrated](#calibration) does matter, for how far to trust it. Serial numbers
 can identify a household, so a server shouldn't send them by default.
 
 ## Example
@@ -347,8 +397,11 @@ controls, and must not assume that a success was checked.
 
 ## Security considerations
 
-- **Claims aren't proof.** A server can lie about its safety class or outcome.
-  Clients should rely on them only as far as they trust the server.
+- **Claims aren't proof.** A server can lie about its safety class, outcome or
+  calibration. Clients should rely on them only as far as they trust the server.
+- **Dates depend on a clock.** A device that gets the time from the network
+  without protection can be given a wrong date, and then a calibration looks
+  newer or older than it is.
 - **Confirmation depends on the client.** The server can bind an approval to a
   call, but can't tell whether a person saw the question. Where that isn't
   enough, use a physical interlock.
@@ -388,9 +441,10 @@ and units.
 
 ## Reference implementation
 
-This repository has two devices: a light with a sensor, and a heat pump that can
-never confirm anything. Both run as simulators, behind two servers for
-2026-07-28. See [the implementation notes](../docs/implementation.md).
+This repository has three devices: a light with a sensor, a heat pump that can
+never confirm anything, and a pH meter that reports its calibration. All run as
+simulators. There are two servers for 2026-07-28, and the pH meter only runs
+behind the second. See [the implementation notes](../docs/implementation.md).
 
 - `interop/rmcp-server` is built on `rmcp`, the official Rust SDK, without
   changing the SDK. The SDK's parser keeps the last of two equal names in a JSON
@@ -400,7 +454,7 @@ never confirm anything. Both run as simulators, behind two servers for
   an SDK nor a heap. `crates/mcp-host` runs it on a computer, over stdio or HTTP.
   Tests compare its replies with those of the SDK server.
 - `crates/mcp-host/tests/extension_schema.rs` validates the examples and what
-  both devices send against the schema.
+  the devices send against the schema.
 - `interop/rmcp` does the same from a client built with `rmcp`, and can run
   against either server.
 
@@ -415,7 +469,8 @@ Nothing has run on real hardware yet.
 3. Should `safety`, `lease` and `units` become a Primitive Annotations scheme?
 4. Are the snake_case state fields right, or should `source`, `age_s` and
    `verification` be one camelCase object?
-5. Should a reading state its accuracy and when the sensor was last calibrated?
-   `verified` is only as good as the sensor behind it.
+5. Should a reading state its accuracy? `calibration` says when and with what the
+   sensor was compared, but not how far off it may be. The pH meter here has no
+   way to know that.
 6. Should a server say how many keys it remembers, and for how long?
 7. How should one server present many devices, each with its own state?

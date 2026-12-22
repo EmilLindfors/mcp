@@ -21,8 +21,8 @@ how far to trust it:
 }
 ```
 
-`calibration` is an experiment for the [device extension](../../extension/device.md),
-and isn't part of it yet.
+The [device extension](../../extension/device.md#calibration) describes
+`calibration`. `slope_percent` and `offset_mv` are the meter's own.
 
 Status: tested with simulated circuits, **not yet with real ones**.
 

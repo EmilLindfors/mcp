@@ -2,8 +2,8 @@
 //! if there is one, an EZO-RTD circuit for the temperature.
 //!
 //! A pH value is only as good as the calibration of the probe. So the state also
-//! says when that was done and in which solutions, in an experimental
-//! `calibration` object. The circuit doesn't know that, so the meter remembers
+//! says when that was done and in which solutions, in the `calibration` object of
+//! the device extension. The circuit doesn't know that, so the meter remembers
 //! it. It never guesses: if anything doesn't fit, the date is left out.
 //!
 //! `calibrate` refuses what would spoil the calibration: a reading that is still

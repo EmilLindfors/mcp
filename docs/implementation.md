@@ -152,8 +152,11 @@ with the same arguments and controls, once.
 - **Heat pump:** sends infrared and never gets an answer, so every action ends
   in `unknown` and the state stays `unverified`. It waits three minutes after
   each power-off before it starts again, but forgets this on restart.
+- **[pH meter](../crates/ph-meter):** only measures, so `verification` is always
+  `unverified`. It reports how its probe was calibrated, and forgets the date if
+  it can't be sure that it still applies.
 
-Both emit `lease_expired` when a lease ends and `restore_failed` for each
+The light and the heat pump emit `lease_expired` when a lease ends and `restore_failed` for each
 failed attempt.
 
 ## Serial link
