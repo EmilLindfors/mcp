@@ -345,10 +345,10 @@ impl<D: Device> Host<D> {
             }
         };
         let mut meta = call_meta(params, now_ms)?;
-        let read_only = mcp_device::desc::find(self.device.tools(), name)
+        let safety = mcp_device::desc::find(self.device.tools(), name)
             .ok_or_else(|| rpc_error(-32602, format!("Unknown tool: {name}"), None))?
-            .safety
-            .read_only();
+            .safety;
+        let read_only = safety.read_only();
         // A preview or a read can't have an effect, whatever went wrong.
         let effect = |outcome: &str| match (meta.dry_run, read_only) {
             (true, _) => json!({"dryRun": true}),
@@ -372,9 +372,11 @@ impl<D: Device> Host<D> {
         // Without an answer the challenge stays open, and the person is asked again.
         let response = &params["inputResponses"][CONFIRM_KEY];
         if matches!(era, Era::Modern { elicitation: true })
+            && safety.requires_confirmation()
             && !response.is_null()
-            && self.take_confirmation(params, &digest, now_ms)
         {
+            let valid = self.take_confirmation(params, &digest, now_ms);
+            // A "no" counts even if the question has expired.
             if response["action"] != "accept" || response["content"]["approve"] != true {
                 return Ok(self.tool_error(
                     era,
@@ -383,7 +385,7 @@ impl<D: Device> Host<D> {
                     effect("rejected"),
                 ));
             }
-            meta.confirmed = true;
+            meta.confirmed = valid;
         }
 
         let mut it = arguments.iter().map(|(k, v)| (k.as_str(), to_arg(v)));

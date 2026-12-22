@@ -48,10 +48,12 @@ accepts it once.
 
 ## Behaviour of the devices
 
-- **Light:** checks each change with a light sensor about 200 ms later. If a
-  write fails, it retries until the LED shows the reported state. A setting
-  that adds under 10 lux, or changes the light too little to measure, stays
-  `unverified`, and so does the light if the sensor stops answering. If the room
+- **Light:** measures just before a change and about 200 ms after it, and judges
+  the difference, so slow changes in daylight don't matter. If it doesn't know
+  what the lamp gave off before, it switches off for 200 ms to find out. If a
+  write fails, it retries until the LED shows the reported state. A setting too
+  dim or too close to the last one to measure is `unverified`. While idle it can
+  lose `verified` but never regain it without a new command. If the room
   goes dark, it switches off for 200 ms to tell a power cut from fading
   daylight, and emits `external_change`. `blink` (at most 3 Hz) and the
   hazardous `strobe` (3.5–10 Hz) are separate tools, so the safety class stays

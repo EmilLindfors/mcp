@@ -74,6 +74,14 @@ fn contradictions_and_misspellings_are_invalid() {
         ("ToolMeta", json!({"dryRun": true})),
         ("ToolMeta", json!({"safety": "dangerous"})),
         (
+            "ResultMeta",
+            json!({"outcome": "deferred", "reason": "deferred"}),
+        ),
+        (
+            "ResultMeta",
+            json!({"outcome": "applied", "reason": "delivery_unknown"}),
+        ),
+        (
             "RequestMeta",
             json!({"dryRun": true, "idempotencyKey": "k"}),
         ),

@@ -33,6 +33,8 @@ pub struct World {
     pub ambient_lux: f64,
     /// Lux the LED adds at full white.
     pub gain_lux: f64,
+    /// The LED keeps its colour, although the driver accepts writes.
+    pub stuck: bool,
     /// Injected fault.
     pub fault: Fault,
     /// Number of LED writes (to check that nothing was driven).
@@ -47,6 +49,7 @@ impl Default for World {
             powered: true,
             ambient_lux: 40.0,
             gain_lux: 400.0,
+            stuck: false,
             fault: Fault::None,
             writes: 0,
             noise: 0x9e37_79b9_7f4a_7c15,
@@ -94,7 +97,9 @@ impl Led for SimLed {
         if w.fault == Fault::DriverError {
             return Err(DriverError);
         }
-        w.led = rgb;
+        if !w.stuck {
+            w.led = rgb;
+        }
         w.writes += 1;
         Ok(())
     }

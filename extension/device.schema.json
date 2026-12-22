@@ -149,7 +149,50 @@
         "required": [
           "retryAfterMs"
         ]
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "reason": {
+                "const": "deferred"
+              }
+            },
+            "required": [
+              "reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "outcome": {
+                "const": "deferred"
+              }
+            },
+            "required": [
+              "retryAfterMs"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "reason": {
+                "const": "delivery_unknown"
+              }
+            },
+            "required": [
+              "reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "outcome": {
+                "const": "unknown"
+              }
+            }
+          }
+        }
+      ]
     },
     "Outcome": {
       "enum": [

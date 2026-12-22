@@ -107,7 +107,7 @@ live action.
 
 ### Results
 
-The result of a `tools/call` that can change the device MUST carry an
+Each complete result of a `tools/call` that can change the device MUST carry an
 `outcome` in `_meta["no.lindfors/device"]`:
 
 | Outcome | Meaning | `isError` |
@@ -166,11 +166,13 @@ a wall switch.
 
 A reading only counts if it could have come out differently:
 
-- The device MUST NOT report `verified` if the reading would have been the same
-  without the change. A lamp at 1% may be too dim for the sensor to tell from
-  one that is unplugged. That is `unverified`.
-- If the device can no longer check, for example because the sensor stopped
-  answering, it MUST stop reporting `verified`.
+- The device MUST NOT report `verified` if the reading would also have fitted
+  equipment that did nothing, or that still shows an earlier setting. A lamp at
+  1% may be too dim for the sensor to tell from one that is unplugged. That is
+  `unverified`. Repeating a command doesn't turn such a reading into evidence.
+- If a later reading no longer agrees, or the sensor stops answering, the device
+  MUST stop reporting `verified`. `checked_age_s` MUST only restart when a new
+  reading has been compared with the setting.
 - If a later step of an action fails, such as the end of a fade, the device
   MUST NOT report `verified` until the setting has been reached.
 
@@ -188,12 +190,13 @@ time, so it doesn't prove which command caused it.
 ### Previews
 
 A `tools/call` with `dryRun: true` predicts the result. The server MUST NOT
-actuate anything, start a lease, or record the idempotency key. The result
+actuate anything or start a lease. The result
 MUST carry `dryRun: true` in place of an `outcome`, also if it is an error.
 
 Invalid arguments give an error, as in a real call. With valid arguments the
 preview succeeds with `isError: false`, even if the device would refuse the
-call now. `admitted` then says so.
+call now. `admitted` then says so. A preview never asks for confirmation. For a
+`hazardous` tool, `admitted` is `false` with reason `needs_confirmation`.
 
 `structuredContent` holds the *current* state, so it still satisfies the output
 schema, plus a `preview` object:
@@ -237,6 +240,9 @@ What to do after `unknown` depends on `isError`:
 - **`false`: it was sent, but nothing can confirm it.** The same key returns
   `unknown` again and sends nothing. Sending again is a new action and needs a
   *new* key.
+
+The same goes for `mismatch`. After fixing the cause, such as plugging in the
+lamp, the client needs a new key to try again.
 
 A key applies to the whole server, across tools and connections. Servers
 remember a limited number of keys and may forget them in a restart, so a client

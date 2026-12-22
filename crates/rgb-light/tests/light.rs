@@ -377,9 +377,10 @@ fn a_fade_that_fails_midway_is_finished_later() {
     run(&mut l, 1_000, 1_500);
     world.borrow_mut().fault = Fault::DriverError;
     let events = run(&mut l, 1_510, 3_000);
-    assert_eq!(events, ["write_failed", "mismatch"]);
+    assert_eq!(events, ["write_failed"]);
     let (_, s) = call(&mut l, "read_state", &[], at(3_000)).unwrap();
-    assert_eq!(s["verification"], "mismatch", "it is still lit: {s}");
+    assert_eq!(s["outcome"], "failed", "it is still lit: {s}");
+    assert_eq!(s["verification"], "pending", "checked after the retry: {s}");
 
     world.borrow_mut().fault = Fault::None;
     assert_eq!(run(&mut l, 3_010, 10_000), ["write_recovered"]);
@@ -490,7 +491,7 @@ fn a_power_cut_with_a_failing_driver_is_not_verified() {
     world.borrow_mut().powered = false;
     world.borrow_mut().fault = Fault::DriverError;
     run(&mut l, 2_010, 6_000);
-    assert!(matches!(l.verification(), Verification::Mismatch { .. }));
+    assert_eq!(l.verification(), Verification::Unverified);
     world.borrow_mut().fault = Fault::None;
     assert_eq!(run(&mut l, 6_010, 10_000), ["external_change"]);
 }
@@ -563,7 +564,7 @@ fn a_reading_that_could_not_have_failed_does_not_verify() {
 }
 
 #[test]
-fn verified_ends_when_the_sensor_dies_and_returns_with_it() {
+fn verified_ends_when_the_sensor_dies() {
     let (world, mut l) = setup();
     call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
     run(&mut l, 0, 2_000);
@@ -577,8 +578,12 @@ fn verified_ends_when_the_sensor_dies_and_returns_with_it() {
     assert_eq!(s["verification"], "unverified");
     assert!(s.get("checked_age_s").is_none(), "{s}");
 
+    // Daylight may have changed meanwhile, so only a new check can confirm it.
     world.borrow_mut().fault = Fault::None;
     run(&mut l, 5_010, 8_000);
+    assert_eq!(l.verification(), Verification::Unverified);
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(8_000)).unwrap();
+    run(&mut l, 8_000, 9_000);
     assert_eq!(l.verification(), Verification::Verified);
 }
 
@@ -594,6 +599,226 @@ fn a_blink_that_never_happened_stays_failed() {
     let (_, s) = call(&mut l, "read_state", &[], at(9_000)).unwrap();
     assert_eq!(s["outcome"], "failed", "checking the setting says nothing");
     assert_eq!(s["effect"], Value::Null);
+}
+
+/// Turn on at 100 %, verify, then cut the power until the light notices.
+fn after_power_cut() -> (Room, Light, u64) {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+    run(&mut l, 0, 1_000);
+    world.borrow_mut().powered = false;
+    assert_eq!(run(&mut l, 1_010, 6_000), ["external_change"]);
+    (world, l, 6_010)
+}
+
+#[test]
+fn a_power_cut_stays_a_mismatch_until_the_next_setting() {
+    // The sensor drops out and returns.
+    let (world, mut l, t) = after_power_cut();
+    world.borrow_mut().fault = Fault::SensorDead;
+    run(&mut l, t, t + 3_000);
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, t + 3_010, t + 6_000);
+    assert!(matches!(l.verification(), Verification::Mismatch { .. }));
+
+    // An effect isn't a new setting.
+    let (_, mut l, t) = after_power_cut();
+    call(
+        &mut l,
+        "blink",
+        &[("rate_hz", Int(2)), ("count", Int(2))],
+        at(t),
+    )
+    .unwrap();
+    run(&mut l, t, t + 4_000);
+    assert!(matches!(l.verification(), Verification::Mismatch { .. }));
+
+    let (world, mut l, t) = after_power_cut();
+    world.borrow_mut().powered = true;
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(t)).unwrap();
+    run(&mut l, t, t + 1_000);
+    assert_eq!(l.verification(), Verification::Verified);
+}
+
+#[test]
+fn a_blinks_outcome_is_not_changed_by_a_later_power_cut() {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+    run(&mut l, 0, 1_000);
+    let args = [("rate_hz", Int(2)), ("count", Int(1))];
+    call(&mut l, "blink", &args, at(1_010)).unwrap();
+    run(&mut l, 1_010, 4_000);
+    world.borrow_mut().powered = false;
+    assert_eq!(run(&mut l, 4_010, 9_000), ["external_change"]);
+    let (_, s) = call(&mut l, "read_state", &[], at(9_000)).unwrap();
+    assert_eq!(s["outcome"], "applied");
+}
+
+#[test]
+fn a_light_that_drifts_is_no_longer_verified() {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+    run(&mut l, 0, 1_000);
+    world.borrow_mut().gain_lux = 180.0; // 45 %
+    run(&mut l, 1_010, 4_000);
+    assert_eq!(l.verification(), Verification::Unverified);
+    // Daylight that makes up for it proves nothing.
+    world.borrow_mut().ambient_lux += 180.0;
+    run(&mut l, 4_010, 8_000);
+    assert_eq!(l.verification(), Verification::Unverified);
+}
+
+#[test]
+fn repeating_a_command_is_not_evidence() {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+    run(&mut l, 0, 1_000);
+    world.borrow_mut().stuck = true;
+    for i in 1..4 {
+        let t = i * 2_000;
+        call(&mut l, "set_light", &[("brightness", Int(90))], at(t)).unwrap();
+        run(&mut l, t, t + 1_900);
+        assert_ne!(l.verification(), Verification::Verified, "attempt {i}");
+    }
+}
+
+#[test]
+fn slow_daylight_does_not_cause_a_false_verdict() {
+    let (world, mut l) = setup();
+    let set = |l: &mut Light, b, t| {
+        call(l, "set_light", &[("brightness", Int(b))], at(t)).unwrap();
+        run(l, t, t + 1_900);
+        l.verification()
+    };
+    assert_eq!(set(&mut l, 100, 0), Verification::Verified);
+    // The sun comes up while the light is on.
+    world.borrow_mut().ambient_lux = 300.0;
+    run(&mut l, 2_000, 4_000);
+    assert_eq!(set(&mut l, 40, 4_010), Verification::Verified);
+    assert_eq!(set(&mut l, 0, 6_000), Verification::Verified);
+    // An unplugged lamp doesn't pass because the room is bright.
+    world.borrow_mut().fault = Fault::Unplugged;
+    assert!(matches!(
+        set(&mut l, 100, 8_000),
+        Verification::Mismatch { .. }
+    ));
+    world.borrow_mut().ambient_lux = 700.0;
+    run(&mut l, 9_910, 12_000);
+    assert!(matches!(
+        set(&mut l, 100, 12_010),
+        Verification::Mismatch { .. }
+    ));
+    // Plugged in again, the same command confirms it.
+    world.borrow_mut().fault = Fault::None;
+    assert_eq!(set(&mut l, 100, 14_000), Verification::Verified);
+}
+
+#[test]
+fn errors_do_not_add_up_over_many_checks() {
+    let (_, mut l) = setup();
+    let levels = [100, 50, 80, 30, 95, 45];
+    for i in 0..600_u64 {
+        let args = [("brightness", Int(levels[i as usize % levels.len()]))];
+        call(&mut l, "set_light", &args, at(i * 1_000)).unwrap();
+        assert!(run(&mut l, i * 1_000, i * 1_000 + 990).is_empty(), "{i}");
+        assert_eq!(l.verification(), Verification::Verified, "{i}");
+    }
+}
+
+/// Change one thing at a time in the room, between random commands. Every
+/// fresh check is compared with what the lamp really gives off.
+#[test]
+fn verified_is_true_and_a_fresh_mismatch_is_real() {
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut rnd = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let (mut verified, mut mismatched) = (0, 0);
+    for case in 0..400 {
+        let (world, mut l) = setup();
+        let mut t = 0;
+        let mut log = vec![];
+        for _ in 0..25 {
+            // A verdict is about the moment of the reading, so let a running
+            // check finish before the room changes.
+            for _ in 0..100 {
+                if matches!(l.verification(), Verification::Pending { .. }) {
+                    let _ = l.poll(t, &mut String::new());
+                    t += 10;
+                }
+            }
+            let what = rnd(12);
+            log.push((t, what));
+            {
+                let mut w = world.borrow_mut();
+                match what {
+                    0 => w.powered = !w.powered,
+                    1 => w.fault = Fault::Unplugged,
+                    2 => w.fault = Fault::DeadGreen,
+                    3 => w.fault = Fault::SensorDead,
+                    4 => w.fault = Fault::DriverError,
+                    5 | 6 => w.fault = Fault::None,
+                    7 => w.ambient_lux = rnd(2_000) as f64,
+                    _ => {}
+                }
+            }
+            let b = ArgValue::Int(rnd(101) as i64);
+            let _ = match what {
+                8 | 9 => call(&mut l, "set_light", &[("brightness", b)], at(t)),
+                10 => {
+                    let args = [("brightness", b), ("fade_ms", Int(700))];
+                    call(&mut l, "set_light", &args, at(t))
+                }
+                11 => call(
+                    &mut l,
+                    "blink",
+                    &[("rate_hz", Int(3)), ("count", Int(2))],
+                    at(t),
+                ),
+                // Half of the changes in the room come without a command.
+                _ if rnd(2) == 0 => call(&mut l, "off", &[], at(t)),
+                _ => call(&mut l, "read_state", &[], at(t)),
+            };
+            for _ in 0..350 {
+                let before = l.verification();
+                let _ = l.poll(t, &mut String::new());
+                t += 10;
+                let now = l.verification();
+                if now == before {
+                    continue;
+                }
+                let w = world.borrow();
+                let real = w.gain_lux * w.emitted().luminance();
+                let want = w.gain_lux * l.state().value.rgb().luminance();
+                let noise = 0.04 * (w.ambient_lux + real.max(want)) + 5.0;
+                match now {
+                    Verification::Verified => {
+                        verified += 1;
+                        assert!(
+                            (real - want).abs() <= (0.25 * want).max(noise) + noise,
+                            "case {case}: verified {want}, really {real}: {log:?}"
+                        );
+                        assert!(want == 0.0 || real > 0.0, "case {case}: dark: {log:?}");
+                    }
+                    Verification::Mismatch { .. } if l.state().source == Source::Commanded => {
+                        mismatched += 1;
+                        assert!(
+                            (real - want).abs() > (0.25 * want - noise).max(0.0),
+                            "case {case}: mismatch {want}, really {real}: {log:?}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(
+        verified > 500 && mismatched > 100,
+        "{verified} {mismatched}"
+    );
 }
 
 #[test]

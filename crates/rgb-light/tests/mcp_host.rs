@@ -542,3 +542,26 @@ fn invalid_requests_are_protocol_errors() {
         assert_eq!(r["error"]["code"], -32602, "{r}");
     }
 }
+
+#[test]
+fn a_late_no_is_still_a_no() {
+    let (_, mut h) = host();
+    let first = h.handle(&strobe(1, 6.0, json!({})), 0).unwrap();
+    let answer = |action: &str| {
+        json!({
+            "requestState": first["result"]["requestState"],
+            "inputResponses": {"confirm": {"action": action, "content": {"approve": true}}},
+        })
+    };
+    let late = 3_600_000;
+    let r = h.handle(&strobe(2, 6.0, answer("decline")), late).unwrap();
+    assert_eq!(
+        r["result"]["_meta"][EXTENSION_ID]["reason"],
+        "confirmation_declined"
+    );
+    let r = h.handle(&strobe(3, 6.0, answer("accept")), late).unwrap();
+    assert_eq!(
+        r["result"]["resultType"], "input_required",
+        "a late yes isn't"
+    );
+}
