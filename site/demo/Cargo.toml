@@ -1,6 +1,6 @@
 [package]
 name = "site-demo"
-description = "The MCP server and the simulated light, for the project's web page"
+description = "The MCP server with two simulated devices, for the project's web page"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,5 +12,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+atlas-ezo = { path = "../../crates/atlas-ezo", features = ["sim"] }
 mcp_rs.workspace = true
+ph-meter = { path = "../../crates/ph-meter" }
 rgb-light = { path = "../../crates/rgb-light", features = ["sim"] }
