@@ -35,6 +35,9 @@ pub struct World {
     pub gain_lux: f64,
     /// The LED keeps its colour, although the driver accepts writes.
     pub stuck: bool,
+    /// What the sensor sees instead of the LED's light now, to simulate one
+    /// that takes time to react.
+    pub seen: Option<Rgb>,
     /// Injected fault.
     pub fault: Fault,
     /// Number of LED writes (to check that nothing was driven).
@@ -50,6 +53,7 @@ impl Default for World {
             ambient_lux: 40.0,
             gain_lux: 400.0,
             stuck: false,
+            seen: None,
             fault: Fault::None,
             writes: 0,
             noise: 0x9e37_79b9_7f4a_7c15,
@@ -114,7 +118,7 @@ impl LightSensor for SimSensor {
         if w.fault == Fault::SensorDead {
             return None;
         }
-        let lux = w.ambient_lux + w.gain_lux * w.emitted().luminance();
+        let lux = w.ambient_lux + w.gain_lux * w.seen.unwrap_or(w.emitted()).luminance();
         let j = w.jitter();
         Some(lux * (1.0 + j))
     }

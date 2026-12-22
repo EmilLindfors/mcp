@@ -364,10 +364,11 @@ fn state_resource_reads_live_verification_without_actuating() {
         0,
     )
     .unwrap();
-    let writes = rig.world.borrow().writes;
-    for (time, verification) in [(0, "pending"), (500, "mismatch")] {
-        rig.clock.set(time);
-        h.poll(time);
+    for (time, verification) in [(0, "pending"), (1_000, "mismatch")] {
+        while rig.clock.get() < time {
+            h.poll(rig.clock.get()); // moves the clock
+        }
+        let writes = rig.world.borrow().writes;
         let r = h.handle(&read, time).unwrap();
         assert_eq!(r["result"]["resultType"], "complete");
         assert_eq!(r["result"]["ttlMs"], 0);
@@ -375,8 +376,8 @@ fn state_resource_reads_live_verification_without_actuating() {
         assert_eq!(contents["uri"], *uri);
         let state: Value = serde_json::from_str(contents["text"].as_str().unwrap()).unwrap();
         assert_eq!(state["verification"], verification);
+        assert_eq!(rig.world.borrow().writes, writes);
     }
-    assert_eq!(rig.world.borrow().writes, writes);
     rig.mute.set(true);
     let r = h.handle(&read, 600).unwrap();
     assert_eq!(r["error"]["code"], -32603, "never return a cached value");
@@ -461,14 +462,19 @@ fn repeating_a_lost_call_with_its_key_acts_exactly_once() {
         } else {
             &rig.mute
         };
+        let args = &mut [("brightness", Int(70))].into_iter();
+        d.call("set_light", args, CallMeta::default(), &mut String::new())
+            .unwrap();
+        while rig.clock.get() < 1_000 {
+            d.poll(0, &mut String::new()); // until the light has checked itself
+        }
         let before = rig.world.borrow().writes;
         let mut send = || {
             let meta = CallMeta {
                 idempotency_key: Some(7),
                 ..CallMeta::default()
             };
-            let args = &mut [("brightness", Int(70))].into_iter();
-            d.call("set_light", args, meta, &mut String::new())
+            d.call("off", &mut std::iter::empty(), meta, &mut String::new())
         };
         lost.set(true);
         assert_eq!(send(), Err(CallError::UnknownDelivery));

@@ -160,6 +160,9 @@ MUST contain these fields next to those the device defines:
 | `verification` | Whether a reading agrees with the setting the device last tried to reach: `pending` (a check is coming), `verified`, `mismatch` or `unverified` (no useful check is possible) |
 | `checked_age_s` | Seconds since the reading behind `verified` or `mismatch`. Required with those two |
 
+A call that ends in `failed` leaves all these fields describing the previous
+setting, because that is what the equipment still shows.
+
 `source: measured` with `verification: mismatch` means that the device reports
 what it measured, and that this isn't what it was set to. Someone may have used
 a wall switch.

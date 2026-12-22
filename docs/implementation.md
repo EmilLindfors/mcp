@@ -48,16 +48,19 @@ accepts it once.
 
 ## Behaviour of the devices
 
-- **Light:** measures just before a change and about 200 ms after it, and judges
-  the difference, so slow changes in daylight don't matter. If it doesn't know
-  what the lamp gave off before, it switches off for 200 ms to find out. If a
-  write fails, it retries until the LED shows the reported state. A setting too
-  dim or too close to the last one to measure is `unverified`. While idle it can
-  lose `verified` but never regain it without a new command. If the room
-  goes dark, it switches off for 200 ms to tell a power cut from fading
-  daylight, and emits `external_change`. `blink` (at most 3 Hz) and the
-  hazardous `strobe` (3.5–10 Hz) are separate tools, so the safety class stays
-  static. The thresholds are illustrative.
+- **Light:** the only evidence is how much darker it gets when the LED goes off,
+  measured within half a second. So after each command that leaves it lit, the
+  light goes off for 200 ms, and you see a short blink. `off` is `verified` if
+  the light drops as much as it should. A fade to dark, an `off` that changes
+  nothing and a setting too dim to measure stay `unverified`. Daylight, late
+  replies and earlier readings never count as evidence.
+
+  While idle, the light can lose `verified` but not regain it. If the room goes
+  dark, it uses the same blink to tell a power cut from fading daylight, and
+  emits `external_change`. If a write fails, it retries until the LED shows the
+  reported state. `blink` (at most 3 Hz) and the hazardous `strobe` (3.5–10 Hz)
+  are separate tools, so the safety class stays static. The thresholds are
+  illustrative.
 - **Heat pump:** sends infrared and never gets an answer, so every action ends
   in `unknown` and the state stays `unverified`. It waits three minutes after
   each power-off before it starts again, but forgets this on restart.

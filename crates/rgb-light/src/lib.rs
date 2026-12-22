@@ -4,10 +4,10 @@
 //! read-back. It's the test device for the parts of the device extension
 //! the heat pump couldn't exercise:
 //!
-//! - **Verification.** The device reads the sensor before a change and after it
-//!   settles, and compares the difference with what the LED should add. The
-//!   result moves from `pending` to `verified`, `mismatch` (dead channel,
-//!   unplugged strip) or `unverified` (too small a change to tell).
+//! - **Verification.** After a change settles, the light goes off for a moment
+//!   and measures how much darker it gets. The result moves from `pending` to
+//!   `verified`, `mismatch` (dead channel, unplugged strip) or `unverified` (too
+//!   dim to tell). Switching off is checked by the drop it causes.
 //! - **External changes.** While idle the device keeps checking. If the room
 //!   goes dark while the light should be on (a wall switch, a power cut), it
 //!   goes off for a moment to rule out that only the daylight faded. If the
@@ -156,7 +156,7 @@ impl Calibration {
     }
 }
 
-/// How two readings near `lux` compare with a target contribution of the LED.
+/// How closely a reading has to agree with what the LED should add.
 #[derive(Debug, Clone, Copy)]
 struct Margin {
     /// Largest difference that still counts as a match.
@@ -176,22 +176,21 @@ impl Margin {
     }
 }
 
-/// The LED and the sensor just before the LED was changed. The check
-/// compares with this, so slow changes in daylight don't matter.
+/// The LED was switched off at once, rather than faded. This is the only
+/// evidence the light accepts: two readings so close together that the
+/// difference comes from the LED and not from daylight.
 #[derive(Debug, Clone, Copy)]
-struct Baseline {
-    output: Rgb,
-    /// Light the LED added: measured if `known`, otherwise what it should add.
-    led: f64,
-    known: bool,
-    lux: f64,
+struct SwitchedOff {
+    from: Rgb,
+    lit_lux: f64,
+    at_ms: u64,
 }
 
 /// Time for the LED and sensor to settle before verifying (a BH1750 in
 /// high-resolution mode integrates for about 120 ms).
 pub const SETTLE_MS: u64 = 200;
-/// Checks in a row before the light switches off briefly to measure afresh.
-const MAX_CHAINED: u8 = 8;
+/// Longest time between the two readings of a check.
+const MAX_GAP_MS: u64 = 500;
 /// How often the idle light checks for external changes.
 pub const MONITOR_MS: u64 = 1_000;
 
@@ -460,15 +459,14 @@ pub struct RgbLight<L, S> {
     measured: Option<Observed<f64>>,
     /// Time of the reading behind `verified` or `mismatch`.
     checked_ms: u64,
-    /// What to compare the pending check with. `None` if there was no reading.
-    base: Option<Baseline>,
-    /// Light the LED was last measured to add at this setting.
-    led_lux: Option<f64>,
-    /// Checks since the LED was last seen dark. Each builds on the one before,
-    /// so their errors add up.
-    chained: u8,
-    /// Brightest reading in that chain, which sets the size of the error.
-    chain_lux: f64,
+    /// That reading, to notice when the light no longer agrees with it.
+    checked_lux: f64,
+    /// When the output last changed.
+    changed_ms: u64,
+    switched_off: Option<SwitchedOff>,
+    /// Light the LED was last measured to add. It only decides when to look
+    /// again, and is never evidence.
+    shining_lux: Option<f64>,
     /// The last command was a setting, so a reading can still decide
     /// `last_outcome`. A reading says nothing about an effect or a refusal.
     outcome_open: bool,
@@ -500,10 +498,10 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
             verification: Verification::Unverified,
             measured: None,
             checked_ms: 0,
-            base: None,
-            led_lux: None,
-            chained: 0,
-            chain_lux: 0.0,
+            checked_lux: 0.0,
+            changed_ms: 0,
+            switched_off: None,
+            shining_lux: None,
             outcome_open: false,
             cal: None,
             fade: None,
@@ -522,12 +520,12 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
     /// answer or barely sees the LED; verification then stays `unverified`.
     pub fn calibrate(&mut self, settle: &mut dyn FnMut()) -> Option<Calibration> {
         self.probe = None;
-        self.base = None;
-        self.led_lux = None;
-        let _ = self.drive(Rgb::OFF);
+        self.switched_off = None;
+        self.shining_lux = None;
+        let _ = self.drive(Rgb::OFF, 0);
         settle();
         let ambient = self.sensor.read_lux();
-        let _ = self.drive(Rgb::WHITE);
+        let _ = self.drive(Rgb::WHITE, 0);
         settle();
         let white = self.sensor.read_lux();
         // If this fails, `poll` finishes the job.
@@ -557,15 +555,31 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         self.output
     }
 
-    fn drive(&mut self, rgb: Rgb) -> Result<(), DriverError> {
+    fn drive(&mut self, rgb: Rgb, now: u64) -> Result<(), DriverError> {
+        let going_dark = rgb == Rgb::OFF && self.output != Rgb::OFF;
+        let lit_lux = if going_dark && self.cal.is_some() {
+            self.read_sensor(now)
+        } else {
+            None
+        };
         self.led.write(rgb)?;
-        self.output = rgb;
+        if rgb != self.output {
+            self.switched_off = lit_lux.map(|lit_lux| SwitchedOff {
+                from: self.output,
+                lit_lux,
+                at_ms: now,
+            });
+            self.changed_ms = now;
+            self.output = rgb;
+        }
         Ok(())
     }
 
     fn apply(&mut self, next: LightState, fade_ms: u64, now: u64) -> Outcome {
         let to = next.rgb();
-        self.take_baseline(now);
+        // Nothing changes if it is already off, so what is known still holds.
+        let still_off =
+            next.rgb() == self.output && !next.on && self.verification == Verification::Verified;
         // Stop whatever is running even if the write fails. `poll` then
         // brings the LED back to the state still being reported.
         self.effect = None;
@@ -573,7 +587,10 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         self.probe = None;
         let from = self.output;
         // Start a fade by writing its first step, so a dead driver fails the call.
-        if self.drive(if fade_ms > 0 { from } else { to }).is_err() {
+        if self
+            .drive(if fade_ms > 0 { from } else { to }, now)
+            .is_err()
+        {
             self.next_write_ms = now + REVERT_RETRY_MS;
             self.last_outcome = Outcome::Failed;
             self.outcome_open = false;
@@ -593,7 +610,9 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
             at_ms: now,
             source: Source::Commanded,
         };
-        self.schedule_check(now + fade_ms + SETTLE_MS);
+        if !still_off {
+            self.schedule_check(now + fade_ms + SETTLE_MS);
+        }
         // The device drove its own output; the sensor may upgrade this later.
         self.last_outcome = Outcome::Applied;
         Outcome::Applied
@@ -609,57 +628,24 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         Some(lux)
     }
 
-    /// Call before changing the LED. While a check is pending the sensor may
-    /// not have settled, so the earlier baseline stays.
-    fn take_baseline(&mut self, now: u64) {
-        if matches!(self.verification, Verification::Pending { .. }) {
-            return;
-        }
-        let Some(cal) = self.cal else { return };
-        self.base = None;
-        if self.effect.is_some() {
-            return; // the sensor can't follow the flashes
-        }
-        let Some(lux) = self.read_sensor(now) else {
-            return;
-        };
-        // An older measurement only holds while the light still agrees with it.
-        let measured = self.led_lux.filter(|led| {
-            self.verification == Verification::Verified
-                && self.chained < MAX_CHAINED
-                && (lux - cal.ambient_lux - led).abs() <= Margin::new(0.0, lux).matching
-        });
-        let dark = self.output == Rgb::OFF;
-        if dark {
-            self.chained = 0;
-            self.chain_lux = 0.0;
-        }
-        self.base = Some(Baseline {
-            output: self.output,
-            led: measured.filter(|_| !dark).unwrap_or(cal.led(self.output)),
-            known: measured.is_some() || dark,
-            lux,
-        });
-    }
-
     fn schedule_check(&mut self, at_ms: u64) {
         self.dark_reads = 0;
         if self.state.source == Source::Measured {
             // Someone else changed the light. An effect doesn't undo that.
             return;
         }
-        self.led_lux = None;
+        self.shining_lux = None;
         self.verification = match self.cal {
             Some(_) => Verification::Pending { at_ms },
             None => Verification::Unverified,
         };
     }
 
-    /// Finish a check in which the LED was measured to add `led` lux.
-    fn conclude(&mut self, verdict: Verification, led: f64, now: u64) {
+    /// Finish a check that compared a reading of `lux` with the setting.
+    fn conclude(&mut self, verdict: Verification, lux: f64, now: u64) {
         self.verification = verdict;
-        self.led_lux = Some(led.max(0.0));
         self.checked_ms = now;
+        self.checked_lux = lux;
         if self.outcome_open {
             self.last_outcome = match verdict {
                 Verification::Verified => Outcome::Verified,
@@ -668,9 +654,15 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         }
     }
 
-    fn cannot_tell(&mut self) {
-        self.verification = Verification::Unverified;
-        self.led_lux = None;
+    /// How much darker it got when the LED was switched off just now.
+    fn measure_drop(&mut self, now: u64) -> Option<(SwitchedOff, f64)> {
+        let before = self.switched_off.take()?;
+        let dark_lux = self.read_sensor(now)?;
+        if now > before.at_ms + MAX_GAP_MS {
+            return None;
+        }
+        self.set_ambient(dark_lux);
+        Some((before, dark_lux))
     }
 
     fn requested_state(&self, args: &Args<'_>) -> Result<LightState, Reject> {
@@ -711,11 +703,10 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         } else {
             Rgb::WHITE
         };
-        self.take_baseline(now);
         self.fade = None;
         self.probe = None;
         self.outcome_open = false;
-        if self.drive(self.output).is_err() {
+        if self.drive(self.output, now).is_err() {
             self.next_write_ms = now + REVERT_RETRY_MS;
             self.last_outcome = Outcome::Failed;
             return Outcome::Failed;
@@ -852,52 +843,39 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         w.write_str("}}}")
     }
 
-    /// Check a command by how much the light changed.
-    fn verify(&mut self, now: u64, w: &mut dyn Write) -> Option<&'static str> {
-        let base = self.base.take();
-        let (Some(cal), Some(lux)) = (self.cal, self.read_sensor(now)) else {
-            self.cannot_tell();
-            return None;
-        };
-        let rgb = self.state.value.rgb();
-        let target = cal.led(rgb);
-        let visible = target > Margin::new(target, lux).distinct;
-        // Without a measured starting point, only a full drop to dark counts:
-        // a weak LED can't have added more than it should.
-        if let Some(b) = base.filter(|b| b.known || rgb == Rgb::OFF) {
-            let ambient = b.lux - b.led;
-            let led = lux - ambient;
-            let margin = Margin::new(target, lux.max(b.lux));
-            self.chain_lux = self.chain_lux.max(lux).max(b.lux);
-            if (led - target).abs() <= margin.matching {
-                // The reading only counts if it would have been different with
-                // a dead LED, or one still showing the previous setting.
-                let same = b.known && b.output == rgb;
-                let changed = (target - b.led).abs() > margin.distinct;
-                if (same || changed) && (visible || rgb == Rgb::OFF) {
-                    self.set_ambient(ambient);
-                    self.chained += 1;
-                    self.conclude(Verification::Verified, led, now);
-                    return None;
-                }
-            } else if b.known && (led - target).abs() > Margin::new(target, self.chain_lux).distinct
-            {
-                self.set_ambient(ambient);
-                let verdict = Verification::Mismatch {
-                    expected_lux: ambient + target,
-                    measured_lux: lux,
-                };
-                self.conclude(verdict, led, now);
-                return self.event("mismatch", now, w);
+    /// Check a command. Switching off is checked by the drop it caused, and
+    /// anything else by switching off for a moment.
+    fn verify(&mut self, now: u64) {
+        let settled_ms = self.changed_ms + SETTLE_MS;
+        if now < settled_ms {
+            self.verification = Verification::Pending { at_ms: settled_ms };
+            return;
+        }
+        self.verification = Verification::Unverified;
+        let Some(cal) = self.cal else { return };
+        if self.output == Rgb::OFF {
+            let Some((before, dark_lux)) = self.measure_drop(now) else {
+                return;
+            };
+            let expected = cal.led(before.from);
+            let margin = Margin::new(expected, before.lit_lux.max(dark_lux));
+            let drop = before.lit_lux - dark_lux;
+            // Without a full drop, the LED may have been dark before, or may
+            // still be lit.
+            if expected > margin.distinct && (drop - expected).abs() <= margin.matching {
+                self.conclude(Verification::Verified, dark_lux, now);
             }
-            self.cannot_tell();
-            return None;
+            return;
         }
-        // It isn't known what the LED showed before. Switch it off to find out.
-        if !visible || !self.start_probe(lux, true, now) {
-            self.cannot_tell();
+        let Some(lux) = self.read_sensor(now) else {
+            return;
+        };
+        let target = cal.led(self.output);
+        if target > Margin::new(target, lux).distinct && !self.start_probe(true, now) {
+            self.verification = Verification::Pending {
+                at_ms: now + REVERT_RETRY_MS,
+            };
         }
-        None
     }
 
     fn set_ambient(&mut self, lux: f64) {
@@ -906,32 +884,25 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         }
     }
 
-    /// Watch the idle light. This can lower confidence but never raise it,
+    /// Watch the idle light. This can end `verified` but never cause it,
     /// because daylight can make up for a dead lamp.
     fn monitor(&mut self, now: u64) {
         let Some(cal) = self.cal else { return };
-        let Some(lux) = self.read_sensor(now) else {
-            if self.verification == Verification::Verified {
-                self.cannot_tell();
-            }
-            return;
-        };
+        let target = cal.led(self.output);
+        let lux = self.read_sensor(now);
+        let agrees = lux
+            .is_some_and(|lux| (lux - self.checked_lux).abs() <= Margin::new(target, lux).matching);
+        if self.verification == Verification::Verified && !agrees {
+            self.verification = Verification::Unverified;
+        }
+        let Some(lux) = lux else { return };
         if !self.state.value.on {
             // Track daylight drift while the LED is dark.
             self.set_ambient(0.8 * cal.ambient_lux + 0.2 * lux);
             return;
         }
-        let target = cal.led(self.output);
-        let led = self.led_lux.unwrap_or(target);
-        let margin = Margin::new(led, lux);
-        if self.verification == Verification::Verified {
-            if (lux - cal.ambient_lux - target).abs() <= margin.matching {
-                self.checked_ms = now;
-            } else {
-                self.cannot_tell();
-            }
-        }
-        if led <= margin.distinct || lux - cal.ambient_lux >= 0.3 * led {
+        let led = self.shining_lux.unwrap_or(target);
+        if led <= Margin::new(led, lux).distinct || lux - cal.ambient_lux >= 0.3 * led {
             self.dark_reads = 0;
             return;
         }
@@ -940,24 +911,16 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
             self.dark_reads = 0;
             // Either the light lost power or only the daylight faded. If the
             // driver fails, this tries again later.
-            self.start_probe(lux, false, now);
+            self.start_probe(false, now);
         }
     }
 
     /// Switch the LED off for a moment. False if the driver failed.
-    fn start_probe(&mut self, lux: f64, commanded: bool, now: u64) -> bool {
-        let Some(cal) = self.cal else { return false };
-        let base = Baseline {
-            output: self.output,
-            led: cal.led(self.output),
-            known: false,
-            lux,
-        };
-        if self.drive(Rgb::OFF).is_err() {
+    fn start_probe(&mut self, commanded: bool, now: u64) -> bool {
+        if self.drive(Rgb::OFF, now).is_err() {
             return false;
         }
         let at_ms = now + SETTLE_MS;
-        self.base = Some(base);
         self.probe = Some(Probe { at_ms, commanded });
         self.verification = Verification::Pending { at_ms };
         true
@@ -970,25 +933,27 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         w: &mut dyn Write,
     ) -> Option<&'static str> {
         self.probe = None;
-        let lit = self.base.take().map(|b| b.lux);
-        let dark = self.read_sensor(now);
+        self.verification = Verification::Unverified;
         let mut event = None;
-        if let (Some(cal), Some(lit), Some(dark)) = (self.cal, lit, dark) {
-            self.set_ambient(dark);
-            self.chained = 0;
-            self.chain_lux = lit;
-            let target = cal.led(self.state.value.rgb());
-            let led = lit - dark;
-            let margin = Margin::new(target, lit.max(dark));
+        if let (Some(cal), Some((before, dark_lux))) = (self.cal, self.measure_drop(now)) {
+            let lit_lux = before.lit_lux;
+            let target = cal.led(before.from);
+            let drop = lit_lux - dark_lux;
+            let margin = Margin::new(target, lit_lux.max(dark_lux));
             let mismatch = Verification::Mismatch {
-                expected_lux: dark + target,
-                measured_lux: lit,
+                expected_lux: dark_lux + target,
+                measured_lux: lit_lux,
             };
-            if target <= margin.distinct {
-                self.cannot_tell();
-            } else if (led - target).abs() <= margin.matching {
-                self.conclude(Verification::Verified, led, now);
-            } else if !commanded && led < (0.04 * dark).max(5.0).max(0.1 * target) {
+            self.shining_lux = Some(drop.max(0.0));
+            // The dark reading doesn't describe the light as it is now.
+            let dark_reading = self.measured.replace(Observed {
+                value: lit_lux,
+                at_ms: before.at_ms,
+                source: Source::Measured,
+            });
+            if (drop - target).abs() <= margin.matching {
+                self.conclude(Verification::Verified, lit_lux, now);
+            } else if !commanded && drop < (margin.distinct - margin.matching).max(0.1 * target) {
                 // Someone else turned it off. Report what we measure, not what
                 // we sent. The LED stays off when the power returns.
                 self.state = Observed {
@@ -999,27 +964,18 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
                     at_ms: now,
                     source: Source::Measured,
                 };
-                self.conclude(mismatch, 0.0, now);
+                self.measured = dark_reading;
+                self.conclude(mismatch, dark_lux, now);
                 self.guard.cancel_lease(&SET_LIGHT);
                 self.restore = None;
                 return self.event("external_change", now, w);
-            } else if (led - target).abs() > margin.distinct {
-                self.conclude(mismatch, led, now);
+            } else if (drop - target).abs() > margin.distinct {
+                self.conclude(mismatch, lit_lux, now);
                 event = Some("mismatch");
-            } else {
-                self.cannot_tell();
             }
-        } else {
-            self.cannot_tell();
         }
         if self.settle(now).is_err() {
-            // Still off. Check again once it is back on.
-            self.base = dark.map(|lux| Baseline {
-                output: Rgb::OFF,
-                led: 0.0,
-                known: true,
-                lux,
-            });
+            // Still off. `poll` tries again, and then checks again.
             self.schedule_check(self.next_write_ms + SETTLE_MS);
             event = Some("write_failed");
         }
@@ -1029,7 +985,7 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
     /// Make the LED show `state` once nothing is animating. A failed write is
     /// owed, and retried until it succeeds or a newer command replaces it.
     fn settle(&mut self, now: u64) -> Result<(), DriverError> {
-        if self.drive(self.state.value.rgb()).is_err() {
+        if self.drive(self.state.value.rgb(), now).is_err() {
             self.next_write_ms = now + REVERT_RETRY_MS;
             self.last_outcome = Outcome::Failed;
             return Err(DriverError);
@@ -1163,7 +1119,9 @@ impl<L: Led, S: LightSensor> Device for RgbLight<L, S> {
         if let Some(mut e) = self.effect {
             if now >= e.next_ms {
                 e.lit = !e.lit;
-                let lost = self.drive(if e.lit { e.color } else { Rgb::OFF }).is_err();
+                let lost = self
+                    .drive(if e.lit { e.color } else { Rgb::OFF }, now)
+                    .is_err();
                 e.toggles_left -= 1;
                 e.next_ms += e.half_period_ms;
                 if lost || e.toggles_left == 0 {
@@ -1187,7 +1145,7 @@ impl<L: Led, S: LightSensor> Device for RgbLight<L, S> {
         if let Some(f) = self.fade {
             let t = (now.saturating_sub(f.start_ms)) as f64 / f.dur_ms as f64;
             if t < 1.0 {
-                let _ = self.drive(f.from.lerp(f.to, t));
+                let _ = self.drive(f.from.lerp(f.to, t), now);
                 return None;
             }
             self.fade = None;
@@ -1220,7 +1178,7 @@ impl<L: Led, S: LightSensor> Device for RgbLight<L, S> {
         if let Verification::Pending { at_ms } = self.verification {
             if now >= at_ms {
                 self.next_check_ms = now + MONITOR_MS;
-                return self.verify(now, w);
+                self.verify(now);
             }
             return None;
         }
