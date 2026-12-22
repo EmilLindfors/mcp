@@ -9,32 +9,22 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "sim")]
-extern crate std;
-
 use core::fmt::{self, Write};
 
-use embedded_hal::i2c::{Error, ErrorKind, I2c, NoAcknowledgeSource};
+use atlas_ezo::{CHIPS, Chip, Exchange, Line, Point, SHORT_MS, Status};
+use embedded_hal::i2c::I2c;
 use mcp_device::desc::{Field, Param, ParamKind, SafetyClass, Tool, find};
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
-use mcp_device::json::{Escaper, SliceWriter};
+use mcp_device::json::Escaper;
 use mcp_device::outcome::Outcome;
 use mcp_device::units::{self, Unit};
 use mcp_device::validate::{ArgValue, Args, Reject, validate};
-
-pub mod ezo;
-#[cfg(feature = "sim")]
-pub mod sim;
-
-use ezo::{CHIPS, Chip, Point, SHORT_MS};
 
 /// Most readings in one watch, which can't be stopped. Takes about a minute.
 pub const MAX_SAMPLES: i64 = 60;
 /// Longest read.
 pub const MAX_READ: usize = 32;
-/// How long a circuit may stay busy after its answer was due.
-const PATIENCE_MS: u64 = 2000;
 const RETRY_MS: u64 = 100;
 /// Addresses that aren't reserved.
 const ADDRESSES: core::ops::RangeInclusive<u8> = 0x08..=0x77;
@@ -286,91 +276,6 @@ pub const TOOLS: &[Tool] = &[
     },
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Status {
-    Running {
-        due_ms: u64,
-        give_up_ms: u64,
-    },
-    Done,
-    Refused,
-    /// The address wasn't acknowledged, so nothing was sent.
-    NoAnswer,
-    BusError,
-    /// Something was sent, or the driver can't tell.
-    CutOff,
-    NotReady,
-    NoData,
-    NotANumber,
-    Garbled,
-}
-
-impl Status {
-    fn name(self) -> &'static str {
-        match self {
-            Status::Running { .. } => "running",
-            Status::Done => "done",
-            Status::Refused => "refused",
-            Status::NoAnswer => "no_answer",
-            Status::BusError => "bus_error",
-            Status::CutOff => "cut_off",
-            Status::NotReady => "not_ready",
-            Status::NoData => "no_data",
-            Status::NotANumber => "not_a_number",
-            Status::Garbled => "garbled",
-        }
-    }
-}
-
-impl<E: Error> From<E> for Status {
-    fn from(error: E) -> Self {
-        match error.kind() {
-            ErrorKind::NoAcknowledge(NoAcknowledgeSource::Address) => Status::NoAnswer,
-            ErrorKind::NoAcknowledge(_) => Status::CutOff,
-            _ => Status::BusError,
-        }
-    }
-}
-
-/// Short text, without an allocator.
-struct Line<const N: usize> {
-    bytes: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> Line<N> {
-    fn new(text: fmt::Arguments<'_>) -> Self {
-        let mut bytes = [0; N];
-        let mut writer = SliceWriter::new(&mut bytes);
-        let _ = writer.write_fmt(text);
-        let len = writer.as_bytes().len();
-        Self { bytes, len }
-    }
-
-    /// An answer, up to its closing zero. Anything unreadable becomes `?`.
-    fn from_answer(answer: &[u8]) -> Self {
-        let mut line = Self {
-            bytes: [0; N],
-            len: 0,
-        };
-        for (to, from) in line.bytes.iter_mut().zip(answer) {
-            if *from == 0 {
-                break;
-            }
-            *to = match from {
-                b' '..=b'~' => *from,
-                _ => b'?',
-            };
-            line.len += 1;
-        }
-        line
-    }
-
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
-    }
-}
-
 /// The first value of each reading.
 #[derive(Default)]
 struct Samples {
@@ -414,60 +319,49 @@ impl Samples {
 
 /// What a circuit was last told, and what came back.
 struct Job {
-    chip: &'static Chip,
-    command: Line<24>,
-    wait_ms: u32,
+    exchange: Exchange,
     /// Whether this changes the calibration.
     calibrates: bool,
     started_ms: u64,
-    status: Status,
-    /// The circuit has the whole command.
-    sent: bool,
-    /// Only in a watch: ask for the reading again, since it's lost.
-    again: bool,
     answer: Line<48>,
     answered_ms: u64,
     /// Of a watch: readings still to come, including this one.
     left: u32,
     samples: Option<Samples>,
+    /// A reading in a watch wasn't a number.
+    not_a_number: bool,
 }
 
 impl Job {
     /// Time until the last answer, while there is one to wait for.
     fn ready_in_ms(&self, now: u64) -> Option<u64> {
-        let Status::Running { due_ms, .. } = self.status else {
-            return None;
-        };
-        let more = u64::from(self.left.saturating_sub(1)) * u64::from(self.wait_ms);
-        Some(due_ms.saturating_sub(now) + more)
-    }
-
-    /// Whether it ended without saying if the command was carried out.
-    fn may_have_changed(&self) -> bool {
-        !matches!(
-            self.status,
-            Status::Running { .. } | Status::Done | Status::Refused | Status::NoAnswer
-        ) || (self.status == Status::NoAnswer && self.sent)
+        let due = self.exchange.due_in_ms(now)?;
+        let more = u64::from(self.left.saturating_sub(1)) * u64::from(self.exchange.wait_ms());
+        Some(due + more)
     }
 
     fn write(&self, now: u64, w: &mut dyn Write) -> fmt::Result {
         write!(
             w,
             "{{\"status\":\"{}\",\"chip\":\"{}\",\"command\":\"{}\",\"sent\":{}",
-            self.status.name(),
-            self.chip.name,
-            self.command.as_str(),
-            self.sent
+            match self.not_a_number {
+                true => "not_a_number",
+                false => self.exchange.status().name(),
+            },
+            self.exchange.chip().name,
+            self.exchange.command(),
+            self.exchange.sent()
         )?;
         if let Some(ready) = self.ready_in_ms(now) {
             write!(w, ",\"ready_in_ms\":{ready}")?;
         }
-        if self.calibrates && self.may_have_changed() {
+        if self.calibrates && self.exchange.is_unclear() {
             w.write_str(",\"hint\":\"The calibration may have changed. Check it with ezo_ask and ezo_watch\"")?;
         }
-        if self.answer.len > 0 {
+        let answer = self.answer.as_str();
+        if !answer.is_empty() {
             w.write_str(",\"answer\":\"")?;
-            Escaper(&mut &mut *w).write_str(self.answer.as_str())?;
+            Escaper(&mut &mut *w).write_str(answer)?;
             let age = now.saturating_sub(self.answered_ms);
             write!(w, "\",\"answer_age_ms\":{age}")?;
         }
@@ -501,83 +395,40 @@ impl<I: I2c> Bench<I> {
 
     /// Tell a circuit something. Its answer comes later.
     fn start(&mut self, order: Order, now: u64) {
-        let mut job = Job {
-            chip: order.chip,
-            command: order.command,
-            wait_ms: order.wait_ms,
+        let (i2c, chip) = (&mut self.i2c, order.chip);
+        let exchange = match order.samples {
+            Some(_) => Exchange::reading(i2c, chip, false, now),
+            None => Exchange::once(i2c, chip, order.command, order.wait_ms, now),
+        };
+        self.job = Some(Job {
+            exchange,
             calibrates: order.calibrates,
             started_ms: now,
-            status: Status::Done,
-            sent: false,
-            again: false,
-            answer: Line::from_answer(&[]),
+            answer: Line::empty(),
             answered_ms: now,
             left: order.samples.unwrap_or(1),
             samples: order.samples.map(|_| Samples::default()),
-        };
-        job.status = self.send(&mut job, now, now + u64::from(order.wait_ms) + PATIENCE_MS);
-        self.job = Some(job);
+            not_a_number: false,
+        });
     }
 
-    fn send(&mut self, job: &mut Job, now: u64, give_up_ms: u64) -> Status {
-        let command = job.command.as_str().as_bytes();
-        let result = self.i2c.write(job.chip.address, command);
-        job.sent = result.is_ok();
-        match result {
-            Ok(()) => Status::Running {
-                due_ms: now + u64::from(job.wait_ms),
-                give_up_ms,
-            },
-            Err(error) => error.into(),
-        }
-    }
-
-    /// Fetch an answer that is due, or in a watch, ask again if that failed.
-    fn receive(&mut self, job: &mut Job, give_up_ms: u64, now: u64) {
-        let mut frame = [0; 40];
-        if job.again {
-            let status = self.send(job, now, give_up_ms);
-            job.again = !job.sent;
-            job.status = or_retry(status, give_up_ms, now);
-            return;
-        }
-        let result = self.i2c.read(job.chip.address, &mut frame);
-        let [code, answer @ ..] = &frame;
-        let status = match (result, code) {
-            (Err(error), _) => or_retry(error.into(), give_up_ms, now),
-            (Ok(()), 1) => Status::Done,
-            (Ok(()), 2) => Status::Refused,
-            (Ok(()), 254) => or_retry(Status::NotReady, give_up_ms, now),
-            // After a failed read, the answer may be gone.
-            (Ok(()), 255) if job.samples.is_some() => {
-                job.again = true;
-                or_retry(Status::NoData, give_up_ms, now)
-            }
-            (Ok(()), 255) => Status::NoData,
-            _ => Status::Garbled,
-        };
-        job.status = status;
-        if status != Status::Done {
-            return;
-        }
-        job.answer = Line::from_answer(answer);
+    /// Keep an answer that just came. In a watch, ask for the next one.
+    fn keep(&mut self, now: u64) {
+        let Some(job) = &mut self.job else { return };
+        job.answer = Line::new(format_args!("{}", job.exchange.answer()));
         job.answered_ms = now;
         job.left = job.left.saturating_sub(1);
         let Some(samples) = &mut job.samples else {
             return;
         };
-        let first = job.answer.as_str().split(',').next().unwrap_or("");
-        let Ok(value) = first.trim().parse() else {
-            job.status = Status::NotANumber;
+        let Some(value) = job.exchange.number() else {
+            job.not_a_number = true;
             return;
         };
         let ms = now.saturating_sub(job.started_ms);
         samples.add(value, ms as f64 / 60_000.0);
         if job.left > 0 {
-            let give_up_ms = now + u64::from(job.wait_ms) + PATIENCE_MS;
-            let status = self.send(job, now, give_up_ms);
-            job.again = !job.sent;
-            job.status = or_retry(status, give_up_ms, now);
+            job.exchange = Exchange::reading(&mut self.i2c, job.exchange.chip(), true, now);
         }
     }
 
@@ -681,7 +532,7 @@ impl Order {
     fn new(args: &Args<'_>) -> Result<Self, Reject> {
         let chip = args
             .variant("chip")
-            .and_then(ezo::chip)
+            .and_then(atlas_ezo::chip)
             .ok_or(Reject::Missing("chip"))?;
         let mut order = Order {
             chip,
@@ -733,18 +584,6 @@ fn calibration(chip: &Chip, point: &Point, args: &Args<'_>) -> Result<Line<24>, 
         point.command,
         text.as_str()
     )))
-}
-
-/// Try again soon after a failure, as long as there is time.
-fn or_retry(status: Status, give_up_ms: u64, now: u64) -> Status {
-    match status {
-        Status::Running { .. } => status,
-        _ if now >= give_up_ms => status,
-        _ => Status::Running {
-            due_ms: now + RETRY_MS,
-            give_up_ms,
-        },
-    }
 }
 
 /// What usually has this address.
@@ -838,27 +677,24 @@ impl<I: I2c> Device for Bench<I> {
         let _ = self.write_state(now, out);
         Ok(match (&self.job, tool.safety.read_only()) {
             (_, true) => Outcome::Applied,
-            (Some(job), false) if job.status == Status::NoAnswer => Outcome::Failed,
+            (Some(job), false) if job.exchange.status() == Status::NoAnswer => Outcome::Failed,
             // It has the command, but hasn't said whether it accepts it.
             _ => Outcome::Unknown,
         })
     }
 
     fn poll(&mut self, now_ms: u64, out: &mut dyn Write) -> Option<&'static str> {
-        let mut job = self.job.take()?;
-        if let Status::Running { due_ms, give_up_ms } = job.status {
-            if now_ms >= due_ms {
-                self.receive(&mut job, give_up_ms, now_ms);
-                let finished = !matches!(job.status, Status::Running { .. });
-                self.job = Some(job);
-                if finished {
-                    let _ = self.write_state(now_ms, out);
-                    return Some("answer");
-                }
-                return None;
-            }
+        let job = self.job.as_mut()?;
+        if !job.exchange.poll(&mut self.i2c, now_ms) {
+            return None;
         }
-        self.job = Some(job);
-        None
+        if job.exchange.status() == Status::Done {
+            self.keep(now_ms);
+        }
+        if self.job.as_ref()?.exchange.due_in_ms(now_ms).is_some() {
+            return None;
+        }
+        let _ = self.write_state(now_ms, out);
+        Some("answer")
     }
 }

@@ -11,7 +11,7 @@ use std::vec::Vec;
 
 use embedded_hal::i2c::{ErrorKind, ErrorType, I2c, NoAcknowledgeSource, Operation};
 
-use crate::ezo::{self, Chip, SHORT_MS};
+use crate::{CHIPS, Chip, SHORT_MS};
 
 /// What's wrong with the setup.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -54,12 +54,13 @@ pub struct World {
     transfers: u32,
 }
 
-/// The simulated bus.
+/// The simulated bus. A clone is the same bus, for example after a restart.
+#[derive(Clone)]
 pub struct SimBus(Rc<RefCell<World>>);
 
 /// A bus with all four circuits. The probes are in air, or in pH 7 buffer.
 pub fn bus(fault: Fault) -> (Rc<RefCell<World>>, SimBus) {
-    let chips = ezo::CHIPS
+    let chips = CHIPS
         .iter()
         .map(|kind| {
             let truth = match kind.name {
@@ -155,7 +156,10 @@ impl SimChip {
         let mut wait = SHORT_MS;
         let known = ["info", "status", "calibration"].map(|q| self.kind.question(q));
         let own = |q: &str| self.kind.question(q).map(str::to_ascii_lowercase);
-        let answer = if lower == "r" {
+        let compensated = lower
+            .strip_prefix("rt,")
+            .is_some_and(|t| t.parse::<f64>().is_ok());
+        let answer = if lower == "r" || (compensated && self.kind.name == "ph") {
             wait = self.kind.reading_ms;
             Some(self.reading(now, fault))
         } else if let Some(point) = point {

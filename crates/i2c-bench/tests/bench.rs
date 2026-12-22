@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use atlas_ezo::sim::{Fault, SimBus, World, bus};
 use i2c_bench::Bench;
-use i2c_bench::sim::{Fault, SimBus, World, bus};
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
 use mcp_device::outcome::Outcome;

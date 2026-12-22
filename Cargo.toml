@@ -7,6 +7,7 @@ members = [
     "crates/mcp-embedded",
     "crates/heatpump",
     "crates/rgb-light",
+    "crates/atlas-ezo",
     "crates/i2c-bench",
     "crates/mcp-host",
     "crates/mcp-serial",

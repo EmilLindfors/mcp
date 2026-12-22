@@ -1,0 +1,17 @@
+[package]
+name = "atlas-ezo"
+description = "Atlas Scientific EZO circuits over I2C, without waiting for them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+# A simulated bus with circuits and probes (std).
+sim = []
+
+[dependencies]
+embedded-hal = "1"

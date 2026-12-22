@@ -1,7 +1,7 @@
 //! The I2C tools with simulated Atlas circuits, over MCP stdio.
 //!
 //! ```sh
-//! cargo run -p i2c-bench --features sim --example bench_stdio
+//! cargo run -p i2c-bench --example bench_stdio
 //! ```
 //!
 //! The pH probe starts in pH 7 buffer. To move a probe while it runs, write a
@@ -9,8 +9,8 @@
 //!
 //! `BENCH_SIM_FAULT=uart_mode|bus_stuck|worn_probe|loose_wire` breaks something.
 
+use atlas_ezo::sim::{Fault, bus};
 use i2c_bench::Bench;
-use i2c_bench::sim::{Fault, bus};
 use mcp_host::{Host, serve_stdio};
 
 fn main() {
