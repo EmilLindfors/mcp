@@ -29,7 +29,7 @@ pub fn string(w: &mut impl Write, s: &str) -> fmt::Result {
 }
 
 /// Escapes JSON string content (no surrounding quotes).
-struct Escaper<'w, W: Write>(&'w mut W);
+pub struct Escaper<'w, W: Write>(pub &'w mut W);
 
 impl<W: Write> Write for Escaper<'_, W> {
     fn write_str(&mut self, s: &str) -> fmt::Result {

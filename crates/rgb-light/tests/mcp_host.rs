@@ -12,7 +12,7 @@ fn host() -> (Room, H) {
     let (world, led, sensor) = room();
     let mut light = RgbLight::new(led, sensor);
     light.calibrate(&mut || {}).unwrap();
-    (world, Host::with_secret(light, [7; 32]))
+    (world, Host::new(light))
 }
 
 fn modern_meta(elicitation: bool) -> Value {
@@ -41,7 +41,6 @@ fn legacy_session() {
     let (_, mut h) = host();
     let r = h.handle(&req(1, "initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "old", "version": "1"}})), 0).unwrap();
     assert_eq!(r["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(h.legacy_version(), Some("2025-11-25"));
     assert!(
         h.handle(
             &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),

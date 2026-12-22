@@ -1,0 +1,18 @@
+[package]
+name = "mcp-embedded"
+description = "MCP server for microcontrollers, with the device extension: no_std, no allocator, JSON-RPC and Streamable HTTP without sockets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords = ["mcp", "no_std", "embedded", "iot"]
+categories = ["embedded", "no-std"]
+
+[dependencies]
+mcp-device.workspace = true
+
+[dev-dependencies]
+heatpump = { path = "../heatpump" }
+rgb-light = { path = "../rgb-light", features = ["sim"] }
+serde_json = "1"
