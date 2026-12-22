@@ -7,10 +7,14 @@ publish = false
 [features]
 dcp = []
 hmac = ["dcp", "dcp-device/hmac"]
+# The MCP server over HTTP, with the RGB light.
+mcp = ["dep:mcp_rs", "dep:rgb-light"]
 
 [dependencies]
 dcp-device = { path = "../crates/dcp-device" }
 dcp-wire = { path = "../crates/dcp-wire" }
+mcp_rs = { path = "../crates/mcp_rs", optional = true }
+rgb-light = { path = "../crates/rgb-light", optional = true }
 
 [target.'cfg(target_arch = "arm")'.dependencies]
 cortex-m-rt = "0.7"

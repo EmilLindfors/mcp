@@ -1,0 +1,24 @@
+# Publishes site/ on GitHub Pages. Only when someone starts it by hand.
+name: Publish the web page
+on: workflow_dispatch
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/configure-pages@v6
+      - run: rustup update stable && rustup default stable && rustup target add wasm32-unknown-unknown
+      - run: site/build.sh
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: target/site
+      - id: deploy
+        uses: actions/deploy-pages@v5

@@ -40,11 +40,18 @@ use mcp_rs::mcp_device::{
     ArgValue, Decision, Field, Guard, Outcome, Param, ParamKind, SafetyClass, Tool, desc,
 };
 
-const STATE: &[Field] = &[Field {
-    name: "on",
-    description: "Whether the relay is on.",
-    kind: ParamKind::Bool,
-}];
+const STATE: &[Field] = &[
+    Field {
+        name: "on",
+        description: "Whether the relay is on.",
+        kind: ParamKind::Bool,
+    },
+    Field {
+        name: "source",
+        description: "`commanded`: this is what it was told, and nothing has measured it.",
+        kind: ParamKind::Enum(&["commanded"]),
+    },
+];
 
 static TOOLS: [Tool; 2] = [
     // Clients can also read this one as a resource.
@@ -120,7 +127,7 @@ impl Device for Relay {
             }
             _ => return Err(CallError::UnknownTool),
         };
-        let _ = write!(out, "{{\"on\":{}}}", self.on);
+        let _ = write!(out, "{{\"on\":{},\"source\":\"commanded\"}}", self.on);
         Ok(outcome)
     }
 

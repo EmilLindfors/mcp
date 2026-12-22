@@ -1,0 +1,16 @@
+[package]
+name = "site-demo"
+description = "The MCP server and the simulated light, for the project's web page"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mcp_rs.workspace = true
+rgb-light = { path = "../../crates/rgb-light", features = ["sim"] }
