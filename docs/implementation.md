@@ -9,6 +9,7 @@ this implementation.
 | Part | Crates | Runs on |
 |---|---|---|
 | MCP over stdio, confirmation, resources | `mcp-host` | Host (`std`) |
+| The same on the official Rust SDK | `interop/rmcp-server` | Host (`std`) |
 | Serial link to a device | `mcp-gateway`, `mcp-serial` | Host, device |
 | Tool descriptions, validation, policy | `mcp-device` | Device (`no_std`, no heap) |
 | Devices | `rgb-light`, `heatpump` | Device or simulator |
@@ -18,8 +19,11 @@ One static tool table drives argument checking, the policy guard and the
 The host adds the metadata.
 
 An MCP session and the physical state have different lifetimes. Leases, sensor
-readings and recent keys live on the device, so disconnecting a client never
-cancels a pending restoration.
+readings and recent keys live on the device. A device behind the serial link
+therefore ends its leases without a client. A device inside a stdio server, such
+as the simulators, stops with that server when the client leaves. **Its leases
+don't end and its effects stop halfway**, so don't connect real hardware this
+way.
 
 ## Protocol versions
 
@@ -34,6 +38,43 @@ the same device call and the same guard. Differences for older clients:
 `device://local/state` maps to a parameterless, read-only `read_state` tool.
 Device events go to stderr. There are no subscriptions.
 
+## On the official SDK
+
+`interop/rmcp-server` serves the same devices with `rmcp`, the official Rust
+MCP SDK. The SDK handles the protocol, and the server adds only what the
+extension defines. It needs no change to the SDK.
+
+The device has its own thread, so slow hardware doesn't block the protocol, and
+leases end without a request. While the hardware blocks, nothing else happens on
+that thread, so a lease can then end late.
+
+- If the thread dies during an action, or the device describes its state in
+  invalid JSON, the outcome is `unknown` with reason `delivery_unknown`. Without
+  a device, the server exits.
+- When the client leaves, a tool call that has started is finished. Calls that
+  are still waiting are started for up to five more seconds, then dropped. A call
+  that is cancelled before it starts does nothing.
+- Events are logged to stderr. Lines are lost if the client doesn't read them.
+
+Its tests send the same requests to both servers and compare the replies. Known
+differences from `mcp-host`:
+
+- **A repeated name in a JSON object isn't noticed.** The SDK's parser keeps the
+  last value, so `"dryRun": true, "dryRun": false` acts. `mcp-host` refuses such
+  a message with `-32700`.
+- The SDK is stricter about the envelope. It gives `-32600` for a wrong
+  `jsonrpc` version or `id`, and `-32602` for a client that sends neither
+  `initialize` nor `_meta`. It gives no reply to invalid JSON or a cancelled
+  call, and has no `ping` on 2026-07-28.
+- After `initialize`, the SDK accepts `_meta: null`.
+- `resources/read` without a `uri` gives `-32601` instead of `-32602`. Malformed
+  confirmation fields give `-32602`, also on tools that need no confirmation.
+- Clients on older versions also see the extension advertised, and the SDK
+  accepts `2024-11-05` too.
+- Closing stdin before the first request is an error.
+- Open confirmations are kept in memory under a random ID instead of being
+  signed.
+
 ## Limits
 
 | What | Value |
@@ -43,7 +84,7 @@ Device events go to stderr. There are no subscriptions.
 | Outstanding confirmations | 32, valid for 5 minutes, lost when the host restarts |
 | Retry after a failed write or restoration | Every 5 seconds |
 
-The host signs each confirmation request with a per-process HMAC key and
+`mcp-host` signs each confirmation request with a per-process HMAC key and
 accepts it once.
 
 ## Behaviour of the devices
@@ -106,6 +147,14 @@ python3 interop/device_stdio.py
 cargo run --manifest-path interop/rmcp/Cargo.toml
 ```
 
+The harness can also test the server on the official SDK:
+
+```sh
+cargo build --manifest-path interop/rmcp-server/Cargo.toml
+cargo run --manifest-path interop/rmcp/Cargo.toml -- \
+  interop/rmcp-server/target/debug/{light,heat_pump}
+```
+
 `device_stdio.py` previews and sends a command to an unplugged light, and reads
 back `mismatch`. The Rust harness does this with both devices and both protocol
 versions. The heat pump's infrared is blocked, which it can't detect, so it
@@ -115,10 +164,8 @@ output schema and the extension's schema.
 ## Next steps
 
 1. Run the light on an ESP32 with a BH1750 or photoresistor.
-2. Serve a device with an official MCP SDK. MCP requires a reference
-   implementation in one before it reviews an extension.
-3. Discuss the extension with an MCP working or interest group. Tool
+2. Discuss the extension with an MCP working or interest group. Tool
    Annotations and Triggers & Events are closest. Every official extension
    needs such a group.
-4. If it becomes official: move to the `io.modelcontextprotocol` prefix and the
+3. If it becomes official: move to the `io.modelcontextprotocol` prefix and the
    Apache 2.0 licence. This repository uses MIT.
