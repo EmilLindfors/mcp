@@ -14,8 +14,13 @@ const NONE: u16 = u16::MAX;
 pub trait Memory {
     /// The last record that was saved, or anything else if there is none.
     fn load(&mut self) -> [u8; RECORD];
-    /// Returns whether it's saved. The old record may be lost if it isn't.
-    fn save(&mut self, record: &[u8; RECORD]) -> bool;
+    /// Remove the record, before the calibration changes. Returns whether it's
+    /// surely gone. Called in [`Device::call`](mcp_device::device::Device::call).
+    fn forget(&mut self) -> bool;
+    /// Keep a new record. It may be written later, or not at all: then the date is
+    /// lost, but never wrong. Called in
+    /// [`Device::poll`](mcp_device::device::Device::poll), which must be quick.
+    fn save(&mut self, record: &[u8; RECORD]);
 }
 
 /// One solution.

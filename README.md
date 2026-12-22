@@ -37,6 +37,8 @@ across resets.
 | [`mcp-host`](crates/mcp-host) | Runs `mcp-embedded` on a computer, over stdio or HTTP |
 | [`mcp-serial`](crates/mcp-serial) | Binary binding of MCP tool calls over DCP v0.3 framing (COBS + CRC + CBOR), for devices on serial links: no JSON parser on the device, tool-table digest for drift detection |
 | [`mcp-gateway`](crates/mcp-gateway) | Serves a serial-attached device as an MCP server on stdio; a silent device yields outcome `unknown` for actions |
+| [`atlas-ezo`](crates/atlas-ezo) | Atlas Scientific EZO circuits over I2C, without waiting for them. Has simulated ones for tests |
+| [`ph-meter`](crates/ph-meter) | A pH meter that also says when its probe was calibrated, and how |
 | [`i2c-bench`](crates/i2c-bench) | Tools for setting up I2C sensors over MCP: find them, watch their readings and calibrate them. Knows the Atlas Scientific EZO circuits |
 | [`firmware/esp32c6-light`](firmware/esp32c6-light) | ESP32-C6 firmware: onboard WS2812 + optional BH1750, by itself over WiFi or through `mcp-gateway` over USB (builds; not yet run on hardware) |
 | [`heatpump`](crates/heatpump) | Second test device: an IR heat pump that never acknowledges. Exercises outcome `unknown`, state that stays `unverified`, dry-run, leases and compressor protection with a mock IR sink |

@@ -55,6 +55,7 @@ pub struct World {
     pub log: Vec<String>,
     chips: Vec<SimChip>,
     transfers: u32,
+    followed: String,
 }
 
 /// The simulated bus. A clone is the same bus, for example after a restart.
@@ -89,11 +90,30 @@ pub fn bus(fault: Fault) -> (Rc<RefCell<World>>, SimBus) {
         log: vec![],
         chips,
         transfers: 0,
+        followed: String::new(),
     }));
     (world.clone(), SimBus(world))
 }
 
 impl World {
+    /// Move probes as a file says, with lines such as `ph 4.00`, if it has changed.
+    pub fn follow(&mut self, path: &str) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        if text == self.followed {
+            return;
+        }
+        for line in text.lines() {
+            let probe = line.split_once(' ');
+            if let Some((chip, Ok(value))) = probe.map(|(c, v)| (c, v.trim().parse())) {
+                std::eprintln!("[sim] {chip} probe is now in {value}");
+                self.put(chip, value);
+            }
+        }
+        self.followed = text;
+    }
+
     /// Remove a circuit from the bus.
     pub fn unplug(&mut self, chip: &str) {
         self.chips.retain(|c| c.kind.name != chip);

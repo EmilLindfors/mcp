@@ -30,11 +30,17 @@ impl Memory for Flash {
         *self.0.borrow()
     }
 
-    fn save(&mut self, record: &[u8; RECORD]) -> bool {
+    fn forget(&mut self) -> bool {
+        if self.1.get() {
+            *self.0.borrow_mut() = [0xff; RECORD];
+        }
+        self.1.get()
+    }
+
+    fn save(&mut self, record: &[u8; RECORD]) {
         if self.1.get() {
             *self.0.borrow_mut() = *record;
         }
-        self.1.get()
     }
 }
 
@@ -307,6 +313,30 @@ fn a_power_cut_during_a_calibration_loses_the_date() {
     let ph = s.state()["calibration"]["ph"].take();
     assert_eq!(ph["status"], "calibrated");
     assert!(ph.get("at").is_none());
+}
+
+#[test]
+fn a_date_that_was_not_saved_is_lost_but_never_wrong() {
+    let mut s = setup();
+    s.calibrate_fully();
+    s.wait(30);
+    UNIX.set(Some(TODAY + 5 * DAY));
+    s.calibrate("high", 10.0).unwrap();
+    s.flash.1.set(false);
+    s.wait(5);
+    assert_eq!(s.state()["calibration"]["ph"]["at"], "2026-12-22");
+    s.restart();
+    assert!(s.state()["calibration"]["ph"].get("at").is_none());
+}
+
+#[test]
+fn frost_is_not_used_to_correct_the_ph() {
+    let mut s = setup();
+    s.world.borrow_mut().put("rtd", -5.0);
+    s.wait(60);
+    let state = s.state();
+    assert_eq!(state["temperature_compensated"], false, "{state}");
+    assert_eq!(s.sent("RT,0.00"), 0);
 }
 
 #[test]

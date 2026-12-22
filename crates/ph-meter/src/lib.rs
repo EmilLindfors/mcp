@@ -13,6 +13,7 @@
 
 mod date;
 mod record;
+pub mod sntp;
 
 use core::fmt::{self, Write};
 
@@ -273,7 +274,9 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
             Ask::Temperature
         } else {
             self.next_ms = now + EVERY_MS;
-            let fresh = self.temperature.is_some_and(|t| t.is_fresh(now));
+            // Water, not a sensor that lies in the frost.
+            let usable = |t: Reading| t.is_fresh(now) && (0.0..=100.0).contains(&t.value);
+            let fresh = self.temperature.is_some_and(usable);
             Ask::Ph {
                 compensated: fresh && self.can_compensate,
             }
@@ -284,7 +287,9 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
 
     fn ask(&mut self, ask: Ask, now: u64) -> Exchange {
         let (i2c, ph, rtd) = (&mut self.i2c, self.ph_chip, self.rtd_chip);
+        // As integers, since formatting a float takes over 1 KB of stack.
         let temperature = self.temperature.map_or(25.0, |t| t.value);
+        let centi = (temperature * 100.0 + 0.5) as u16;
         let (chip, command, wait) = match ask {
             Ask::Calibration => (ph, Line::new(format_args!("Cal,?")), SHORT_MS),
             Ask::Slope => (ph, Line::new(format_args!("Slope,?")), SHORT_MS),
@@ -292,7 +297,7 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
             Ask::Temperature => (rtd, Line::new(format_args!("R")), rtd.reading_ms),
             Ask::Ph { compensated: false } => (ph, Line::new(format_args!("R")), ph.reading_ms),
             Ask::Ph { compensated: true } => {
-                let command = Line::new(format_args!("RT,{temperature:.2}"));
+                let command = Line::new(format_args!("RT,{}.{:02}", centi / 100, centi % 100));
                 (ph, command, ph.reading_ms)
             }
             Ask::Calibrate => {
@@ -301,8 +306,12 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
                     centi_ph: 700,
                     result: RUNNING,
                 });
-                let (name, value) = (POINTS[attempt.point], f64::from(attempt.centi_ph) / 100.0);
-                let command = Line::new(format_args!("Cal,{name},{value:.2}"));
+                let (name, centi) = (POINTS[attempt.point], attempt.centi_ph);
+                let command = Line::new(format_args!(
+                    "Cal,{name},{}.{:02}",
+                    centi / 100,
+                    centi % 100
+                ));
                 // Never twice.
                 return Exchange::once(i2c, ph, command, ph.calibrate_ms, now);
             }
@@ -314,6 +323,8 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
     fn finish(&mut self, ask: Ask, exchange: &Exchange, now: u64) -> Option<&'static str> {
         let status = exchange.status();
         let done = status == Status::Done;
+        // An answer that can't be read isn't one.
+        let problem = if done { Status::Garbled } else { status };
         let reading = exchange
             .number()
             .filter(|_| done)
@@ -332,7 +343,7 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
                 self.next_ms = now;
             }
             Ask::Ph { compensated } => {
-                self.problem = (!done).then_some(status);
+                self.problem = reading.is_none().then_some(problem);
                 if let Some(reading) = reading {
                     self.recent[self.readings % STEADY_READINGS] = reading.value;
                     self.readings += 1;
@@ -346,7 +357,7 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
             Ask::Calibration => {
                 let count = exchange.answer().rsplit(',').next();
                 self.points = count.filter(|_| done).and_then(|n| n.trim().parse().ok());
-                self.problem = self.points.is_none().then_some(status);
+                self.problem = self.points.is_none().then_some(problem);
             }
             Ask::Slope => {
                 // Old firmware may not know the question.
@@ -409,8 +420,7 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
         self.unsaved = false;
         let slope = self.slope.as_ref().map_or("", |slope| slope.as_str());
         self.record.slope = Record::slope_of(slope);
-        // If that fails, it's known until the next start, and unknown after it.
-        let _ = self.memory.save(&self.record.to_bytes());
+        self.memory.save(&self.record.to_bytes());
     }
 
     fn calibrate(&mut self, args: &Args<'_>, meta: &CallMeta) -> Result<(), CallError> {
@@ -457,7 +467,7 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
             return Err(CallError::Policy(Decision::NeedsConfirmation));
         }
         // If the power fails halfway, the old date must not be believed.
-        if !self.memory.save(&Record::default().to_bytes()) {
+        if !self.memory.forget() {
             return Err(CallError::Transmit);
         }
         self.waiting = true;

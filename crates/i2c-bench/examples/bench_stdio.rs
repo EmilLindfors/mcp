@@ -23,27 +23,12 @@ fn main() {
         Ok(other) => panic!("unknown BENCH_SIM_FAULT {other}"),
     };
     let probes = std::env::var("BENCH_SIM_PROBES").ok();
-    let mut seen = String::new();
     let (world, i2c) = bus(fault);
     serve_stdio(Host::new(Bench::new(i2c)), move |_, now| {
         let mut world = world.borrow_mut();
         world.now_ms = now;
-        let Some(text) = probes
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-        else {
-            return;
-        };
-        if text != seen {
-            for line in text.lines() {
-                if let Some((chip, value)) = line.split_once(' ') {
-                    if let Ok(value) = value.trim().parse() {
-                        eprintln!("[sim] {chip} probe is now in {value}");
-                        world.put(chip, value);
-                    }
-                }
-            }
-            seen = text;
+        if let Some(path) = &probes {
+            world.follow(path);
         }
     });
 }
