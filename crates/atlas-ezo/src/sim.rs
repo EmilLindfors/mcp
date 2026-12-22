@@ -31,6 +31,8 @@ pub enum Fault {
     Forgetful,
     /// Calibration is refused.
     Refuses,
+    /// The pH circuit never has an answer about its slope.
+    NoSlope,
 }
 
 /// One circuit with its probe.
@@ -183,6 +185,10 @@ impl SimChip {
             }
         });
         let mut wait = SHORT_MS;
+        if fault == Fault::NoSlope && lower == "slope,?" {
+            self.answer = None;
+            return;
+        }
         if fault == Fault::Refuses && point.is_some() {
             self.answer = Some((now + u64::from(wait), 2, String::new()));
             return;

@@ -631,3 +631,112 @@ fn an_approval_does_not_go_to_the_next_circuit() {
     assert_eq!(s.sent("Cal,high"), 1);
     assert_eq!(result(&s.state()), "failed");
 }
+
+#[test]
+fn a_quick_swap_is_noticed() {
+    for with_temperature in [true, false] {
+        for (seconds, moment) in (1..=9).flat_map(|s| (0..12).map(move |m| (s, m * 170))) {
+            let mut s = setup();
+            if !with_temperature {
+                s.world.borrow_mut().unplug("rtd");
+            }
+            s.calibrate_fully();
+            s.wait(30);
+            s.wait_ms(moment);
+            s.world.borrow_mut().fault = Fault::UartMode;
+            s.wait(seconds);
+            s.world.borrow_mut().fault = Fault::None;
+            calibrate_elsewhere(&mut s);
+            // Try to add a point at once, before the regular check.
+            let accepted = moment % 340 == 0 && s.calibrate("high", 10.0).is_ok();
+            s.wait(70);
+            let state = s.state();
+            if accepted {
+                assert_eq!(result(&state), "failed");
+                assert_eq!(s.sent("Cal,high,10.00"), 1);
+            }
+            // And after the check.
+            s.calibrate("high", 10.0).unwrap();
+            s.wait(5);
+            for state in [state, s.state()] {
+                let ph = &state["calibration"]["ph"];
+                assert_eq!(ph["status"], "calibrated");
+                assert!(
+                    ph.get("at").is_none() && ph.get("points").is_none(),
+                    "{state}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn checking_the_circuit_does_not_disturb_anything() {
+    let mut s = setup();
+    s.calibrate_fully();
+    s.wait(30);
+    let before = s.sent("Slope,?");
+    for _ in 0..3000 {
+        s.wait_ms(100);
+        let state = s.state();
+        assert_eq!(state["calibration"]["ph"]["at"], "2026-12-22");
+        assert_eq!(state["steady"], true);
+    }
+    assert_eq!(s.sent("Slope,?") - before, 5);
+}
+
+#[test]
+fn a_repeated_key_without_a_reading_is_not_called_a_failure() {
+    let mut s = setup();
+    s.put(7.0);
+    let ask = |s: &mut Setup, key| {
+        let args = [
+            ("point", ArgValue::Str("mid")),
+            ("ph", ArgValue::Number(7.0)),
+        ];
+        let meta = CallMeta {
+            now_ms: s.now,
+            confirmed: true,
+            idempotency_key: Some(key),
+            ..CallMeta::default()
+        };
+        s.meter
+            .call("calibrate", &mut args.into_iter(), meta, &mut String::new())
+    };
+    ask(&mut s, 1).unwrap();
+    s.wait(5);
+    s.world.borrow_mut().fault = Fault::UartMode;
+    s.wait(15);
+    assert_eq!(ask(&mut s, 1), Err(CallError::UnknownDelivery));
+    assert_eq!(ask(&mut s, 2), Err(CallError::Transmit));
+}
+
+#[test]
+fn one_date_in_the_future_hides_all() {
+    let mut s = setup();
+    s.put(7.0);
+    UNIX.set(Some(TODAY + 900 * DAY));
+    s.calibrate("mid", 7.0).unwrap();
+    s.put(4.0);
+    UNIX.set(Some(TODAY));
+    s.calibrate("low", 4.0).unwrap();
+    s.wait(5);
+    let ph = &s.state()["calibration"]["ph"];
+    assert_eq!(ph["points"], json!([4, 7]));
+    assert!(ph.get("at").is_none());
+}
+
+#[test]
+fn a_circuit_that_does_not_tell_its_slope_can_be_calibrated() {
+    let mut s = setup();
+    s.world.borrow_mut().fault = Fault::NoSlope;
+    s.put(7.0);
+    s.calibrate("mid", 7.0).unwrap();
+    s.wait(8);
+    let state = s.state();
+    assert_eq!(result(&state), "done");
+    assert_eq!(
+        state["calibration"],
+        json!({"ph": {"status": "calibrated"}})
+    );
+}

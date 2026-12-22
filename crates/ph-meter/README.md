@@ -46,10 +46,14 @@ solution. The pH of a solution depends on its temperature, as its label shows.
 - **It never guesses.** The meter leaves out the date and the points if:
   - it didn't know the time during the calibration,
   - the power failed before they were saved,
-  - the result of a calibration was unclear, or
+  - the circuit stopped answering before the calibration was confirmed,
+  - the result of a calibration was unclear,
+  - the circuit doesn't report its slope and offset, or
   - the circuit reports another slope than it did then, so it's another circuit or
     someone else has calibrated it. A new calibration with exactly the same slope
     and offset isn't noticed.
+- **A swapped circuit is noticed within about a minute**, and always before a
+  calibration.
 - **`at` is a UTC date**, so it can be the day before for a calibration at night. It's
   also left out while the clock says it's in the future.
 - **`due` appears only if you set how often to calibrate.** It depends on the use.
