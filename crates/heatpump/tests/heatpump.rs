@@ -1,19 +1,21 @@
+use std::cell::Cell;
+
 use heatpump::*;
-use mcp_device::Outcome;
 use mcp_device::fnv1a64;
 use mcp_device::guard::Decision;
 use mcp_device::validate::ArgValue::{self, Int, Number, Str};
 use mcp_device::validate::Reject;
+use mcp_device::{Outcome, Source};
 
 #[derive(Default)]
 struct MockIr {
     sent: Vec<Command>,
-    fail: bool,
+    fail: Cell<bool>,
 }
 
 impl IrSink for MockIr {
     fn send(&mut self, cmd: &Command) -> Result<(), IrError> {
-        if self.fail {
+        if self.fail.get() {
             return Err(IrError);
         }
         self.sent.push(*cmd);
@@ -212,7 +214,7 @@ fn idempotent_retry_does_not_resend() {
 #[test]
 fn transmit_failure_is_not_unknown() {
     let mut hp = HeatPump::new(MockIr {
-        fail: true,
+        fail: true.into(),
         ..Default::default()
     });
     assert_eq!(
@@ -225,6 +227,116 @@ fn transmit_failure_is_not_unknown() {
         "state not updated when nothing was sent"
     );
     assert_eq!(s.last_outcome, Outcome::Failed);
+}
+
+#[test]
+fn boot_state_is_an_assumption_until_something_is_sent() {
+    let mut hp = HeatPump::new(MockIr::default());
+    assert_eq!(hp.snapshot(0).state.source, Source::Estimated);
+    let s = hp.call("power_off", [], at(0)).unwrap();
+    assert_eq!(s.state.source, Source::Commanded);
+}
+
+#[test]
+fn failed_restore_is_retried_until_the_ir_driver_recovers() {
+    let mut hp = HeatPump::new(MockIr::default());
+    let boost = [
+        ("mode", Str("heat")),
+        ("target", Int(30)),
+        ("for_min", Int(1)),
+    ];
+    hp.call("set_climate", boost, at(0)).unwrap();
+
+    hp.ir().fail.set(true);
+    let failed = hp.poll(MIN).expect("reports the failed restore");
+    assert!(failed.state.value.power, "the heater is still running");
+    assert_eq!(failed.last_outcome, Outcome::Failed);
+    assert_eq!(hp.poll(MIN + 10), None, "backs off between attempts");
+
+    hp.ir().fail.set(false);
+    let restored = (1..=60)
+        .find_map(|s| hp.poll(MIN + s * 1_000))
+        .expect("restored once the driver works again");
+    assert!(!restored.state.value.power);
+    assert_eq!(hp.poll(10 * MIN), None, "restored once");
+}
+
+#[test]
+fn preview_predicts_policy_without_transmitting() {
+    let mut hp = HeatPump::new(MockIr::default());
+    let dry = |t| CallMeta {
+        dry_run: true,
+        idempotency_key: Some(1),
+        ..at(t)
+    };
+    let boost = [
+        ("mode", Str("cool")),
+        ("target", Int(18)),
+        ("for_min", Int(5)),
+    ];
+    let s = hp.call("set_climate", boost, dry(0)).unwrap();
+    let p = s.preview.unwrap();
+    assert!(!s.state.value.power, "the state is still the current one");
+    assert_eq!((p.command.mode, p.command.target_c), (Mode::Cool, 18));
+    assert!(matches!(p.decision, Decision::Proceed { .. }));
+    assert_eq!(s.lease_remaining_ms, None);
+    assert!(hp.ir().sent.is_empty());
+
+    // The preview did not consume the key or start the rate limit.
+    let live = CallMeta {
+        dry_run: false,
+        ..dry(1)
+    };
+    hp.call("set_climate", boost, live).unwrap();
+    hp.call("power_off", [], at(MIN)).unwrap();
+    assert_eq!(hp.ir().sent.len(), 2);
+
+    // Compressor protection shows up in the preview, not only on the live call.
+    let s = hp.call("set_climate", heat(21), dry(2 * MIN)).unwrap();
+    assert_eq!(
+        s.preview.unwrap().decision,
+        Decision::Deferred {
+            retry_after_ms: 2 * MIN as u32
+        }
+    );
+    assert_eq!(
+        hp.call("power_off", [], dry(2 * MIN)).unwrap_err(),
+        CallError::DryRunUnsupported
+    );
+}
+
+#[test]
+fn power_off_supersedes_a_failing_restore() {
+    let mut hp = HeatPump::new(MockIr::default());
+    hp.call("set_climate", heat(20), at(0)).unwrap();
+    let boost = [
+        ("mode", Str("heat")),
+        ("target", Int(30)),
+        ("for_min", Int(1)),
+    ];
+    hp.call("set_climate", boost, at(5_000)).unwrap();
+    hp.ir().fail.set(true);
+    hp.poll(5_000 + MIN).expect("restore failed");
+    hp.ir().fail.set(false);
+    hp.call("power_off", [], at(6_000 + MIN)).unwrap();
+    assert_eq!(hp.poll(60 * MIN), None, "must not turn the unit on again");
+    assert!(!hp.ir().sent.last().unwrap().power);
+}
+
+#[test]
+fn replay_of_a_failed_send_is_still_a_failure() {
+    let mut hp = HeatPump::new(MockIr::default());
+    hp.ir().fail.set(true);
+    let meta = CallMeta {
+        idempotency_key: Some(7),
+        ..at(0)
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            hp.call("power_off", [], meta).unwrap_err(),
+            CallError::Transmit
+        );
+    }
 }
 
 #[test]
@@ -267,7 +379,8 @@ fn tools_list_and_result_json() {
         o,
         serde_json::json!({
             "power": true, "mode": "cool", "target": 24, "fan": "auto",
-            "source": "commanded", "outcome": "unknown", "age_s": 0, "lease_s": 600
+            "source": "commanded", "verification": "unverified", "outcome": "unknown",
+            "age_s": 0, "lease_s": 600
         })
     );
 }

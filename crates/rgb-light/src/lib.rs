@@ -826,16 +826,20 @@ impl<L: Led, S: LightSensor> Device for RgbLight<L, S> {
                 o
             }
             "off" => {
-                self.guard.cancel_lease(&SET_LIGHT);
-                self.restore = None;
-                self.apply(
+                let o = self.apply(
                     LightState {
                         on: false,
                         ..previous
                     },
                     0,
                     now,
-                )
+                );
+                // If the light is still on, a temporary setting must still end.
+                if o != Outcome::Failed {
+                    self.guard.cancel_lease(&SET_LIGHT);
+                    self.restore = None;
+                }
+                o
             }
             name => self.start_effect(
                 if name == STROBE.name {
@@ -857,8 +861,12 @@ impl<L: Led, S: LightSensor> Device for RgbLight<L, S> {
 
     fn poll(&mut self, now: u64, w: &mut dyn Write) -> Option<&'static str> {
         if self.guard.take_expired(now) == Some(SET_LIGHT.id()) {
-            let back = self.restore.take().unwrap_or(LightState::OFF);
-            self.apply(back, 0, now);
+            let back = self.restore.unwrap_or(LightState::OFF);
+            if self.apply(back, 0, now) == Outcome::Failed {
+                self.guard.retry_expired(&SET_LIGHT, now);
+                return self.event("restore_failed", now, w);
+            }
+            self.restore = None;
             return self.event("lease_expired", now, w);
         }
         if let Some(mut e) = self.effect {

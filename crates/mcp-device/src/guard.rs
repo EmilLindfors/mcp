@@ -17,6 +17,9 @@
 use crate::desc::Tool;
 use crate::outcome::Outcome;
 
+/// Delay before an expired lease is reported again after a failed revert.
+pub const REVERT_RETRY_MS: u64 = 5_000;
+
 /// Parameters of one admission check.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'t> {
@@ -193,7 +196,8 @@ impl<const IDEM: usize, const TOOLS: usize> Guard<IDEM, TOOLS> {
     }
 
     /// Pop one tool whose lease has expired at `now_ms`. Call until `None`
-    /// and revert each returned tool's effect.
+    /// and revert each returned tool's effect. If reverting fails, call
+    /// [`Guard::retry_expired`], or the effect outlives its lease.
     pub fn take_expired(&mut self, now_ms: u64) -> Option<u16> {
         for s in self.tools.iter_mut().flatten() {
             if matches!(s.lease_until, Some(t) if t <= now_ms) {
@@ -202,6 +206,20 @@ impl<const IDEM: usize, const TOOLS: usize> Guard<IDEM, TOOLS> {
             }
         }
         None
+    }
+
+    /// Report `tool` as expired again after [`REVERT_RETRY_MS`], because the
+    /// driver could not revert it now. Until then a new lease or
+    /// [`Guard::cancel_lease`] supersedes the retry, as for a running lease.
+    pub fn retry_expired(&mut self, tool: &Tool, now_ms: u64) {
+        if let Some(s) = self
+            .tools
+            .iter_mut()
+            .flatten()
+            .find(|s| s.tool == tool.id())
+        {
+            s.lease_until = Some(now_ms.saturating_add(REVERT_RETRY_MS));
+        }
     }
 
     /// Cancel a tool's lease (e.g. superseded by an explicit stop).

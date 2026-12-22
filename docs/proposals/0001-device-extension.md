@@ -176,6 +176,10 @@ A conforming device MUST meet these requirements.
 - Expire leases locally and restore the previous state even when the
   gateway disconnects. Renewing a temporary setting preserves the original
   restoration target. An explicit stop supersedes it.
+- Keep a restoration pending if the driver fails when the lease expires, and
+  try again until it succeeds or a newer command supersedes it. A stop that
+  fails supersedes nothing. The reference devices retry every five seconds
+  and emit `restore_failed` for each failed attempt.
 - Deduplicate keyed commands within the device's retention window. Answer
   a duplicate from the recorded outcome without acting again.
 
@@ -280,8 +284,24 @@ server does not serve returns JSON-RPC `-32602` in 2026-07-28 and `-32002`
 in the legacy profile. A fresh
 snapshot can still contain an older observation. Report its source and
 age, including the age of sensor evidence separately from the age of the
-command. The reference light uses `source`, `age_s`, `measured_lux` and
-`measured_age_s`. State describes the device now. A later command or a wall
+command.
+
+State fields are device-specific, but a client can only compare evidence
+across devices if some names are shared. A state object SHOULD contain these.
+
+| Field | Meaning |
+|---|---|
+| `source` | `measured`, `commanded` or `estimated`. Use `estimated` for a state assumed after a restart, before any command |
+| `age_s` | Seconds since that state was measured, commanded or assumed |
+| `verification` | `pending`, `verified`, `mismatch` or `unverified` |
+
+A client reads until `verification` leaves `pending`. `unverified` is final.
+It means there is no evidence, so waiting longer or commanding again won't
+produce any. The output schema lists only the values a device can report. The
+heat pump lists `unverified` alone, so a client can know before acting that
+success can't be confirmed. The light adds `measured_lux` and `measured_age_s`.
+
+ State describes the device now. A later command or a wall
 switch can change it, so it cannot prove which command caused the change.
 
 The reference host logs events to stderr. Subscription support, event
@@ -321,12 +341,16 @@ cargo build -p rgb-light --features sim --example sim_stdio
 python3 interop/device_stdio.py
 ```
 
-The standalone Rust harness uses `rmcp` 3.16.0 over the simulator's stdio
-transport. It exercises both protocol lifecycles, preserves preview and
-outcome metadata, reads a mismatch, completes modern form confirmation,
-and checks the missing-resource error in each version.
+The standalone Rust harness uses `rmcp` 3.16.0 over stdio with two simulated
+devices. The unplugged light ends in `mismatch`. The heat pump's IR is
+blocked, which it can't detect, so it must stay `unverified` with outcome
+`unknown`. The same client code reads both back. The harness validates every
+structured result, previews and state reads included, against the advertised
+output schema. It exercises both protocol lifecycles, modern form
+confirmation and the missing-resource error in each version.
 
 ```sh
+cargo build -p heatpump --example heatpump_stdio
 cargo run --manifest-path interop/rmcp/Cargo.toml
 ```
 
@@ -338,6 +362,8 @@ cargo run --manifest-path interop/rmcp/Cargo.toml
 | Disconnect or report a flush error during an action | Unknown effect if no conclusive reply arrives |
 | Read after a lost reply | Current state or explicit read failure |
 | Lose the gateway during a lease | Device still attempts restoration at expiry |
+| Driver fails when a lease expires | Restoration stays pending and succeeds once the driver recovers |
+| Command a device without a sensor | State stays `commanded` and `unverified`, whatever the physical effect |
 | Client ignores all extension metadata | Tools and resource remain usable, hazardous actions require approval |
 
 #### Authorization
@@ -374,7 +400,8 @@ gateway and simulator use `std`.
 - `mcp-host`: serves a device over MCP stdio, dual-era (2026-07-28 and
   2025-11-25), including confirmation and live state resources.
 - `heatpump`: an IR heat pump (mock IR), exercising `outcome: unknown`,
-  commanded-state reporting, leases and compressor protection.
+  state that can never be verified, previews, leases and compressor
+  protection. Served over stdio by the `heatpump_stdio` example.
 - `mcp-serial`, `mcp-gateway`: Layer B. MCP tool calls carried in DCP v0.3
   frames (6-byte header, CBOR body, COBS + CRC), with a tool-table digest
   checked at connect time, events, and a gateway that reports a silent
@@ -400,11 +427,9 @@ gateway and simulator use `std`.
 
 ## Next steps
 
-1. Repeat the read-back scenario on a second device implementation and with
-   a client that validates preview results against the output schema.
-2. Report findings 1–3 to the DCP maintainer; finding 1 privately, as their
+1. Report findings 1–3 to the DCP maintainer; finding 1 privately, as their
    SECURITY.md asks.
-3. Validate on hardware with the RGB light with a BH1750 or photoresistor on an
+2. Validate on hardware with the RGB light with a BH1750 or photoresistor on an
    ESP32.
-4. Open a discussion with MCP's Triggers & Events working group (device
+3. Open a discussion with MCP's Triggers & Events working group (device
    events) and propose the extension through the extensions process.

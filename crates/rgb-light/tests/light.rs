@@ -308,6 +308,37 @@ fn temporary_setting_is_restored_by_the_device() {
 }
 
 #[test]
+fn failed_restore_is_retried_until_the_driver_recovers() {
+    let (world, mut l) = setup();
+    let args = [("brightness", Int(100)), ("for_min", Int(1))];
+    call(&mut l, "set_light", &args, at(0)).unwrap();
+    world.borrow_mut().fault = Fault::DriverError;
+    let events = run(&mut l, 60_000, 60_500);
+    assert_eq!(events, ["restore_failed"], "reported once, then backs off");
+    assert_ne!(world.borrow().led, Rgb::OFF);
+
+    world.borrow_mut().fault = Fault::None;
+    let events = run(&mut l, 60_510, 120_000);
+    assert_eq!(events, ["lease_expired"]);
+    assert_eq!(world.borrow().led, Rgb::OFF);
+}
+
+#[test]
+fn failed_off_keeps_the_pending_restore() {
+    let (world, mut l) = setup();
+    let args = [("brightness", Int(100)), ("for_min", Int(1))];
+    call(&mut l, "set_light", &args, at(0)).unwrap();
+    world.borrow_mut().fault = Fault::DriverError;
+    assert_eq!(
+        call(&mut l, "off", &[], at(1_000)).unwrap_err(),
+        CallError::Transmit
+    );
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 1_000, 60_500);
+    assert_eq!(world.borrow().led, Rgb::OFF, "the lease still ends");
+}
+
+#[test]
 fn fade_reaches_target_then_verifies() {
     let (world, mut l) = setup();
     call(

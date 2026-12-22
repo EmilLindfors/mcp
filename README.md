@@ -34,7 +34,7 @@ has no shared-bus authentication or durable deduplication across resets.
 | [`mcp-serial`](crates/mcp-serial) | Binary binding of MCP tool calls over DCP v0.3 framing (COBS + CRC + CBOR), for devices on serial links: no JSON parser on the device, tool-table digest for drift detection |
 | [`mcp-gateway`](crates/mcp-gateway) | Serves a serial-attached device as an MCP server on stdio; a silent device yields outcome `unknown` for actions |
 | [`firmware/esp32c6-light`](firmware/esp32c6-light) | ESP32-C6 firmware: onboard WS2812 + optional BH1750 over USB-Serial-JTAG (compiles; not yet run on hardware) |
-| [`heatpump`](crates/heatpump) | Earlier example device (IR heat pump); exercises outcome `unknown`, leases and compressor protection with a mock IR sink |
+| [`heatpump`](crates/heatpump) | Second test device: an IR heat pump that never acknowledges. Exercises outcome `unknown`, state that stays `unverified`, dry-run, leases and compressor protection with a mock IR sink |
 | [`dcp-wire`](crates/dcp-wire) | Device Context Protocol v0.3 wire format; passes the upstream conformance suite |
 | [`dcp-device`](crates/dcp-device) | Sans-IO DCP device runtime; interoperates with the Python reference Bridge |
 
@@ -65,8 +65,17 @@ light. The driver reports `applied` and the read-back reports `mismatch`.
 python3 interop/device_stdio.py
 ```
 
-Run the SDK compatibility harness after the same simulator build. It uses
-`rmcp` 3.16.0 to exercise both MCP `2026-07-28` and `2025-11-25` over stdio.
+The heat pump runs the same way. With `HEATPUMP_SIM_FAULT=blocked` its
+commands never reach the unit, and a client can't tell the difference: the
+outcome is `unknown` either way.
+
+```sh
+cargo build -p heatpump --example heatpump_stdio
+```
+
+Run the SDK compatibility harness after building both simulators. It uses
+`rmcp` 3.16.0 to exercise both MCP `2026-07-28` and `2025-11-25` over stdio,
+and validates every structured result against the advertised output schema.
 
 ```sh
 cargo run --manifest-path interop/rmcp/Cargo.toml

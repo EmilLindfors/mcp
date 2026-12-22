@@ -1,16 +1,19 @@
-//! Exercise the real stdio server with the Rust MCP SDK and an unplugged light.
+//! Exercise real stdio servers with the Rust MCP SDK: a light whose sensor
+//! contradicts the command, and a heat pump nobody can observe. The same
+//! client code reads both back, and every structured result is validated
+//! against the output schema the server advertised for that tool.
 
-use std::{error::Error, path::Path, time::Duration};
+use std::{collections::HashMap, error::Error, ffi::OsString, time::Duration};
 
 use rmcp::{
     ClientHandler, RoleClient, ServiceError,
     model::{
-        CallToolRequestParams, ClientCapabilities, ClientConfig, ElicitRequestParams, ElicitResult,
-        ElicitationAction, ElicitationCapability, ErrorCode, ErrorData, Implementation,
-        ProtocolVersion, ReadResourceRequestParams, ReadResourceResult, ResourceContents,
-        ResultType,
+        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig,
+        ElicitRequestParams, ElicitResult, ElicitationAction, ElicitationCapability, ErrorCode,
+        ErrorData, Implementation, ProtocolVersion, ReadResourceRequestParams, ReadResourceResult,
+        ResourceContents, ResultType,
     },
-    service::{ClientLifecycleMode, ClientServiceExt, RequestContext},
+    service::{ClientLifecycleMode, ClientServiceExt, RequestContext, RunningService},
     transport::TokioChildProcess,
 };
 use serde_json::{Value, json};
@@ -74,94 +77,165 @@ fn tool(name: &'static str, args: Value, controls: Value) -> CallToolRequestPara
     request
 }
 
-async fn exercise(server: &Path, modern: bool) -> Result<(), Box<dyn Error>> {
-    let version = if modern {
+struct Session {
+    client: RunningService<RoleClient, SimulatorClient>,
+    schemas: HashMap<String, jsonschema::Validator>,
+    state_uri: String,
+    modern: bool,
+}
+
+impl Session {
+    async fn connect(
+        mut command: Command,
+        fault: (&str, &str),
+        modern: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        let version = version(modern);
+        let lifecycle = if modern {
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![version.clone()],
+            }
+        } else {
+            ClientLifecycleMode::Initialize
+        };
+        command.env(fault.0, fault.1);
+        let client = SimulatorClient
+            .serve_with_lifecycle(TokioChildProcess::new(command)?, lifecycle)
+            .await?;
+        let peer = client.peer_info().expect("server information");
+        assert_eq!(peer.protocol_version, version);
+        assert!(peer.capabilities.resources.is_some());
+
+        let mut schemas = HashMap::new();
+        for tool in client.list_all_tools().await? {
+            let schema = tool.output_schema.as_ref().expect("output schema");
+            let schema = Value::Object((**schema).clone());
+            schemas.insert(tool.name.to_string(), jsonschema::validator_for(&schema)?);
+        }
+
+        assert!(client.list_all_resource_templates().await?.is_empty());
+        let resources = client.list_all_resources().await?;
+        let [state] = resources.as_slice() else {
+            panic!("expected one resource: {resources:?}")
+        };
+        let state_uri = state.uri.to_string();
+        if modern {
+            let extensions = peer.capabilities.extensions.as_ref().unwrap();
+            assert_eq!(
+                extensions[DEVICE]["stateResource"].as_str(),
+                Some(state_uri.as_str())
+            );
+        }
+        Ok(Session {
+            client,
+            schemas,
+            state_uri,
+            modern,
+        })
+    }
+
+    fn check(&self, tool: &str, value: &Value) {
+        if let Err(e) = self.schemas[tool].validate(value) {
+            panic!("{tool} violates its output schema: {e}\n{value}");
+        }
+    }
+
+    /// Call a tool. A success must carry a result that satisfies its schema.
+    async fn call(
+        &self,
+        name: &'static str,
+        args: Value,
+        controls: Value,
+    ) -> Result<CallToolResult, ServiceError> {
+        let result = self.client.call_tool(tool(name, args, controls)).await?;
+        match &result.structured_content {
+            Some(value) => self.check(name, value),
+            None => assert_eq!(result.is_error, Some(true), "{name}: {result:?}"),
+        }
+        Ok(result)
+    }
+
+    async fn state(&self) -> Result<Value, ServiceError> {
+        let request = ReadResourceRequestParams::new(self.state_uri.as_str());
+        let result = self.client.read_resource(request).await?;
+        let state = read_state(result, &self.state_uri, self.modern);
+        self.check("read_state", &state);
+        Ok(state)
+    }
+
+    /// Read back until the device has gathered the evidence it can. This
+    /// uses only the state fields the proposal asks every device to share.
+    async fn settled(&self) -> Result<Value, Box<dyn Error>> {
+        Ok(time::timeout(Duration::from_secs(3), async {
+            loop {
+                let state = self.state().await?;
+                if state["verification"] != "pending" {
+                    break Ok::<_, ServiceError>(state);
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??)
+    }
+
+    async fn finish(self, device: &str) -> Result<(), Box<dyn Error>> {
+        let missing = self
+            .client
+            .read_resource(ReadResourceRequestParams::new("device://local/missing"))
+            .await
+            .expect_err("unknown resource");
+        let expected = if self.modern {
+            ErrorCode::INVALID_PARAMS
+        } else {
+            ErrorCode::RESOURCE_NOT_FOUND
+        };
+        assert!(
+            matches!(&missing, ServiceError::McpError(error) if error.code == expected),
+            "{missing}"
+        );
+        self.client.cancel().await?;
+        println!("MCP {} passed with the {device}", version(self.modern));
+        Ok(())
+    }
+}
+
+fn version(modern: bool) -> ProtocolVersion {
+    if modern {
         ProtocolVersion::V_2026_07_28
     } else {
         ProtocolVersion::V_2025_11_25
-    };
-    let lifecycle = if modern {
-        ClientLifecycleMode::Discover {
-            preferred_versions: vec![version.clone()],
-        }
-    } else {
-        ClientLifecycleMode::Initialize
-    };
-    let mut command = Command::new(server);
-    command.env("RGB_SIM_FAULT", "unplugged");
-    let client = SimulatorClient
-        .serve_with_lifecycle(TokioChildProcess::new(command)?, lifecycle)
-        .await?;
-    let peer = client.peer_info().expect("server information");
-    assert_eq!(peer.protocol_version, version);
-    assert!(peer.capabilities.resources.is_some());
-
-    let tools = client.list_all_tools().await?;
-    let set = tools
-        .iter()
-        .find(|t| t.name == "set_light")
-        .expect("set_light");
-    assert_eq!(set.meta.as_ref().unwrap()[DEVICE]["dryRun"], true);
-
-    assert!(client.list_all_resource_templates().await?.is_empty());
-    let resources = client.list_all_resources().await?;
-    let [state] = resources.as_slice() else {
-        panic!("expected one resource: {resources:?}")
-    };
-    let uri = &state.uri;
-    if modern {
-        let extensions = peer.capabilities.extensions.as_ref().unwrap();
-        assert_eq!(
-            extensions[DEVICE]["stateResource"].as_str(),
-            Some(uri.as_str())
-        );
     }
-    let read = || client.read_resource(ReadResourceRequestParams::new(uri.as_str()));
-    assert_eq!(read_state(read().await?, uri, modern)["on"], false);
+}
 
-    let preview = client
-        .call_tool(tool(
-            "set_light",
-            json!({"brightness":100}),
-            json!({"dryRun":true}),
-        ))
+/// The driver accepts commands, but the sensor sees no light.
+async fn unplugged_light(server: Command, modern: bool) -> Result<(), Box<dyn Error>> {
+    let s = Session::connect(server, ("RGB_SIM_FAULT", "unplugged"), modern).await?;
+    assert_eq!(s.state().await?["on"], false);
+
+    let args = json!({"brightness":100});
+    let preview = s
+        .call("set_light", args.clone(), json!({"dryRun":true}))
         .await?;
     assert_eq!(preview.result_type, modern.then_some(ResultType::COMPLETE));
-    assert_eq!(preview.meta.as_ref().unwrap()[DEVICE]["dryRun"], true);
+    assert_eq!(preview.meta.unwrap()[DEVICE]["dryRun"], true);
     assert_eq!(
         preview.structured_content.unwrap()["would_set"]["brightness"],
         100
     );
-    assert_eq!(read_state(read().await?, uri, modern)["on"], false);
+    assert_eq!(s.state().await?["on"], false);
 
-    let action = client
-        .call_tool(tool(
-            "set_light",
-            json!({"brightness":100}),
-            json!({"idempotencyKey":"rmcp-light-1"}),
-        ))
-        .await?;
+    let key = json!({"idempotencyKey":"rmcp-light-1"});
+    let action = s.call("set_light", args, key).await?;
     assert_eq!(action.is_error, Some(false));
     assert_eq!(action.meta.unwrap()[DEVICE]["outcome"], "applied");
     assert_eq!(
         action.structured_content.unwrap()["verification"],
         "pending"
     );
+    assert_eq!(s.settled().await?["verification"], "mismatch");
 
-    let last = time::timeout(Duration::from_secs(3), async {
-        loop {
-            let state = read_state(read().await?, uri, modern);
-            if state["verification"] != "pending" {
-                break Ok::<_, ServiceError>(state);
-            }
-            time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await??;
-    assert_eq!(last["verification"], "mismatch");
-
-    let strobe = client
-        .call_tool(tool("strobe", json!({"rate_hz":5,"count":2}), Value::Null))
+    let strobe = s
+        .call("strobe", json!({"rate_hz":5,"count":2}), Value::Null)
         .await?;
     if modern {
         assert_eq!(strobe.is_error, Some(false));
@@ -170,38 +244,57 @@ async fn exercise(server: &Path, modern: bool) -> Result<(), Box<dyn Error>> {
         assert_eq!(strobe.is_error, Some(true));
         assert_eq!(strobe.meta.unwrap()[DEVICE]["reason"], "needs_confirmation");
     }
+    s.finish("unplugged light").await
+}
 
-    let missing = client
-        .read_resource(ReadResourceRequestParams::new("device://local/missing"))
-        .await
-        .expect_err("unknown resource");
-    let expected = if modern {
-        ErrorCode::INVALID_PARAMS
-    } else {
-        ErrorCode::RESOURCE_NOT_FOUND
-    };
-    assert!(
-        matches!(&missing, ServiceError::McpError(error) if error.code == expected),
-        "{version}: {missing}"
-    );
+/// IR is sent but never arrives. The device can't know, and must not claim to.
+async fn unreachable_heat_pump(server: Command, modern: bool) -> Result<(), Box<dyn Error>> {
+    let s = Session::connect(server, ("HEATPUMP_SIM_FAULT", "blocked"), modern).await?;
+    let boot = s.state().await?;
+    assert_eq!(boot["power"], false);
+    assert_eq!(boot["source"], "estimated");
 
-    client.cancel().await?;
-    println!(
-        "MCP {version} passed tool discovery, preview, live read-back and confirmation checks"
+    let args = json!({"mode":"heat","target":22,"for_min":30});
+    let preview = s
+        .call("set_climate", args.clone(), json!({"dryRun":true}))
+        .await?;
+    assert_eq!(preview.meta.unwrap()[DEVICE]["dryRun"], true);
+    assert_eq!(
+        preview.structured_content.unwrap()["would_set"]["target"],
+        22
     );
-    Ok(())
+    assert_eq!(s.state().await?["source"], "estimated", "nothing was sent");
+
+    let key = json!({"idempotencyKey":"rmcp-heat-1"});
+    for _ in 0..2 {
+        // The second call is inside the rate limit, so only a replay passes.
+        let action = s.call("set_climate", args.clone(), key.clone()).await?;
+        assert_eq!(action.is_error, Some(false));
+        assert_eq!(action.meta.unwrap()[DEVICE]["outcome"], "unknown");
+    }
+    let state = s.settled().await?;
+    assert_eq!(state["power"], true);
+    assert_eq!(state["source"], "commanded");
+    assert_eq!(state["verification"], "unverified");
+    s.finish("unreachable heat pump").await
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    // An override must point to a simulator since this test auto-approves its
-    // simulated hazardous tool. Use the repository example by default.
-    let server = std::env::args_os()
-        .nth(1)
-        .unwrap_or_else(|| "target/debug/examples/sim_stdio".into());
-    let server = Path::new(&server);
+    // Overrides must point to simulators, since this test auto-approves
+    // hazardous tools and starts the heat pump. Defaults are the examples.
+    let mut args = std::env::args_os().skip(1);
+    let mut server = |default: &str| args.next().unwrap_or_else(|| OsString::from(default));
+    let light = server("target/debug/examples/sim_stdio");
+    let heat_pump = server("target/debug/examples/heatpump_stdio");
+    let limit = Duration::from_secs(10);
     for modern in [false, true] {
-        time::timeout(Duration::from_secs(10), exercise(server, modern)).await??;
+        time::timeout(limit, unplugged_light(Command::new(&light), modern)).await??;
+        time::timeout(
+            limit,
+            unreachable_heat_pump(Command::new(&heat_pump), modern),
+        )
+        .await??;
     }
     Ok(())
 }
