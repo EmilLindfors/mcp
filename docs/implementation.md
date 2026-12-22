@@ -1,0 +1,124 @@
+# Implementation notes
+
+How this repository implements the [device extension](../extension/device.md).
+The extension defines what a client sees. Everything here is a choice made by
+this implementation.
+
+## Structure
+
+| Part | Crates | Runs on |
+|---|---|---|
+| MCP over stdio, confirmation, resources | `mcp-host` | Host (`std`) |
+| Serial link to a device | `mcp-gateway`, `mcp-serial` | Host, device |
+| Tool descriptions, validation, policy | `mcp-device` | Device (`no_std`, no heap) |
+| Devices | `rgb-light`, `heatpump` | Device or simulator |
+
+One static tool table drives argument checking, the policy guard and the
+`tools/list` JSON. The device writes its structured result once, as JSON text.
+The host adds the metadata.
+
+An MCP session and the physical state have different lifetimes. Leases, sensor
+readings and recent keys live on the device, so disconnecting a client never
+cancels a pending restoration.
+
+## Protocol versions
+
+The host serves 2026-07-28 and, through `initialize`, 2025-11-25. Both reach
+the same device call and the same guard. Differences for older clients:
+
+- The extension isn't advertised, but tool and result metadata are still sent.
+- Hazardous tools are refused, because the host doesn't send requests to the
+  client.
+- An unknown resource gives `-32002` instead of `-32602`.
+
+`device://local/state` maps to a parameterless, read-only `read_state` tool.
+Device events go to stderr. There are no subscriptions.
+
+## Limits
+
+| What | Value |
+|---|---|
+| Remembered idempotency keys | The last 8 per device, in RAM. Lost on restart |
+| Key and argument comparison | 64-bit FNV-1a hashes |
+| Outstanding confirmations | 32, valid for 5 minutes, lost when the host restarts |
+| Retry after a failed write or restoration | Every 5 seconds |
+
+The host signs each confirmation request with a per-process HMAC key and
+accepts it once.
+
+## Behaviour of the devices
+
+- **Light:** the only evidence is how much darker it gets when the LED goes off,
+  measured within half a second. So after each command that leaves it lit, the
+  light goes off for 200 ms, and you see a short blink. `off` is `verified` if
+  the light drops as much as it should. A fade to dark, an `off` that changes
+  nothing and a setting too dim to measure are `unverified`. Daylight, late
+  replies and earlier readings never count as evidence.
+
+  While idle, a reading that no longer agrees ends `verified`. If the room goes
+  dark, the light uses the same blink to tell a power cut from fading daylight,
+  and emits `external_change`.
+
+  The light checks itself at most once a second, and flashes at most three times
+  a second. A flash is coming on from dark, or a colour channel getting at least
+  10% brighter after getting that much darker. A `set_light` that would exceed
+  the limit is `deferred`. Only a confirmed `strobe` may flash faster. `strobe` (3.5–10 Hz, hazardous) and
+  `blink` (at most 3 Hz) are separate tools, so the safety class stays static.
+
+  If a write fails, the light retries until the LED shows the reported state.
+  The thresholds are illustrative. A lamp that is stuck on while daylight falls
+  suddenly can be mistaken for a power cut.
+- **Heat pump:** sends infrared and never gets an answer, so every action ends
+  in `unknown` and the state stays `unverified`. It waits three minutes after
+  each power-off before it starts again, but forgets this on restart.
+
+Both emit `lease_expired` when a lease ends and `restore_failed` for each
+failed attempt.
+
+## Serial link
+
+The link uses the frame format of the Device Context Protocol (DCP) v0.3: a
+6-byte header, a CBOR body, COBS and a CRC. Measurements and notes on DCP are
+in [`crates/README-dcp.md`](../crates/README-dcp.md). The firmware needs no MCP
+version negotiation, resource registry or JSON parser.
+
+- The header carries a kind, a sequence number and a 16-bit tool ID (CRC-16 of
+  the name). A preview is its own kind. Argument names starting with `_` are
+  reserved: `_idem` (integer) and `_confirmed` (boolean) come from the gateway.
+- At connection time the gateway compares a digest of the tool table: names,
+  IDs, safety, dry-run, idempotence and input limits, but not lease policy,
+  intervals or outputs. A match doesn't authenticate the firmware or detect a
+  later swap.
+- If no conclusive reply arrives, an action ends as `unknown`. A read or
+  preview fails instead, since it can't have had an effect.
+- Anyone who can write to the bus can claim that a call was confirmed. Use a
+  trusted point-to-point connection such as USB. A shared bus first needs
+  authenticated transport with replay protection.
+
+See [the light's memory budget](../firmware/esp32c6-light/README.md#link-memory-budget).
+
+## Trying it
+
+```sh
+cargo build -p rgb-light --features sim --example sim_stdio
+cargo build -p heatpump --example heatpump_stdio
+python3 interop/device_stdio.py
+cargo run --manifest-path interop/rmcp/Cargo.toml
+```
+
+`device_stdio.py` previews and sends a command to an unplugged light, and reads
+back `mismatch`. The Rust harness does this with both devices and both protocol
+versions. The heat pump's infrared is blocked, which it can't detect, so it
+must stay `unverified`. The harness checks every result against the tool's
+output schema and the extension's schema.
+
+## Next steps
+
+1. Run the light on an ESP32 with a BH1750 or photoresistor.
+2. Serve a device with an official MCP SDK. MCP requires a reference
+   implementation in one before it reviews an extension.
+3. Discuss the extension with an MCP working or interest group. Tool
+   Annotations and Triggers & Events are closest. Every official extension
+   needs such a group.
+4. If it becomes official: move to the `io.modelcontextprotocol` prefix and the
+   Apache 2.0 licence. This repository uses MIT.

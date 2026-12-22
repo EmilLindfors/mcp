@@ -394,6 +394,7 @@ impl<IR: IrSink> HeatPump<IR> {
             tool,
             now_ms: now,
             idempotency_key: meta.idempotency_key,
+            args_digest: args.digest(),
             lease_ms,
             confirmed: meta.confirmed,
         };
@@ -578,17 +579,9 @@ impl Snapshot {
             self.lease_remaining_ms.unwrap_or(0) / 1000,
         )?;
         if let Some(p) = &self.preview {
-            write!(
-                w,
-                ",\"dry_run\":true,\"admitted\":{}",
-                matches!(p.decision, Decision::Proceed { .. })
-            )?;
-            if let Decision::Deferred { retry_after_ms } = p.decision {
-                write!(w, ",\"retry_after_ms\":{retry_after_ms}")?;
-            }
-            w.write_str(",\"would_set\":{")?;
+            json::begin_preview(w, p.decision)?;
             p.command.write_fields(w)?;
-            w.write_char('}')?;
+            w.write_str("}}")?;
         }
         w.write_char('}')
     }

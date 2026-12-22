@@ -1,0 +1,14 @@
+{
+  "safety": "adjust",
+  "dryRun": true,
+  "minIntervalMs": 100,
+  "lease": {
+    "maxMs": 14400000,
+    "required": false
+  },
+  "units": {
+    "brightness": "%",
+    "kelvin": "K",
+    "for_min": "min"
+  }
+}

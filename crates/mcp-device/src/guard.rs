@@ -32,6 +32,9 @@ pub struct Request<'t> {
     pub now_ms: u64,
     /// Caller-supplied idempotency key (hash it with [`crate::fnv1a64`]).
     pub idempotency_key: Option<u64>,
+    /// [`Args::digest`](crate::validate::Args::digest) of the call, to tell a
+    /// retry from a key reused for something else.
+    pub args_digest: u64,
     /// Requested lease, in ms.
     pub lease_ms: Option<u32>,
     /// Whether a human confirmed this call (for hazardous tools).
@@ -64,7 +67,7 @@ pub enum Decision {
     },
     /// A lease was requested for a tool that has no lease policy.
     LeaseNotSupported,
-    /// The idempotency key was already used for a different tool.
+    /// The idempotency key was already used for another tool or other arguments.
     KeyReused,
     /// No slot for the requested policy. Do not act without tracking it.
     Capacity,
@@ -74,6 +77,7 @@ pub enum Decision {
 struct IdemEntry {
     key: u64,
     tool: u16,
+    args_digest: u64,
     outcome: Outcome,
 }
 
@@ -119,7 +123,7 @@ impl<const IDEM: usize, const TOOLS: usize> Guard<IDEM, TOOLS> {
                 return Decision::Capacity;
             }
             if let Some(e) = self.idem.iter().flatten().find(|e| e.key == key) {
-                return if e.tool == id {
+                return if e.tool == id && e.args_digest == req.args_digest {
                     Decision::Replay(e.outcome)
                 } else {
                     Decision::KeyReused
@@ -176,6 +180,7 @@ impl<const IDEM: usize, const TOOLS: usize> Guard<IDEM, TOOLS> {
             *slot = Some(IdemEntry {
                 key,
                 tool: id,
+                args_digest: req.args_digest,
                 outcome,
             });
             self.next_idem = (self.next_idem + 1) % IDEM.max(1);

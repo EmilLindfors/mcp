@@ -129,6 +129,17 @@ fn validation_rules() {
     assert_eq!(args.int("count"), Some(3));
     assert_eq!(args.variant("mode"), Some("cool"));
     assert!(!args.has("on"));
+
+    let digest = |args: &[(&'static str, ArgValue<'static>)]| {
+        validate(&SET, args.iter().copied()).unwrap().digest()
+    };
+    let a = digest(&[("level", Int(50)), ("count", Int(3))]);
+    assert_eq!(
+        a,
+        digest(&[("count", Number(3.0)), ("level", Number(50.0))])
+    );
+    assert_ne!(a, digest(&[("level", Int(3))]));
+    assert_ne!(a, digest(&[("level", Int(51)), ("count", Int(3))]));
 }
 
 fn req<'t>(tool: &'t Tool, now: u64) -> Request<'t> {
@@ -136,6 +147,7 @@ fn req<'t>(tool: &'t Tool, now: u64) -> Request<'t> {
         tool,
         now_ms: now,
         idempotency_key: None,
+        args_digest: 0,
         lease_ms: Some(10_000),
         confirmed: false,
     }
@@ -218,6 +230,11 @@ fn guard_min_interval_and_idempotency() {
     // Retry the same key once the delay has passed.
     assert!(matches!(g.admit(&next), Decision::Proceed { .. }));
 
+    // Same key with other arguments is another call, not a retry.
+    let mut changed = retry;
+    changed.args_digest = 1;
+    assert_eq!(g.admit(&changed), Decision::KeyReused);
+
     // Same key on another tool is refused.
     let mut other = req(&UNLOCK, 6_000);
     other.lease_ms = None;
@@ -267,11 +284,11 @@ fn tools_list_is_valid_mcp_json() {
     assert_eq!(ext["safety"], "actuate");
     assert_eq!(ext["lease"]["maxMs"], 60_000);
     assert_eq!(ext["units"]["level"], "%");
-    assert_eq!(ext["id"], SET.id());
+    assert!(ext.get("id").is_none(), "belongs to the serial binding");
 
     let unlock = &v["tools"][1];
     assert_eq!(unlock["annotations"]["destructiveHint"], true);
-    assert_eq!(unlock["_meta"][EXTENSION_ID]["requiresConfirmation"], true);
+    assert_eq!(unlock["_meta"][EXTENSION_ID]["safety"], "hazardous");
     assert!(unlock.get("outputSchema").is_none());
 }
 

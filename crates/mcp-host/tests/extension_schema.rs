@@ -1,0 +1,259 @@
+//! `extension/device.schema.json` against its examples and against what both
+//! reference devices really send.
+
+use std::fs;
+use std::path::Path;
+
+use heatpump::{Command, HeatPump, IrError, IrSink};
+use mcp_device::EXTENSION_ID;
+use mcp_device::device::Device;
+use mcp_host::{Host, STATE_URI};
+use rgb_light::RgbLight;
+use rgb_light::sim::{Fault, room};
+use serde_json::{Value, json};
+
+fn schema() -> Value {
+    serde_json::from_str(include_str!("../../../extension/device.schema.json")).unwrap()
+}
+
+fn errors(def: &str, value: &Value) -> Vec<String> {
+    let mut schema = schema();
+    assert!(schema["$defs"].get(def).is_some(), "no definition {def}");
+    schema["$ref"] = format!("#/$defs/{def}").into();
+    let validator = jsonschema::draft202012::new(&schema).unwrap();
+    validator
+        .iter_errors(value)
+        .map(|e| e.to_string())
+        .collect()
+}
+
+#[track_caller]
+fn check(def: &str, value: &Value) {
+    let e = errors(def, value);
+    assert!(e.is_empty(), "{def}: {e:?}\n{value:#}");
+}
+
+#[test]
+fn every_example_is_valid_and_every_place_has_one() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension/examples");
+    let mut covered = vec![];
+    for dir in fs::read_dir(root).unwrap() {
+        let dir = dir.unwrap();
+        let def = dir.file_name().into_string().unwrap();
+        for file in fs::read_dir(dir.path()).unwrap() {
+            let text = fs::read_to_string(file.unwrap().path()).unwrap();
+            check(&def, &serde_json::from_str(&text).unwrap());
+        }
+        covered.push(def);
+    }
+    for def in schema()["$defs"].as_object().unwrap().keys() {
+        // These two are covered as parts of ResultMeta and State.
+        if def != "Outcome" && def != "Preview" {
+            assert!(covered.contains(def), "no example for {def}");
+        }
+    }
+}
+
+#[test]
+fn contradictions_and_misspellings_are_invalid() {
+    let state = json!({"source": "commanded", "age_s": 0, "verification": "pending"});
+    check("State", &state);
+    check(
+        "ResultMeta",
+        &json!({"outcome": "rejected", "reason": "com.example/too-hot"}),
+    );
+    let with = |field: &str, value: Value| {
+        let mut s = state.clone();
+        s[field] = value;
+        s
+    };
+    for (def, bad) in [
+        ("RequestMeta", json!({"dry_run": true})),
+        ("RequestMeta", json!({"dryRun": "true"})),
+        ("RequestMeta", json!({"idempotencyKey": ""})),
+        ("ToolMeta", json!({"dryRun": true})),
+        ("ToolMeta", json!({"safety": "dangerous"})),
+        (
+            "ResultMeta",
+            json!({"outcome": "deferred", "reason": "deferred"}),
+        ),
+        (
+            "ResultMeta",
+            json!({"outcome": "applied", "reason": "delivery_unknown"}),
+        ),
+        (
+            "RequestMeta",
+            json!({"dryRun": true, "idempotencyKey": "k"}),
+        ),
+        ("State", with("verification", json!("verified"))),
+        (
+            "State",
+            with(
+                "preview",
+                json!({"admitted": true, "reason": "deferred", "retry_after_ms": 1, "would_set": {}}),
+            ),
+        ),
+        (
+            "State",
+            with(
+                "preview",
+                json!({"admitted": false, "reason": "deferred", "would_set": {}}),
+            ),
+        ),
+        ("ResultMeta", json!({"dryRun": true, "outcome": "applied"})),
+        ("ResultMeta", json!({"dryRun": false})),
+        ("ResultMeta", json!({"outcome": "deferred"})),
+        ("ResultMeta", json!({"outcome": "success"})),
+        ("State", json!({"source": "commanded", "age_s": 0})),
+        ("State", with("source", json!("sensor"))),
+        ("State", with("preview", json!({"admitted": true}))),
+        (
+            "State",
+            with("preview", json!({"admitted": false, "would_set": {}})),
+        ),
+    ] {
+        assert!(!errors(def, &bad).is_empty(), "{def} accepts {bad}");
+    }
+}
+
+struct Session<D> {
+    host: Host<D>,
+    now: u64,
+}
+
+impl<D: Device> Session<D> {
+    fn send(&mut self, method: &str, mut params: Value, controls: Option<Value>) -> Value {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {
+                "elicitation": {}, "extensions": {EXTENSION_ID: {}},
+            },
+        });
+        if let Some(c) = controls {
+            check("RequestMeta", &c);
+            params["_meta"][EXTENSION_ID] = c;
+        }
+        let msg = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let mut r = self.host.handle(&msg, self.now).unwrap();
+        assert!(r.get("error").is_none(), "{r}");
+        r["result"].take()
+    }
+
+    /// Call a tool and check the metadata, and the state if there is any.
+    fn call(&mut self, name: &str, args: Value, controls: Value) -> Value {
+        let params = json!({"name": name, "arguments": args});
+        let r = self.send("tools/call", params, Some(controls));
+        if r["resultType"] == "complete" {
+            check("ResultMeta", &r["_meta"][EXTENSION_ID]);
+        }
+        if let Some(state) = r.get("structuredContent") {
+            check("State", state);
+        }
+        r
+    }
+
+    fn ext(&mut self, name: &str, args: Value, controls: Value) -> Value {
+        self.call(name, args, controls)["_meta"][EXTENSION_ID].take()
+    }
+
+    fn state(&mut self) -> Value {
+        let r = self.send("resources/read", json!({"uri": STATE_URI}), None);
+        let s = serde_json::from_str(r["contents"][0]["text"].as_str().unwrap()).unwrap();
+        check("State", &s);
+        s
+    }
+
+    fn definitions(&mut self) {
+        let d = self.send("server/discover", json!({}), None);
+        let settings = &d["capabilities"]["extensions"][EXTENSION_ID];
+        check("ServerSettings", settings);
+        assert_eq!(settings["stateResource"], STATE_URI);
+        let list = self.send("tools/list", json!({}), None);
+        for tool in list["tools"].as_array().unwrap() {
+            let meta = &tool["_meta"][EXTENSION_ID];
+            check("ToolMeta", meta);
+            let preview = &tool["outputSchema"]["properties"]["preview"];
+            assert_eq!(meta["dryRun"], preview.is_object(), "{tool:#}");
+        }
+        self.state();
+    }
+
+    /// Refusals, previews, retries and reads of a tool with a rate limit.
+    fn exercise(&mut self, tool: &str, good: Value, bad: Value) {
+        let dry = json!({"dryRun": true});
+        let e = self.ext(tool, bad.clone(), json!({}));
+        assert_eq!(e["outcome"], "rejected");
+        assert!(e["reason"].is_string());
+        let e = self.ext(tool, bad, dry.clone());
+        assert_eq!(e["dryRun"], true);
+        assert!(e["reason"].is_string() && e.get("outcome").is_none());
+
+        self.now += 600_000;
+        let key = json!({"idempotencyKey": "k"});
+        let first = self.ext(tool, good.clone(), key.clone());
+        let retry = self.ext(tool, good.clone(), key.clone());
+        assert_eq!(first["outcome"], retry["outcome"]);
+        let mut changed = good.clone();
+        changed["for_min"] = 7.into();
+        let e = self.ext(tool, changed, key);
+        assert_eq!(e["reason"], "idempotency_key_reused");
+        assert_eq!(e["outcome"], "rejected");
+
+        let e = self.ext(tool, good.clone(), json!({}));
+        assert_eq!(e["outcome"], "deferred", "too soon after the last call");
+        let p = self.call(tool, good, dry.clone());
+        assert_eq!(p["_meta"][EXTENSION_ID], dry);
+        let preview = &p["structuredContent"]["preview"];
+        assert_eq!(preview["admitted"], false);
+        assert_eq!(preview["reason"], "deferred");
+        assert!(preview["retry_after_ms"].as_u64().unwrap() > 0);
+        assert_eq!(self.ext("read_state", json!({}), json!({})), json!({}));
+    }
+}
+
+#[test]
+fn the_light_conforms() {
+    let (world, led, sensor) = room();
+    let mut light = RgbLight::new(led, sensor);
+    light.calibrate(&mut || {}).unwrap();
+    let mut s = Session {
+        host: Host::new(light),
+        now: 0,
+    };
+    s.definitions();
+    s.exercise(
+        "set_light",
+        json!({"brightness": 50}),
+        json!({"brightness": 101}),
+    );
+    let r = s.call("strobe", json!({"rate_hz": 5, "count": 1}), json!({}));
+    assert_eq!(r["resultType"], "input_required");
+    world.borrow_mut().fault = Fault::DriverError;
+    assert_eq!(
+        s.ext("off", json!({}), json!({})),
+        json!({"outcome": "failed", "reason": "transmit_failed"})
+    );
+}
+
+#[test]
+fn the_heat_pump_conforms() {
+    struct Ir;
+    impl IrSink for Ir {
+        fn send(&mut self, _: &Command) -> Result<(), IrError> {
+            Ok(())
+        }
+    }
+    let mut s = Session {
+        host: Host::new(HeatPump::new(Ir)),
+        now: 0,
+    };
+    s.definitions();
+    s.exercise(
+        "set_climate",
+        json!({"mode": "heat", "target": 21}),
+        json!({"mode": "heat", "target": 21.5}),
+    );
+    assert_eq!(s.state()["verification"], "unverified");
+    let e = s.ext("power_off", json!({}), json!({"dryRun": true}));
+    assert_eq!(e["reason"], "dry_run_unsupported");
+}

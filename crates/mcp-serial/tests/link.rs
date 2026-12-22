@@ -198,7 +198,7 @@ fn dry_run_and_idempotency_over_the_wire() {
     let Incoming::Reply { json, .. } = &got[0] else {
         panic!()
     };
-    assert!(json.contains("\"dry_run\":true"));
+    assert!(json.contains("\"preview\":{\"admitted\":true"));
     assert_eq!(r.world.borrow().writes, writes);
 
     let idem = CallMeta {

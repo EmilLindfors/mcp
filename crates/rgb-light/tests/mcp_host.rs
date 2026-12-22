@@ -352,7 +352,7 @@ fn idempotency_key_and_dry_run_via_meta() {
         )
         .unwrap();
     let preview = &r["result"]["structuredContent"];
-    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["preview"]["admitted"], true);
     let list = h.handle(&req(4, "tools/list", json!({})), 5_000).unwrap();
     let tool = list["result"]["tools"]
         .as_array()
@@ -367,7 +367,7 @@ fn idempotency_key_and_dry_run_via_meta() {
         );
     }
     assert_eq!(preview["brightness"], 70);
-    assert_eq!(preview["would_set"]["brightness"], 5);
+    assert_eq!(preview["preview"]["would_set"]["brightness"], 5);
     assert_eq!(r["result"]["_meta"][EXTENSION_ID]["dryRun"], true);
     assert_eq!(world.borrow().writes, writes);
 }
@@ -471,6 +471,12 @@ fn modern_requests_validate_context_before_calling_hardware() {
     let r = h.handle(&req(2, "server/discover", json!({})), 0).unwrap();
     assert_eq!(r["error"]["code"], -32602, "{r}");
     let mut metadata = modern_meta(false);
+    metadata.as_object_mut().unwrap().remove(info);
+    let r = h
+        .handle(&req(3, "tools/list", json!({"_meta":metadata})), 0)
+        .unwrap();
+    assert!(r.get("result").is_some(), "clientInfo is optional: {r}");
+    let mut metadata = modern_meta(false);
     metadata[version] = json!("1900-01-01");
     let r = h
         .handle(&req(3, "ping", json!({"_meta":metadata})), 0)
@@ -500,4 +506,62 @@ fn url_only_elicitation_cannot_approve_a_form() {
         "{r}"
     );
     assert_eq!(world.borrow().writes, writes);
+}
+
+#[test]
+fn a_retry_without_an_answer_is_asked_again() {
+    let (world, mut h) = host();
+    let writes = world.borrow().writes;
+    let first = h.handle(&strobe(1, 6.0, json!({})), 0).unwrap();
+    let state = &first["result"]["requestState"];
+    let again = h
+        .handle(&strobe(2, 6.0, json!({"requestState": state})), 10)
+        .unwrap();
+    assert_eq!(again["result"]["resultType"], "input_required", "{again}");
+    let cancel = json!({
+        "requestState": again["result"]["requestState"],
+        "inputResponses": {"confirm": {"action": "cancel"}},
+    });
+    let r = h.handle(&strobe(3, 6.0, cancel), 20).unwrap();
+    assert_eq!(
+        r["result"]["_meta"][EXTENSION_ID]["reason"],
+        "confirmation_declined"
+    );
+    assert_eq!(world.borrow().writes, writes);
+}
+
+#[test]
+fn invalid_requests_are_protocol_errors() {
+    let (_, mut h) = host();
+    let mut meta = modern_meta(false);
+    let unknown = call_params("no_such_tool", json!({"x": []}), meta.clone());
+    meta[EXTENSION_ID] = json!({"dryRun": true, "idempotencyKey": "k"});
+    let both = call_params("set_light", json!({"brightness": 5}), meta);
+    for params in [unknown, both] {
+        let r = h.handle(&req(1, "tools/call", params), 0).unwrap();
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+    }
+}
+
+#[test]
+fn a_late_no_is_still_a_no() {
+    let (_, mut h) = host();
+    let first = h.handle(&strobe(1, 6.0, json!({})), 0).unwrap();
+    let answer = |action: &str| {
+        json!({
+            "requestState": first["result"]["requestState"],
+            "inputResponses": {"confirm": {"action": action, "content": {"approve": true}}},
+        })
+    };
+    let late = 3_600_000;
+    let r = h.handle(&strobe(2, 6.0, answer("decline")), late).unwrap();
+    assert_eq!(
+        r["result"]["_meta"][EXTENSION_ID]["reason"],
+        "confirmation_declined"
+    );
+    let r = h.handle(&strobe(3, 6.0, answer("accept")), late).unwrap();
+    assert_eq!(
+        r["result"]["resultType"], "input_required",
+        "a late yes isn't"
+    );
 }

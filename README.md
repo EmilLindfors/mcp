@@ -9,7 +9,7 @@ The original tokio-based `mcp_rs` crate is kept unchanged in [`legacy/`](legacy/
 
 Keep protocol negotiation and confirmation UI at the host. A device accepts
 typed calls and owns its limits, timers and evidence about what happened.
-The [draft extension](docs/proposals/0001-device-extension.md) starts with
+The [device extension](extension/device.md) starts with
 one question a client needs answered after a write. Did the physical state
 actually change?
 
@@ -39,8 +39,9 @@ has no shared-bus authentication or durable deduplication across resets.
 | [`dcp-device`](crates/dcp-device) | Sans-IO DCP device runtime; interoperates with the Python reference Bridge |
 
 See [`crates/README-dcp.md`](crates/README-dcp.md) for DCP measurements and
-findings, and [`docs/proposals/0001-device-extension.md`](docs/proposals/0001-device-extension.md)
-for the device extension proposal.
+findings, [`extension/device.md`](extension/device.md) for the MCP extension with
+its [JSON Schema](extension/device.schema.json), and
+[`docs/implementation.md`](docs/implementation.md) for how the crates implement it.
 
 ## Try it
 
@@ -75,7 +76,8 @@ cargo build -p heatpump --example heatpump_stdio
 
 Run the SDK compatibility harness after building both simulators. It uses
 `rmcp` 3.16.0 to exercise both MCP `2026-07-28` and `2025-11-25` over stdio,
-and validates every structured result against the advertised output schema.
+and validates every structured result against the advertised output schema and
+the extension's own schema.
 
 ```sh
 cargo run --manifest-path interop/rmcp/Cargo.toml

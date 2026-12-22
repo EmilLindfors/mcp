@@ -95,8 +95,8 @@ fn preview_reports_the_current_state_and_the_prediction() {
     assert!(ext.get("outcome").is_none());
     let s = &r["structuredContent"];
     assert_eq!(s["power"], false);
-    assert_eq!(s["admitted"], true);
-    assert_eq!(s["would_set"]["target"], 25);
+    assert_eq!(s["preview"]["admitted"], true);
+    assert_eq!(s["preview"]["would_set"]["target"], 25);
     assert_eq!(ir.sent.get(), 0);
 }
 

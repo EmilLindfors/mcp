@@ -50,3 +50,6 @@ Verified by tests here or by running the reference package:
 3. **Reference Bridge validation** (`dcp.safety.check_call`, pydcp 0.3.1) accepts `NaN` (and the string `"nan"`), turns the string `"false"` into `True`, and truncates `10.9` to `10` for an `int` in range `[0, 10]`. Out-of-range defaults *are* rejected, but only when a call omits the parameter, not when the manifest loads.
 4. **Manifest drift shows up only at call time:** the reference lamp manifest declares `set_color` and `blink`, and a device without them answers `unknown_intent`. Frames carry no manifest digest.
 5. Intents and events share one 16-bit CRC namespace, with no collision check upstream.
+6. The spec has devices trust the Bridge, so anything that can write to the bus bypasses every check.
+7. A timeout is reported as `busy`, although the action may have happened. There is no idempotency key.
+8. The MCP mapping has no tool annotations, doesn't map `returns` to `outputSchema` and doesn't expose events.

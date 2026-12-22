@@ -1,0 +1,333 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MCP device extension (no.lindfors/device), experimental",
+  "description": "Each definition describes the value at one place named in device.md. The file has no root type: validate against a definition.",
+  "$defs": {
+    "ServerSettings": {
+      "description": "capabilities.extensions[\"no.lindfors/device\"] of a server.",
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string",
+          "description": "Absent in the initial revision."
+        },
+        "stateResource": {
+          "type": "string",
+          "format": "uri",
+          "description": "URI of a JSON resource that matches State."
+        }
+      }
+    },
+    "ClientSettings": {
+      "description": "capabilities.extensions[\"no.lindfors/device\"] of a client.",
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string"
+        }
+      }
+    },
+    "ToolMeta": {
+      "description": "_meta[\"no.lindfors/device\"] of a tool definition.",
+      "type": "object",
+      "required": [
+        "safety"
+      ],
+      "properties": {
+        "safety": {
+          "enum": [
+            "observe",
+            "adjust",
+            "actuate",
+            "hazardous"
+          ]
+        },
+        "dryRun": {
+          "type": "boolean",
+          "default": false,
+          "description": "The tool accepts dryRun in the request."
+        },
+        "minIntervalMs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "lease": {
+          "type": "object",
+          "required": [
+            "maxMs"
+          ],
+          "properties": {
+            "maxMs": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "defaultMs": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "required": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        },
+        "units": {
+          "type": "object",
+          "description": "UCUM code per input parameter.",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "RequestMeta": {
+      "description": "_meta[\"no.lindfors/device\"] of a tools/call request. Closed: an unknown control is an error.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dryRun": {
+          "type": "boolean",
+          "default": false
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "not": {
+        "required": [
+          "dryRun",
+          "idempotencyKey"
+        ],
+        "properties": {
+          "dryRun": {
+            "const": true
+          }
+        }
+      }
+    },
+    "ResultMeta": {
+      "description": "_meta[\"no.lindfors/device\"] of a tools/call result.",
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        },
+        "dryRun": {
+          "const": true,
+          "description": "Nothing was actuated. Excludes outcome."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Machine-readable cause of an error."
+        },
+        "retryAfterMs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "not": {
+        "required": [
+          "dryRun",
+          "outcome"
+        ]
+      },
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "deferred"
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "then": {
+        "required": [
+          "retryAfterMs"
+        ]
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "reason": {
+                "const": "deferred"
+              }
+            },
+            "required": [
+              "reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "outcome": {
+                "const": "deferred"
+              }
+            },
+            "required": [
+              "retryAfterMs"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "reason": {
+                "const": "delivery_unknown"
+              }
+            },
+            "required": [
+              "reason"
+            ]
+          },
+          "then": {
+            "properties": {
+              "outcome": {
+                "const": "unknown"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Outcome": {
+      "enum": [
+        "verified",
+        "applied",
+        "unknown",
+        "mismatch",
+        "deferred",
+        "rejected",
+        "failed"
+      ]
+    },
+    "State": {
+      "description": "Fields shared by every device state: the JSON text of stateResource, and structuredContent of tools that return state. Other members are specific to the device.",
+      "type": "object",
+      "required": [
+        "source",
+        "age_s",
+        "verification"
+      ],
+      "properties": {
+        "source": {
+          "enum": [
+            "measured",
+            "commanded",
+            "estimated"
+          ]
+        },
+        "age_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "verification": {
+          "enum": [
+            "pending",
+            "verified",
+            "mismatch",
+            "unverified"
+          ]
+        },
+        "preview": {
+          "$ref": "#/$defs/Preview"
+        },
+        "checked_age_s": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Seconds since the reading behind verified or mismatch."
+        }
+      },
+      "if": {
+        "properties": {
+          "verification": {
+            "enum": [
+              "verified",
+              "mismatch"
+            ]
+          }
+        },
+        "required": [
+          "verification"
+        ]
+      },
+      "then": {
+        "required": [
+          "checked_age_s"
+        ]
+      }
+    },
+    "Preview": {
+      "description": "The preview member of structuredContent after a dry run.",
+      "type": "object",
+      "required": [
+        "admitted",
+        "would_set"
+      ],
+      "properties": {
+        "admitted": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the call would not be accepted."
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "would_set": {
+          "type": "object",
+          "description": "Predicted state, with the field names of the current state."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "admitted": {
+                "const": true
+              }
+            },
+            "required": [
+              "admitted"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": false,
+              "retry_after_ms": false
+            }
+          },
+          "else": {
+            "required": [
+              "reason"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "reason": {
+                "const": "deferred"
+              }
+            },
+            "required": [
+              "reason"
+            ]
+          },
+          "then": {
+            "required": [
+              "retry_after_ms"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

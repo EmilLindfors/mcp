@@ -1,7 +1,8 @@
 //! Exercise real stdio servers with the Rust MCP SDK: a light whose sensor
 //! contradicts the command, and a heat pump nobody can observe. The same
-//! client code reads both back, and every structured result is validated
-//! against the output schema the server advertised for that tool.
+//! client code reads both back. Every structured result is validated against
+//! the output schema the server advertised for that tool, and every use of the
+//! extension against `extension/device.schema.json`.
 
 use std::{collections::HashMap, error::Error, ffi::OsString, time::Duration};
 
@@ -47,6 +48,13 @@ impl ClientHandler for SimulatorClient {
     }
 }
 
+fn extension_schema(definition: &str) -> jsonschema::Validator {
+    let text = include_str!("../../../extension/device.schema.json");
+    let mut schema: Value = serde_json::from_str(text).expect("extension schema");
+    schema["$ref"] = format!("#/$defs/{definition}").into();
+    jsonschema::validator_for(&schema).expect("valid extension schema")
+}
+
 fn read_state(result: ReadResourceResult, uri: &str, modern: bool) -> Value {
     assert_eq!(result.ttl_ms, modern.then_some(0));
     let [
@@ -80,6 +88,8 @@ fn tool(name: &'static str, args: Value, controls: Value) -> CallToolRequestPara
 struct Session {
     client: RunningService<RoleClient, SimulatorClient>,
     schemas: HashMap<String, jsonschema::Validator>,
+    result_meta: jsonschema::Validator,
+    device_state: jsonschema::Validator,
     state_uri: String,
     modern: bool,
 }
@@ -107,7 +117,10 @@ impl Session {
         assert!(peer.capabilities.resources.is_some());
 
         let mut schemas = HashMap::new();
+        let tool_meta = extension_schema("ToolMeta");
         for tool in client.list_all_tools().await? {
+            let meta = &tool.meta.as_ref().expect("tool metadata")[DEVICE];
+            tool_meta.validate(meta).map_err(|e| e.to_string())?;
             let schema = tool.output_schema.as_ref().expect("output schema");
             let schema = Value::Object((**schema).clone());
             schemas.insert(tool.name.to_string(), jsonschema::validator_for(&schema)?);
@@ -129,6 +142,8 @@ impl Session {
         Ok(Session {
             client,
             schemas,
+            result_meta: extension_schema("ResultMeta"),
+            device_state: extension_schema("State"),
             state_uri,
             modern,
         })
@@ -137,6 +152,9 @@ impl Session {
     fn check(&self, tool: &str, value: &Value) {
         if let Err(e) = self.schemas[tool].validate(value) {
             panic!("{tool} violates its output schema: {e}\n{value}");
+        }
+        if let Err(e) = self.device_state.validate(value) {
+            panic!("{tool} violates the extension's state schema: {e}\n{value}");
         }
     }
 
@@ -148,6 +166,10 @@ impl Session {
         controls: Value,
     ) -> Result<CallToolResult, ServiceError> {
         let result = self.client.call_tool(tool(name, args, controls)).await?;
+        let meta = &result.meta.as_ref().expect("result metadata")[DEVICE];
+        if let Err(e) = self.result_meta.validate(meta) {
+            panic!("{name} violates the extension's result schema: {e}\n{meta}");
+        }
         match &result.structured_content {
             Some(value) => self.check(name, value),
             None => assert_eq!(result.is_error, Some(true), "{name}: {result:?}"),
@@ -164,7 +186,7 @@ impl Session {
     }
 
     /// Read back until the device has gathered the evidence it can. This
-    /// uses only the state fields the proposal asks every device to share.
+    /// uses only the state fields that the extension requires of every device.
     async fn settled(&self) -> Result<Value, Box<dyn Error>> {
         Ok(time::timeout(Duration::from_secs(3), async {
             loop {
@@ -219,7 +241,7 @@ async fn unplugged_light(server: Command, modern: bool) -> Result<(), Box<dyn Er
     assert_eq!(preview.result_type, modern.then_some(ResultType::COMPLETE));
     assert_eq!(preview.meta.unwrap()[DEVICE]["dryRun"], true);
     assert_eq!(
-        preview.structured_content.unwrap()["would_set"]["brightness"],
+        preview.structured_content.unwrap()["preview"]["would_set"]["brightness"],
         100
     );
     assert_eq!(s.state().await?["on"], false);
@@ -260,7 +282,7 @@ async fn unreachable_heat_pump(server: Command, modern: bool) -> Result<(), Box<
         .await?;
     assert_eq!(preview.meta.unwrap()[DEVICE]["dryRun"], true);
     assert_eq!(
-        preview.structured_content.unwrap()["would_set"]["target"],
+        preview.structured_content.unwrap()["preview"]["would_set"]["target"],
         22
     );
     assert_eq!(s.state().await?["source"], "estimated", "nothing was sent");

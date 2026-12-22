@@ -11,13 +11,15 @@
 //!   (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
 //!
 //! What goes in the extension block (`_meta["no.lindfors/device"]`): safety
-//! class, units per parameter, lease policy, minimum interval, whether
-//! confirmation is required, and the 16-bit binary id.
+//! class, units per parameter, lease policy, minimum interval, and whether
+//! dry-run is supported.
 
 use core::fmt::{self, Write};
 
 use crate::EXTENSION_ID;
 use crate::desc::{Field, Param, ParamKind, Tool};
+use crate::device::CallError;
+use crate::guard::Decision;
 
 /// Write one string as a JSON string literal.
 pub fn string(w: &mut impl Write, s: &str) -> fmt::Result {
@@ -88,7 +90,25 @@ fn unit_of(kind: &ParamKind) -> Option<&'static str> {
     }
 }
 
-fn object_schema<'a, I>(w: &mut impl Write, fields: I, closed: bool) -> fmt::Result
+/// Schema of the optional `preview` member that a dry run adds to the output.
+const PREVIEW_SCHEMA: &str = ",\"preview\":{\"type\":\"object\",\"description\":\"Only on a dry run: what the call would do. The other fields still describe the current state\",\"properties\":{\"admitted\":{\"type\":\"boolean\",\"description\":\"Whether the device would accept the call now\"},\"reason\":{\"type\":\"string\",\"description\":\"Why not, if not admitted\"},\"retry_after_ms\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"When to try again, if deferred\"},\"would_set\":{\"type\":\"object\",\"description\":\"Predicted state, with the same field names as the current state\"}},\"required\":[\"admitted\",\"would_set\"]}";
+
+/// Continue a JSON object with the `preview` member, up to and including the
+/// opening brace of `would_set`. The caller writes the predicted fields and
+/// closes with `}}`.
+pub fn begin_preview(w: &mut impl Write, decision: Decision) -> fmt::Result {
+    let admitted = matches!(decision, Decision::Proceed { .. });
+    write!(w, ",\"preview\":{{\"admitted\":{admitted}")?;
+    if !admitted {
+        write!(w, ",\"reason\":\"{}\"", CallError::Policy(decision).code())?;
+    }
+    if let Decision::Deferred { retry_after_ms } = decision {
+        write!(w, ",\"retry_after_ms\":{retry_after_ms}")?;
+    }
+    w.write_str(",\"would_set\":{")
+}
+
+fn object_schema<'a, I>(w: &mut impl Write, fields: I, input: bool, extra: &str) -> fmt::Result
 where
     I: Iterator<Item = (&'a str, &'a ParamKind, &'a str, bool)> + Clone,
 {
@@ -101,6 +121,7 @@ where
         w.write_char(':')?;
         kind_schema(w, kind, desc)?;
     }
+    w.write_str(extra)?;
     w.write_str("},\"required\":[")?;
     let mut first = true;
     for (name, _, _, required) in fields {
@@ -113,7 +134,7 @@ where
         }
     }
     w.write_char(']')?;
-    if closed {
+    if input {
         w.write_str(",\"additionalProperties\":false")?;
     }
     w.write_char('}')
@@ -137,10 +158,11 @@ pub fn tool(w: &mut impl Write, t: &Tool) -> fmt::Result {
     w.write_str(",\"description\":")?;
     string(w, t.description)?;
     w.write_str(",\"inputSchema\":")?;
-    object_schema(w, params(t.params), true)?;
+    object_schema(w, params(t.params), true, "")?;
     if !t.output.is_empty() {
         w.write_str(",\"outputSchema\":")?;
-        object_schema(w, fields(t.output), false)?;
+        let preview = if t.dry_run { PREVIEW_SCHEMA } else { "" };
+        object_schema(w, fields(t.output), false, preview)?;
     }
     write!(
         w,
@@ -153,10 +175,8 @@ pub fn tool(w: &mut impl Write, t: &Tool) -> fmt::Result {
     string(w, EXTENSION_ID)?;
     write!(
         w,
-        ":{{\"id\":{},\"safety\":\"{}\",\"requiresConfirmation\":{},\"dryRun\":{},\"minIntervalMs\":{}",
-        t.id(),
+        ":{{\"safety\":\"{}\",\"dryRun\":{},\"minIntervalMs\":{}",
         t.safety.as_str(),
-        t.safety.requires_confirmation(),
         t.dry_run,
         t.min_interval_ms
     )?;
