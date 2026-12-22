@@ -75,9 +75,10 @@ impl<D: Device> Server<D> {
     /// those of an HTTP request. `now_ms` is the device's clock, which never
     /// goes back.
     ///
-    /// The device writes its state to `state`. If that's too small, the state
-    /// is lost, and an action is reported as `delivery_unknown`. 1 KB is
-    /// plenty for a simple device.
+    /// The device writes its state to `state`. If that's too small, or the
+    /// state exceeds the limits in [`json`](crate::json), it is lost, and an
+    /// action is reported as `delivery_unknown`. 1 KB is plenty for a simple
+    /// device.
     ///
     /// The reply doesn't borrow the server, so the device can be polled while
     /// a slow client receives it.

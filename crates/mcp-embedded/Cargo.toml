@@ -11,21 +11,39 @@ categories = ["embedded", "no-std"]
 
 [features]
 # A server on the embassy-net network stack.
-embassy-net = ["dep:embassy-net", "dep:embassy-time"]
+embassy-net = [
+    "dep:embassy-net",
+    "dep:embassy-sync",
+    "dep:embassy-time",
+    "dep:embedded-io-async",
+]
+# TLS for it, with Mbed TLS. That needs a heap. On targets without a prebuilt
+# library, such as computers, it also needs clang, cmake and ninja.
+tls = ["embassy-net", "dep:mbedtls-rs"]
 
 [dependencies]
 mcp-device.workspace = true
 embassy-net = { version = "0.9", features = ["medium-ethernet", "proto-ipv4", "tcp"], optional = true }
+embassy-sync = { version = "0.8", optional = true }
 embassy-time = { version = "0.5", optional = true }
+embedded-io-async = { version = "0.7", optional = true }
+mbedtls-rs = { version = "0.4", optional = true }
 
 [dev-dependencies]
 heatpump = { path = "../heatpump" }
 rgb-light = { path = "../rgb-light", features = ["sim"] }
 serde_json = "1"
+critical-section = { version = "1", features = ["std"] }
 embassy-futures = "0.1"
+rand = "0.10"
 embassy-net-driver-channel = "0.4"
+embassy-sync = "0.8"
 embassy-time = { version = "0.5", features = ["generic-queue-8", "std"] }
 
 [[test]]
 name = "net"
 required-features = ["embassy-net"]
+
+[[test]]
+name = "tls"
+required-features = ["tls"]

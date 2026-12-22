@@ -34,3 +34,7 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
+
+# Setting up a TLS connection takes a second without it.
+[profile.dev.package.mbedtls-rs-sys]
+opt-level = 2

@@ -1,106 +1,47 @@
 //! A client and a server on two network stacks that are connected by a cable.
 
-use std::cell::RefCell;
+mod common;
+
 use std::future::Future;
 use std::pin::pin;
 
+use common::{SERVER, Shared, light, network, now_ms, request};
 use embassy_futures::block_on;
-use embassy_futures::join::join;
 use embassy_futures::select::{Either, select, select3};
+use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
-use embassy_net::{Ipv4Address, Ipv4Cidr, Stack, StackResources, StaticConfigV4};
-use embassy_net_driver_channel as channel;
-use embassy_net_driver_channel::driver::{HardwareAddress, LinkState};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use mcp_device::device::Device;
-use mcp_embedded::Server;
-use mcp_embedded::http::Config;
-use mcp_embedded::net::Connection;
-use rgb_light::RgbLight;
-use rgb_light::sim::{SimLed, SimSensor, room};
+use mcp_embedded::http::{Config, TOKEN_WITHIN_MS};
+use mcp_embedded::net::{Connection, Service};
 
-const MTU: usize = 1514;
-const SERVER: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
 const CONFIG: Config = Config {
     path: "/mcp",
     token: "token",
 };
 const TIMEOUT: Duration = Duration::from_millis(500);
 
-type Light = RgbLight<SimLed, SimSensor>;
-
-fn now_ms() -> u64 {
-    Instant::now().as_millis()
-}
-
-/// Carry packets one way. `first` comes from someone else.
-async fn cable(
-    mut from: channel::TxRunner<'_, MTU>,
-    mut to: channel::RxRunner<'_, MTU>,
-    first: Option<Vec<u8>>,
-) -> ! {
-    if let Some(packet) = first {
-        to.rx_buf().await[..packet.len()].copy_from_slice(&packet);
-        to.rx_done(packet.len());
-    }
-    loop {
-        let packet = from.tx_buf().await;
-        let n = packet.len();
-        to.rx_buf().await[..n].copy_from_slice(packet);
-        to.rx_done(n);
-        from.tx_done();
-    }
-}
-
-fn address(last: u8) -> embassy_net::Config {
-    embassy_net::Config::ipv4_static(StaticConfigV4 {
-        address: Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, last), 24),
-        gateway: None,
-        dns_servers: Default::default(),
-    })
-}
-
 /// Serve a light with room for one client, and run `test` on the other end.
-fn with_server<F: Future<Output = ()>>(
-    test: impl FnOnce(Stack<'static>, &'static RefCell<Server<Light>>) -> F,
-) {
+fn with_server<F: Future<Output = ()>>(test: impl FnOnce(Stack<'static>, &'static Shared) -> F) {
     with_server_and(TIMEOUT, None, test);
 }
 
 fn with_server_and<F: Future<Output = ()>>(
     timeout: Duration,
     first: Option<Vec<u8>>,
-    test: impl FnOnce(Stack<'static>, &'static RefCell<Server<Light>>) -> F,
+    test: impl FnOnce(Stack<'static>, &'static Shared) -> F,
 ) {
-    let (_, led, sensor) = room();
-    let mut light = RgbLight::new(led, sensor);
-    light.calibrate(&mut || {}).unwrap();
-    let server = &*Box::leak(Box::new(RefCell::new(Server::new(light, |b| b.fill(7)))));
-
-    let [
-        (server_stack, mut server_net, server_link),
-        (client_stack, mut client_net, client_link),
-    ] = [1, 2].map(|last| {
-        let state = Box::leak(Box::new(channel::State::<MTU, 4, 4>::new()));
-        let (link, device) = channel::new(state, HardwareAddress::Ethernet([2, 0, 0, 0, 0, last]));
-        let resources = Box::leak(Box::new(StackResources::<4>::new()));
-        let (stack, net) = embassy_net::new(device, address(last), resources, last.into());
-        (stack, net, link)
-    });
-    let (server_state, server_rx, server_tx) = server_link.split();
-    let (client_state, client_rx, client_tx) = client_link.split();
-    server_state.set_link_state(LinkState::Up);
-    client_state.set_link_state(LinkState::Up);
-
+    let server = light(|bytes| bytes.fill(7));
+    let (server_stack, client_stack, network) = network(first);
+    let service = Service {
+        config: CONFIG,
+        server,
+        now_ms,
+        port: 80,
+        timeout,
+    };
     let mut connection = Connection::<2048, 1024>::new();
-    let network = join(
-        join(server_net.run(), client_net.run()),
-        join(
-            cable(server_tx, client_rx, None),
-            cable(client_tx, server_rx, first),
-        ),
-    );
-    let serve = connection.serve(server_stack, 80, timeout, &CONFIG, server, now_ms);
+    let serve = connection.serve(server_stack, &service);
     let test = with_timeout(Duration::from_secs(20), test(client_stack, server));
     match block_on(select3(network, serve, test)) {
         embassy_futures::select::Either3::Third(result) => result.expect("no deadlock"),
@@ -135,18 +76,6 @@ async fn write_all(socket: &mut TcpSocket<'_>, mut bytes: &[u8]) {
         let n = socket.write(bytes).await.expect("no reset");
         bytes = &bytes[n..];
     }
-}
-
-fn request(token: &str, method: &str, params: &str) -> String {
-    let body = format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{{params}"_meta":{{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{{}}}}}}}}"#
-    );
-    format!(
-        "POST /mcp HTTP/1.1\r\nHost: light\r\nAuthorization: Bearer {token}\r\n\
-         Content-Type: application/json\r\nMCP-Protocol-Version: 2026-07-28\r\n\
-         Mcp-Method: {method}\r\nMcp-Name: set_light\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
 }
 
 const ON: &str = r#""name":"set_light","arguments":{"brightness":50},"#;
@@ -209,8 +138,10 @@ fn a_slow_client_holds_up_neither_the_device_nor_for_long_the_others() {
         });
         let mut polls = 0;
         while let Either::Second(()) = select(&mut other, Timer::after_millis(5)).await {
-            let mut server = server.try_borrow_mut().expect("the device is free");
-            server.device_mut().poll(now_ms(), &mut String::new());
+            server.lock(|server| {
+                let mut server = server.try_borrow_mut().expect("the device is free");
+                server.device_mut().poll(now_ms(), &mut String::new());
+            });
             polls += 1;
         }
         assert!(polls > 20, "the slow client wasn't in the way");
@@ -228,6 +159,8 @@ fn a_silent_client_is_dropped() {
         let mut socket = connect(stack, &mut rx, &mut tx).await;
         write_all(&mut socket, request("token", "tools/list", "").as_bytes()).await;
         body(&read_all(&mut socket).await);
+        // It's also told.
+        assert!(matches!(silent.read(&mut [0; 10]).await, Ok(0) | Err(_)));
     });
 }
 
@@ -281,13 +214,13 @@ fn a_client_without_the_token_has_less_time() {
         let started = Instant::now();
         let (mut rx, mut tx) = ([0; 1500], [0; 1500]);
         let mut socket = connect(stack, &mut rx, &mut tx).await;
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed().as_millis() < TOKEN_WITHIN_MS + 2000);
 
         // With the token, a request may take longer to arrive.
         let request = request("token", "tools/list", "");
         let (start, rest) = request.split_at(request.len() - 1);
         write_all(&mut socket, start.as_bytes()).await;
-        Timer::after_secs(4).await;
+        Timer::after_millis(TOKEN_WITHIN_MS + 1000).await;
         write_all(&mut socket, rest.as_bytes()).await;
         body(&read_all(&mut socket).await);
     });

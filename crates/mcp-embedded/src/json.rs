@@ -10,7 +10,8 @@ use mcp_device::ArgValue;
 pub const MAX_DEPTH: usize = 32;
 
 /// Most members accepted, in all objects together. Bounds the time to compare
-/// their names, during which a device does nothing else.
+/// their names, during which a device does nothing else, and the stack for it:
+/// 1 KB on a 32-bit chip.
 pub const MAX_MEMBERS: usize = 128;
 
 /// The text isn't JSON, exceeds [`MAX_DEPTH`] or [`MAX_MEMBERS`], or has an object
@@ -29,7 +30,12 @@ impl<'a> Json<'a> {
         let mut scan = Scan::new(text, 0);
         scan.space();
         let start = scan.pos;
-        scan.value(0, true)?;
+        let mut names = Names {
+            open: [""; MAX_MEMBERS],
+            len: 0,
+            seen: 0,
+        };
+        scan.value(0, Some(&mut names))?;
         let value = &text[start..scan.pos];
         scan.space();
         if scan.pos == text.len() {
@@ -164,7 +170,7 @@ impl<'a> Iterator for Members<'a> {
         scan.expect(b':').ok()?;
         scan.space();
         let start = scan.pos;
-        scan.value(0, false).ok()?;
+        scan.value(0, None).ok()?;
         Some((name, Json(&scan.text[start..scan.pos])))
     }
 }
@@ -173,17 +179,35 @@ impl<'a> Iterator for Members<'a> {
 struct Scan<'a> {
     text: &'a str,
     pos: usize,
-    /// Members whose names have been compared.
-    members: usize,
+}
+
+/// The names in the objects that are being read.
+struct Names<'a> {
+    open: [&'a str; MAX_MEMBERS],
+    len: usize,
+    /// Including those in objects that have ended.
+    seen: usize,
+}
+
+impl<'a> Names<'a> {
+    /// Add a name to the object whose names start at `first`.
+    fn add(&mut self, name: &'a str, first: usize) -> Result<(), Invalid> {
+        let repeated = self.open[first..self.len]
+            .iter()
+            .any(|earlier| Text(earlier).chars().eq(Text(name).chars()));
+        if repeated || self.seen == MAX_MEMBERS {
+            return Err(Invalid);
+        }
+        self.open[self.len] = name;
+        self.len += 1;
+        self.seen += 1;
+        Ok(())
+    }
 }
 
 impl<'a> Scan<'a> {
     fn new(text: &'a str, pos: usize) -> Self {
-        Self {
-            text,
-            pos,
-            members: 0,
-        }
+        Self { text, pos }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -206,14 +230,13 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// Step over one value. `unique` also compares the names in each object,
-    /// which takes time in proportion to the square of their number.
-    fn value(&mut self, depth: usize, unique: bool) -> Result<(), Invalid> {
+    /// Step over one value. With `names`, also check that none is repeated.
+    fn value(&mut self, depth: usize, mut names: Option<&mut Names<'a>>) -> Result<(), Invalid> {
         if depth > MAX_DEPTH {
             return Err(Invalid);
         }
         match self.peek().ok_or(Invalid)? {
-            b'{' => self.object(depth, unique),
+            b'{' => self.object(depth, names),
             b'[' => {
                 self.pos += 1;
                 self.space();
@@ -222,7 +245,7 @@ impl<'a> Scan<'a> {
                 }
                 loop {
                     self.space();
-                    self.value(depth + 1, unique)?;
+                    self.value(depth + 1, names.as_deref_mut())?;
                     self.space();
                     if !self.eat(b',') {
                         return self.expect(b']');
@@ -237,38 +260,31 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn object(&mut self, depth: usize, unique: bool) -> Result<(), Invalid> {
+    fn object(&mut self, depth: usize, mut names: Option<&mut Names<'a>>) -> Result<(), Invalid> {
         self.pos += 1;
-        let first = Members(self.clone());
         self.space();
         if self.eat(b'}') {
             return Ok(());
         }
-        for count in 0.. {
+        let first = names.as_ref().map_or(0, |names| names.len);
+        loop {
             self.space();
             let start = self.pos;
             self.string()?;
-            let name = Text(&self.text[start + 1..self.pos - 1]);
-            self.members += usize::from(unique);
-            if self.members > MAX_MEMBERS {
-                return Err(Invalid);
-            }
-            if unique
-                && first
-                    .clone()
-                    .take(count)
-                    .any(|(earlier, _)| earlier.chars().eq(name.chars()))
-            {
-                return Err(Invalid);
+            if let Some(names) = names.as_deref_mut() {
+                names.add(&self.text[start + 1..self.pos - 1], first)?;
             }
             self.space();
             self.expect(b':')?;
             self.space();
-            self.value(depth + 1, unique)?;
+            self.value(depth + 1, names.as_deref_mut())?;
             self.space();
             if !self.eat(b',') {
                 break;
             }
+        }
+        if let Some(names) = names {
+            names.len = first;
         }
         self.expect(b'}')
     }

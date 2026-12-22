@@ -19,8 +19,9 @@ use crate::json::Text;
 use crate::{Headers, Reply, Server};
 
 /// Longest wait for a client to show that it has the token. Anyone can open a
-/// connection, so don't keep one for long.
-pub const TOKEN_WITHIN_MS: u64 = 3000;
+/// connection, so don't keep one for long. A microcontroller may need a second
+/// of it to set up TLS.
+pub const TOKEN_WITHIN_MS: u64 = 5000;
 
 /// Where to send requests, and what they need.
 #[derive(Clone, Copy)]
