@@ -19,5 +19,5 @@ mod line;
 pub mod sim;
 
 pub use chips::{CHIPS, COMMON, Chip, Point, SHORT_MS, chip};
-pub use exchange::{Exchange, PATIENCE_MS, Status};
+pub use exchange::{Exchange, PATIENCE_MS, Status, decimal};
 pub use line::Line;

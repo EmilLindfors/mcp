@@ -246,7 +246,7 @@ fn or_retry(status: Status, now: u64, give_up_ms: u64) -> Status {
 
 /// Read a number such as `-7.46`. The one in `core` takes 1.6 KB of stack,
 /// which is a lot in an interrupt.
-fn decimal(text: &str) -> Option<f64> {
+pub fn decimal(text: &str) -> Option<f64> {
     let digits = text.strip_prefix('-').unwrap_or(text);
     let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
     // Up to here, both numbers below are exact, so the division rounds correctly.

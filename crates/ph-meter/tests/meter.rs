@@ -80,7 +80,11 @@ impl Setup {
     }
 
     fn wait(&mut self, seconds: u64) {
-        for _ in 0..seconds * 100 {
+        self.wait_ms(seconds * 1000);
+    }
+
+    fn wait_ms(&mut self, ms: u64) {
+        for _ in 0..ms / 10 {
             self.now += 10;
             self.world.borrow_mut().now_ms = self.now;
             self.meter.poll(self.now, &mut String::new());
@@ -156,7 +160,7 @@ fn a_new_probe_is_uncalibrated() {
     );
     assert_eq!(
         state["calibration"],
-        json!({"ph": {"status": "uncalibrated"}, "temperature": {"status": "unknown"}})
+        json!({"ph": {"status": "uncalibrated"}})
     );
     assert_eq!(state["steady"], false);
     s.wait(30);
@@ -408,4 +412,222 @@ fn it_works_over_mcp() {
     assert_eq!(serde_json::from_str::<Value>(text).unwrap()["ph"], 7.46);
     let calibrate = json!({"name": "calibrate", "arguments": {"point": "mid", "ph": 7}});
     assert_eq!(ask("tools/call", calibrate)["resultType"], "input_required");
+}
+
+/// Someone else calibrates the circuit, or connects another one.
+fn calibrate_elsewhere(s: &mut Setup) {
+    for command in ["Cal,mid,6.86", "Cal,low,4.01", "Cal,high,9.18"] {
+        s.bus.write(0x63, command.as_bytes()).unwrap();
+    }
+}
+
+fn result(state: &Value) -> &str {
+    state["last_calibration"]["result"].as_str().unwrap()
+}
+
+#[test]
+fn a_date_never_moves_to_another_circuit() {
+    // Cut the cable at any time during a calibration.
+    let mut results = std::collections::BTreeSet::new();
+    for tenths in 0..60 {
+        let mut s = setup();
+        s.calibrate_fully();
+        s.wait(30);
+        s.wait_ms(tenths * 50);
+        s.calibrate("high", 10.0).unwrap();
+        s.wait_ms(tenths * 70);
+        s.world.borrow_mut().fault = Fault::UartMode;
+        s.wait(15);
+        s.world.borrow_mut().fault = Fault::None;
+        calibrate_elsewhere(&mut s);
+        s.wait(10);
+        for _ in 0..2 {
+            let state = s.state();
+            let ph = &state["calibration"]["ph"];
+            assert_eq!(ph["status"], "calibrated");
+            assert!(
+                ph.get("at").is_none() && ph.get("points").is_none(),
+                "{tenths}: {state}"
+            );
+            if state.get("last_calibration").is_some() {
+                results.insert(result(&state).to_string());
+            }
+            s.restart();
+            s.wait(5);
+        }
+    }
+    assert!(
+        results.contains("failed") && results.contains("done"),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn a_failed_calibration_keeps_the_date() {
+    let mut failed = 0;
+    for tenths in 0..40 {
+        let mut s = setup();
+        s.calibrate_fully();
+        s.wait(30);
+        s.wait_ms(tenths * 50);
+        // Fails before the circuit has the command.
+        s.world.borrow_mut().fault = Fault::UartMode;
+        s.calibrate("high", 10.0).unwrap();
+        s.wait(15);
+        s.world.borrow_mut().fault = Fault::None;
+        s.wait(10);
+        assert_eq!(s.sent("Cal,high"), 1);
+        failed += u32::from(result(&s.state()) == "failed");
+        for _ in 0..2 {
+            assert_eq!(
+                s.state()["calibration"]["ph"]["at"],
+                "2026-12-22",
+                "{tenths}"
+            );
+            s.restart();
+        }
+    }
+    assert_eq!(failed, 40);
+}
+
+#[test]
+fn an_unclear_calibration_is_not_repeated_and_loses_the_date() {
+    let mut s = setup();
+    s.calibrate_fully();
+    s.wait(30);
+    s.calibrate("high", 10.0).unwrap();
+    while s.sent("Cal,high") == 1 {
+        s.wait_ms(10);
+    }
+    s.world.borrow_mut().fault = Fault::Forgetful;
+    s.wait(5);
+    s.world.borrow_mut().fault = Fault::None;
+    s.wait(10);
+    let state = s.state();
+    assert_eq!(result(&state), "unclear");
+    assert_eq!(s.sent("Cal,high"), 2);
+    let ph = &state["calibration"]["ph"];
+    assert_eq!(ph["status"], "calibrated");
+    assert!(ph.get("at").is_none() && ph.get("points").is_none());
+}
+
+#[test]
+fn the_old_calibration_is_not_reported_during_a_new_one() {
+    let mut s = setup();
+    s.calibrate_fully();
+    s.put(7.0);
+    let mut state = s.calibrate("mid", 7.0).unwrap();
+    while result(&state) == "running" {
+        assert_eq!(state["calibration"], json!({"ph": {"status": "unknown"}}));
+        let args = [
+            ("point", ArgValue::Str("mid")),
+            ("ph", ArgValue::Number(7.0)),
+        ];
+        let again = s.call(true, "calibrate", &args).unwrap_err();
+        assert!(matches!(
+            again,
+            CallError::Policy(Decision::Deferred { .. })
+        ));
+        s.wait_ms(10);
+        state = s.state();
+    }
+    // Complete as soon as it's done.
+    let ph = &state["calibration"]["ph"];
+    assert_eq!(
+        (&ph["status"], &ph["points"]),
+        (&json!("calibrated"), &json!([7]))
+    );
+}
+
+#[test]
+fn a_repeated_key_calibrates_once() {
+    let mut s = setup();
+    s.put(7.0);
+    let ask = |s: &mut Setup, key, confirmed, ph| {
+        let args = [
+            ("point", ArgValue::Str("mid")),
+            ("ph", ArgValue::Number(ph)),
+        ];
+        let meta = CallMeta {
+            now_ms: s.now,
+            confirmed,
+            idempotency_key: Some(key),
+            ..CallMeta::default()
+        };
+        s.meter
+            .call("calibrate", &mut args.into_iter(), meta, &mut String::new())
+    };
+    assert_eq!(ask(&mut s, 1, true, 7.0), Ok(Outcome::Applied));
+    s.wait(40);
+    // Not even a question, and also in another solution.
+    assert_eq!(ask(&mut s, 1, false, 7.0), Ok(Outcome::Applied));
+    s.put(4.0);
+    assert_eq!(ask(&mut s, 1, true, 7.0), Ok(Outcome::Applied));
+    let reused = CallError::Policy(Decision::KeyReused);
+    assert_eq!(ask(&mut s, 1, true, 6.9), Err(reused));
+    s.put(7.0);
+    assert_eq!(s.sent("Cal,mid"), 1);
+    assert_eq!(ask(&mut s, 2, true, 7.0), Ok(Outcome::Applied));
+    s.wait(5);
+    assert_eq!(s.sent("Cal,mid"), 2);
+}
+
+#[test]
+fn an_impossible_clock_is_not_believed() {
+    let mut s = setup();
+    s.calibrate_fully();
+    UNIX.set(Some(TODAY - 400 * DAY));
+    // The clock is surely wrong, not the date.
+    assert_eq!(s.state()["calibration"]["ph"]["at"], "2026-12-22");
+    s.wait(30);
+    s.calibrate("high", 10.0).unwrap();
+    s.wait(5);
+    UNIX.set(Some(TODAY));
+    assert!(s.state()["calibration"]["ph"].get("at").is_none());
+
+    UNIX.set(Some(TODAY + 50 * DAY));
+    s.calibrate_fully();
+    UNIX.set(Some(TODAY + 20 * DAY));
+    let ph = &s.state()["calibration"]["ph"];
+    assert!(ph.get("at").is_none() && ph.get("due").is_none());
+    assert_eq!(ph["points"], json!([4, 7, 10]));
+}
+
+#[test]
+fn a_lost_temperature_is_not_used_any_more() {
+    let mut s = setup();
+    s.wait(10);
+    s.world.borrow_mut().unplug("rtd");
+    s.wait(30);
+    assert!(s.state().get("temperature").is_none());
+    let last = s
+        .world
+        .borrow()
+        .log
+        .iter()
+        .rev()
+        .find(|c| c.starts_with("RT,"))
+        .cloned();
+    assert_eq!(last.as_deref(), Some("RT,25.00"));
+}
+
+#[test]
+fn an_approval_does_not_go_to_the_next_circuit() {
+    let mut s = setup();
+    s.calibrate_fully();
+    s.wait(30);
+    // Approved while a reading is under way, which then fails.
+    let readings = s.sent("RT,");
+    while s.sent("RT,") == readings {
+        s.wait_ms(10);
+    }
+    s.calibrate("high", 10.0).unwrap();
+    s.world.borrow_mut().fault = Fault::UartMode;
+    while s.state().get("problem").is_none() {
+        s.wait_ms(10);
+    }
+    s.world.borrow_mut().fault = Fault::None;
+    s.wait(10);
+    assert_eq!(s.sent("Cal,high"), 1);
+    assert_eq!(result(&s.state()), "failed");
 }

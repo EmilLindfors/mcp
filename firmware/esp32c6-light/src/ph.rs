@@ -1,6 +1,6 @@
 //! The pH meter, with its record in flash memory and the time from the network.
 
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_net::Stack;
@@ -69,10 +69,8 @@ impl Sector {
 
 static SECTOR: Mutex<CriticalSectionRawMutex, RefCell<Option<Sector>>> =
     Mutex::new(RefCell::new(None));
-/// A record that isn't written yet.
-static UNWRITTEN: Mutex<CriticalSectionRawMutex, Cell<Option<Aligned>>> =
-    Mutex::new(Cell::new(None));
-static WRITE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// A new record to write.
+static WRITE: Signal<CriticalSectionRawMutex, Aligned> = Signal::new();
 
 /// Remembers the calibration.
 pub struct Flash(());
@@ -111,15 +109,14 @@ impl Memory for Flash {
     }
 
     fn forget(&mut self) -> bool {
-        UNWRITTEN.lock(|record| record.set(None));
+        WRITE.reset();
         SECTOR.lock(|sector| sector.borrow_mut().as_mut().is_some_and(Sector::erase))
     }
 
     /// Leaves it to [`keep_records`], since writing takes more stack than an
     /// interrupt should.
     fn save(&mut self, record: &[u8; RECORD]) {
-        UNWRITTEN.lock(|unwritten| unwritten.set(Some(Aligned(*record))));
-        WRITE.signal(());
+        WRITE.signal(Aligned(*record));
     }
 }
 
@@ -127,17 +124,15 @@ impl Memory for Flash {
 #[embassy_executor::task]
 pub async fn keep_records() {
     loop {
-        WRITE.wait().await;
-        // `forget` can't come in between, since it isn't called in an interrupt.
-        let Some(record) = UNWRITTEN.lock(Cell::take) else {
-            continue;
-        };
+        let record = WRITE.wait().await;
+        // `forget` erased the sector, and can't come in between, since it isn't
+        // called in an interrupt.
         let written = SECTOR.lock(|sector| {
             let mut sector = sector.borrow_mut();
             let Some(sector) = sector.as_mut() else {
                 return false;
             };
-            sector.erase() && sector.flash.write_nor(sector.address, &record.0).is_ok()
+            sector.flash.write_nor(sector.address, &record.0).is_ok()
         });
         if !written {
             println!("The date of the calibration isn't saved");

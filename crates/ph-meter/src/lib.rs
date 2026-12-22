@@ -17,11 +17,11 @@ pub mod sntp;
 
 use core::fmt::{self, Write};
 
-use atlas_ezo::{Chip, Exchange, Line, SHORT_MS, Status, chip};
+use atlas_ezo::{Chip, Exchange, Line, SHORT_MS, Status, chip, decimal};
 use embedded_hal::i2c::I2c;
 use mcp_device::desc::{Field, Param, ParamKind, SafetyClass, Tool, find};
 use mcp_device::device::{CallError, CallMeta, Device};
-use mcp_device::guard::Decision;
+use mcp_device::guard::{Decision, Guard, Request};
 use mcp_device::outcome::Outcome;
 use mcp_device::units;
 use mcp_device::validate::{ArgValue, Args, Reject, validate};
@@ -42,6 +42,10 @@ const STEADY_WITHIN: f64 = 0.02;
 /// How far off an uncalibrated probe may be. Solutions are about 3 pH apart.
 const PLAUSIBLE: f64 = 1.5;
 
+/// No clock is right that says it's earlier than this: 2026-12-22, when this was
+/// written.
+const EARLIEST: Day = Day(20_809);
+
 const POINTS: [&str; 3] = ["low", "mid", "high"];
 
 /// The tools, in stable order.
@@ -51,7 +55,7 @@ pub const TOOLS: &[Tool] = &[
         ..Tool::observe(
             "read_state",
             "Read the pH",
-            "The latest pH, with the temperature if there is a sensor for it. `calibration` tells how far to trust it: `status` is calibrated, overdue, uncalibrated or unknown, `at` is the date of the oldest point and `points` are the solutions that were used. Values far outside these are less certain. `problem` appears if the circuit has stopped answering",
+            "The latest pH, with the temperature if there is a sensor for it. `calibration` tells how far to trust it: `status` is calibrated, overdue, uncalibrated or unknown, `at` is the UTC date of the oldest point and `points` are the solutions that were used. Values far outside these are less certain. `problem` appears if the circuit has stopped answering",
         )
     },
     Tool {
@@ -138,7 +142,7 @@ enum Ask {
     Scale,
     Temperature,
     Ph { compensated: bool },
-    Calibrate,
+    Calibrate { point: usize, centi_ph: u16 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -192,10 +196,11 @@ pub struct PhMeter<I, M> {
     points: Option<u8>,
     slope: Option<Line<48>>,
     record: Record,
-    /// `record` is newer than what is saved.
-    unsaved: bool,
+    /// `record` is of a new calibration, and its slope isn't known yet.
+    unbound: bool,
     /// Accepted, but the circuit is still busy with a reading.
-    waiting: bool,
+    accepted: Option<Ask>,
+    guard: Guard<8, 0>,
     attempt: Option<Attempt>,
 }
 
@@ -223,8 +228,9 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
             points: None,
             slope: None,
             record,
-            unsaved: false,
-            waiting: false,
+            unbound: false,
+            accepted: None,
+            guard: Guard::new(),
             attempt: None,
         }
     }
@@ -241,32 +247,39 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
     }
 
     fn today(&self) -> Option<Day> {
-        (self.config.unix_time)().and_then(Day::from_unix)
+        let day = (self.config.unix_time)().and_then(Day::from_unix);
+        day.filter(|day| *day >= EARLIEST)
     }
 
     /// The record, if it describes the calibration that the circuit has.
     fn known(&self) -> Option<&Record> {
         // Without a slope to compare, someone else may have calibrated it.
-        let slope = self.slope.as_ref()?.as_str();
-        if slope.is_empty() {
+        let answer = self
+            .slope
+            .as_ref()
+            .filter(|answer| slope(answer).is_some())?;
+        if self.is_calibrating() {
             return None;
         }
-        let slope = Record::slope_of(slope);
+        let slope = Record::slope_of(answer.as_str());
         let fits = self.record.count() == usize::from(self.points?) && self.record.slope == slope;
         (fits && self.record.count() > 0).then_some(&self.record)
     }
 
     /// Start on whatever comes next.
-    fn next(&mut self, now: u64) {
-        let ask = if self.waiting {
-            self.waiting = false;
-            Ask::Calibrate
+    fn next(&mut self, now: u64) -> Option<&'static str> {
+        let ask = if let Some(ask) = self.accepted.take() {
+            if self.problem.is_some() {
+                // It may be another circuit by now.
+                return self.keep_old("failed");
+            }
+            ask
         } else if self.points.is_none() && self.problem.is_none() {
             Ask::Calibration
         } else if self.slope.is_none() && self.problem.is_none() {
             Ask::Slope
         } else if now < self.next_ms {
-            return;
+            return None;
         } else if !self.celsius && now >= self.look_ms {
             self.look_ms = now + LOOK_AGAIN_MS;
             Ask::Scale
@@ -274,44 +287,40 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
             Ask::Temperature
         } else {
             self.next_ms = now + EVERY_MS;
-            // Water, not a sensor that lies in the frost.
-            let usable = |t: Reading| t.is_fresh(now) && (0.0..=100.0).contains(&t.value);
-            let fresh = self.temperature.is_some_and(usable);
             Ask::Ph {
-                compensated: fresh && self.can_compensate,
+                compensated: self.usable_temperature(now).is_some() && self.can_compensate,
             }
         };
         let exchange = self.ask(ask, now);
         self.exchange = Some((ask, exchange));
+        None
+    }
+
+    /// Of water, not of a sensor that lies in the frost.
+    fn usable_temperature(&self, now: u64) -> Option<f64> {
+        let fresh = self.temperature.filter(|t| t.is_fresh(now));
+        fresh.map(|t| t.value).filter(|t| (0.0..=100.0).contains(t))
     }
 
     fn ask(&mut self, ask: Ask, now: u64) -> Exchange {
-        let (i2c, ph, rtd) = (&mut self.i2c, self.ph_chip, self.rtd_chip);
-        // As integers, since formatting a float takes over 1 KB of stack.
-        let temperature = self.temperature.map_or(25.0, |t| t.value);
+        // The circuit remembers the last one, so always send one. As an integer,
+        // since formatting a float takes over 1 KB of stack.
+        let temperature = self.usable_temperature(now).unwrap_or(25.0);
         let centi = (temperature * 100.0 + 0.5) as u16;
+        let (i2c, ph, rtd) = (&mut self.i2c, self.ph_chip, self.rtd_chip);
         let (chip, command, wait) = match ask {
             Ask::Calibration => (ph, Line::new(format_args!("Cal,?")), SHORT_MS),
             Ask::Slope => (ph, Line::new(format_args!("Slope,?")), SHORT_MS),
             Ask::Scale => (rtd, Line::new(format_args!("S,?")), SHORT_MS),
             Ask::Temperature => (rtd, Line::new(format_args!("R")), rtd.reading_ms),
-            Ask::Ph { compensated: false } => (ph, Line::new(format_args!("R")), ph.reading_ms),
-            Ask::Ph { compensated: true } => {
+            Ask::Ph { .. } if self.can_compensate => {
                 let command = Line::new(format_args!("RT,{}.{:02}", centi / 100, centi % 100));
                 (ph, command, ph.reading_ms)
             }
-            Ask::Calibrate => {
-                let attempt = self.attempt.unwrap_or(Attempt {
-                    point: 1,
-                    centi_ph: 700,
-                    result: RUNNING,
-                });
-                let (name, centi) = (POINTS[attempt.point], attempt.centi_ph);
-                let command = Line::new(format_args!(
-                    "Cal,{name},{}.{:02}",
-                    centi / 100,
-                    centi % 100
-                ));
+            Ask::Ph { .. } => (ph, Line::new(format_args!("R")), ph.reading_ms),
+            Ask::Calibrate { point, centi_ph } => {
+                let (name, whole, part) = (POINTS[point], centi_ph / 100, centi_ph % 100);
+                let command = Line::new(format_args!("Cal,{name},{whole}.{part:02}"));
                 // Never twice.
                 return Exchange::once(i2c, ph, command, ph.calibrate_ms, now);
             }
@@ -338,7 +347,7 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
                 self.celsius = reading.is_some();
                 self.temperature = reading;
             }
-            Ask::Ph { compensated: true } if status == Status::Refused => {
+            Ask::Ph { .. } if status == Status::Refused && self.can_compensate => {
                 self.can_compensate = false;
                 self.next_ms = now;
             }
@@ -350,27 +359,56 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
                     self.ph = Some(reading);
                     self.compensated = compensated;
                 } else {
-                    // The circuit may have been replaced or restarted.
-                    self.forget_answers();
+                    return self.lost();
                 }
             }
             Ask::Calibration => {
                 let count = exchange.answer().rsplit(',').next();
                 self.points = count.filter(|_| done).and_then(|n| n.trim().parse().ok());
                 self.problem = self.points.is_none().then_some(problem);
+                if self.problem.is_some() {
+                    return self.lost();
+                }
             }
             Ask::Slope => {
                 // Old firmware may not know the question.
-                if done || status == Status::Refused {
-                    self.slope = Some(Line::new(format_args!("{}", exchange.answer())));
-                    self.save();
-                } else {
+                if !done && status != Status::Refused {
                     self.problem = Some(status);
+                    return self.lost();
+                }
+                self.slope = Some(Line::new(format_args!("{}", exchange.answer())));
+                if self.unbound {
+                    self.unbound = false;
+                    self.record.slope = Record::slope_of(exchange.answer());
+                    self.memory.save(&self.record.to_bytes());
+                    return self.ended("done");
                 }
             }
-            Ask::Calibrate => {
-                self.calibrated(exchange);
-                return Some("calibration");
+            Ask::Calibrate { point, centi_ph } => {
+                return match status {
+                    Status::Done => {
+                        if POINTS[point] == "mid" {
+                            self.record = Record::default();
+                        }
+                        let day = self.today();
+                        self.record.points[point] = Some(Calibrated { centi_ph, day });
+                        self.unbound = true;
+                        // Ask at once what it has now.
+                        self.problem = None;
+                        self.forget_answers();
+                        None
+                    }
+                    Status::Refused => self.keep_old("refused"),
+                    _ if exchange.is_unclear() => {
+                        self.record = Record::default();
+                        self.forget_answers();
+                        self.ended("unclear")
+                    }
+                    _ => {
+                        self.forget_answers();
+                        self.keep_old("failed")
+                    }
+                };
             }
         }
         None
@@ -378,52 +416,58 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
 
     fn forget_answers(&mut self) {
         (self.points, self.slope, self.readings) = (None, None, 0);
+        self.can_compensate = true;
     }
 
-    /// The circuit has answered a calibration, or hasn't.
-    fn calibrated(&mut self, exchange: &Exchange) {
-        let day = self.today();
-        // Never build on a record of another calibration.
-        let known = self.known().copied().unwrap_or_default();
-        let Some(attempt) = &mut self.attempt else {
-            return;
-        };
-        attempt.result = match exchange.status() {
-            Status::Done => "done",
-            Status::Refused => "refused",
-            _ if exchange.is_unclear() => "unclear",
-            _ => "failed",
-        };
-        self.record = match attempt.result {
-            "done" => {
-                let mut record = match POINTS[attempt.point] {
-                    "mid" => Record::default(),
-                    _ => known,
-                };
-                let centi_ph = attempt.centi_ph;
-                record.points[attempt.point] = Some(Calibrated { centi_ph, day });
-                record
-            }
-            "unclear" => Record::default(),
-            // It still has the old calibration, but that isn't saved any more.
-            _ => known,
-        };
-        self.unsaved = true;
+    /// The circuit didn't answer, so it may be another one next time.
+    fn lost(&mut self) -> Option<&'static str> {
         self.forget_answers();
-    }
-
-    /// Save a new record, now that the slope that belongs to it is known.
-    fn save(&mut self) {
-        if !self.unsaved {
-            return;
+        if !self.unbound {
+            return None;
         }
-        self.unsaved = false;
-        let slope = self.slope.as_ref().map_or("", |slope| slope.as_str());
-        self.record.slope = Record::slope_of(slope);
-        self.memory.save(&self.record.to_bytes());
+        // Nothing tells which circuit the new record belongs to.
+        self.unbound = false;
+        self.record = Record::default();
+        self.ended("done")
     }
 
-    fn calibrate(&mut self, args: &Args<'_>, meta: &CallMeta) -> Result<(), CallError> {
+    /// The circuit still has the calibration that it had, with the same slope.
+    fn keep_old(&mut self, result: &'static str) -> Option<&'static str> {
+        if self.record.count() > 0 {
+            self.memory.save(&self.record.to_bytes());
+        }
+        self.ended(result)
+    }
+
+    fn ended(&mut self, result: &'static str) -> Option<&'static str> {
+        if let Some(attempt) = &mut self.attempt {
+            attempt.result = result;
+        }
+        Some("calibration")
+    }
+
+    fn calibrate(
+        &mut self,
+        tool: &Tool,
+        args: &Args<'_>,
+        meta: &CallMeta,
+    ) -> Result<(), CallError> {
+        // A repeated call does nothing, whatever the probe is in by now.
+        let request = Request {
+            tool,
+            now_ms: meta.now_ms,
+            idempotency_key: meta.idempotency_key,
+            args_digest: args.digest(),
+            lease_ms: None,
+            // Asked for last, below.
+            confirmed: true,
+        };
+        let decision = self.guard.admit(&request);
+        match decision {
+            Decision::Proceed { .. } => {}
+            Decision::Replay(_) => return Ok(()),
+            other => return Err(CallError::Policy(other)),
+        }
         let reject = |reject| Err(CallError::Invalid(reject));
         let point = args.variant("point").unwrap_or("");
         let Some(index) = POINTS.iter().position(|name| *name == point) else {
@@ -466,11 +510,17 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
         if !meta.confirmed {
             return Err(CallError::Policy(Decision::NeedsConfirmation));
         }
+        // Never build on a record of another calibration.
+        self.record = self.known().copied().unwrap_or_default();
         // If the power fails halfway, the old date must not be believed.
         if !self.memory.forget() {
             return Err(CallError::Transmit);
         }
-        self.waiting = true;
+        self.guard.record(&request, decision, Outcome::Applied);
+        self.accepted = Some(Ask::Calibrate {
+            point: index,
+            centi_ph,
+        });
         self.attempt = Some(Attempt {
             point: index,
             centi_ph,
@@ -481,10 +531,14 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
 
     fn write_calibration(&self, w: &mut dyn Write) -> fmt::Result {
         let known = self.known();
-        let at = known.and_then(Record::oldest);
+        let today = self.today();
+        // If the clock is behind the date, one of them is wrong.
+        let believable = |at: &Day| today.is_none_or(|today| *at <= today);
+        let at = known.and_then(Record::oldest).filter(believable);
         let due = at.and_then(|at| Some(at.plus(self.config.calibrate_every_days?)));
-        let overdue = matches!((due, self.today()), (Some(due), Some(today)) if today > due);
+        let overdue = matches!((due, today), (Some(due), Some(today)) if today > due);
         let status = match self.points {
+            _ if self.is_calibrating() => "unknown",
             None => "unknown",
             Some(0) => "uncalibrated",
             Some(_) if overdue => "overdue",
@@ -505,7 +559,7 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
             }
             w.write_char(']')?;
         }
-        if self.points.is_some_and(|points| points >= 2) {
+        if self.points.is_some_and(|points| points >= 2) && !self.is_calibrating() {
             if let Some([acid, base, offset]) = self.slope.as_ref().and_then(slope) {
                 write!(
                     w,
@@ -513,12 +567,7 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
                 )?;
             }
         }
-        w.write_char('}')?;
-        if self.celsius {
-            // The circuit can't tell when, or whether that was the factory.
-            w.write_str(",\"temperature\":{\"status\":\"unknown\"}")?;
-        }
-        w.write_char('}')
+        w.write_str("}}")
     }
 
     fn write_state(&self, reading: Reading, now: u64, w: &mut dyn Write) -> fmt::Result {
@@ -561,14 +610,7 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
 /// Acid and base slope in percent, and the offset in mV.
 fn slope(answer: &Line<48>) -> Option<[f64; 3]> {
     let mut parts = answer.as_str().split(',').skip(1);
-    let mut next = || {
-        parts
-            .next()?
-            .trim()
-            .parse()
-            .ok()
-            .filter(|n: &f64| n.is_finite())
-    };
+    let mut next = || decimal(parts.next()?.trim());
     Some([next()?, next()?, next()?])
 }
 
@@ -600,7 +642,7 @@ impl<I: I2c, M: Memory> Device for PhMeter<I, M> {
         let outcome = if tool.safety.read_only() {
             Outcome::Applied
         } else {
-            self.calibrate(&args, &meta)?;
+            self.calibrate(tool, &args, &meta)?;
             // It starts after the reading that is under way.
             Outcome::Applied
         };
@@ -610,8 +652,9 @@ impl<I: I2c, M: Memory> Device for PhMeter<I, M> {
 
     fn poll(&mut self, now_ms: u64, out: &mut dyn Write) -> Option<&'static str> {
         let Some((ask, mut exchange)) = self.exchange.take() else {
-            self.next(now_ms);
-            return None;
+            let event = self.next(now_ms)?;
+            let _ = write!(out, "{{\"event\":\"{event}\"}}");
+            return Some(event);
         };
         if !exchange.poll(&mut self.i2c, now_ms) && exchange.due_in_ms(now_ms).is_some() {
             self.exchange = Some((ask, exchange));

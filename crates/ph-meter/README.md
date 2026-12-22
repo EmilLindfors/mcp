@@ -1,7 +1,8 @@
 # pH meter
 
 A pH meter as an MCP device, with circuits from Atlas Scientific: an EZO-pH, and
-optionally an EZO-RTD that corrects the pH for the temperature.
+optionally an EZO-RTD that corrects the pH for the temperature. Without one, the
+circuit assumes 25 °C.
 
 A pH value is only as good as the calibration of the probe. So the state also says
 how far to trust it:
@@ -15,8 +16,7 @@ how far to trust it:
     "ph": {
       "status": "calibrated", "at": "2026-12-22", "due": "2027-01-21",
       "points": [4, 7, 10], "slope_percent": [99.8, 97.5], "offset_mv": -28.56
-    },
-    "temperature": { "status": "unknown" }
+    }
   }
 }
 ```
@@ -47,10 +47,13 @@ solution. The pH of a solution depends on its temperature, as its label shows.
   - it didn't know the time during the calibration,
   - the power failed before they were saved,
   - the result of a calibration was unclear, or
-  - the circuit reports another slope than afterwards, so someone else has
-    calibrated it.
+  - the circuit reports another slope than it did then, so it's another circuit or
+    someone else has calibrated it. A new calibration with exactly the same slope
+    and offset isn't noticed.
+- **`at` is a UTC date**, so it can be the day before for a calibration at night. It's
+  also left out while the clock says it's in the future.
 - **`due` appears only if you set how often to calibrate.** It depends on the use.
-  `overdue` needs the time, so a meter without it keeps saying `calibrated`.
+  `calibrated` without `due` means that the meter can't tell whether it's too old.
 - **`slope_percent`** compares the probe with an ideal one, for acids and bases. It
   falls as the probe ages.
 - **A reading older than 10 seconds isn't reported.** Calls then fail instead.
