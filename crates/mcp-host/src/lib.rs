@@ -172,11 +172,13 @@ impl<D: Device> Host<D> {
         }
         let modern = version == Some(MODERN);
         if modern || discovery {
-            let info = meta.and_then(|m| m.get(META_CLIENT));
-            if !["name", "version"].iter().all(|field| {
-                info.and_then(|i| i.get(field))
-                    .is_some_and(Value::is_string)
-            }) {
+            // Optional, but well-formed if present.
+            let malformed = |info: &Value| {
+                ["name", "version"]
+                    .iter()
+                    .any(|field| !info.get(field).is_some_and(Value::is_string))
+            };
+            if meta.and_then(|m| m.get(META_CLIENT)).is_some_and(malformed) {
                 return Err(invalid(META_CLIENT));
             }
             let caps = meta
@@ -343,6 +345,17 @@ impl<D: Device> Host<D> {
             }
         };
         let mut meta = call_meta(params, now_ms)?;
+        let read_only = self
+            .device
+            .tools()
+            .iter()
+            .any(|t| t.name == name && t.safety.read_only());
+        // A preview or a read can't have an effect, whatever went wrong.
+        let effect = |outcome: &str| match (meta.dry_run, read_only) {
+            (true, _) => json!({"dryRun": true}),
+            (_, true) => json!({}),
+            _ => json!({"outcome": outcome}),
+        };
 
         // Arrays and objects aren't valid for any device parameter.
         if let Some((k, _)) = arguments
@@ -353,7 +366,7 @@ impl<D: Device> Host<D> {
                 era,
                 "type",
                 &format!("argument '{k}' has an unsupported type"),
-                None,
+                effect("rejected"),
             ));
         }
         let digest = args_digest(name, arguments, &meta);
@@ -366,7 +379,7 @@ impl<D: Device> Host<D> {
                     era,
                     "confirmation_declined",
                     "Action was not approved.",
-                    None,
+                    effect("rejected"),
                 ));
             }
             meta.confirmed = true;
@@ -374,25 +387,14 @@ impl<D: Device> Host<D> {
 
         let mut it = arguments.iter().map(|(k, v)| (k.as_str(), to_arg(v)));
         let mut out = String::new();
-        let read_only = self
-            .device
-            .tools()
-            .iter()
-            .any(|t| t.name == name && t.safety.read_only());
         match self.device.call(name, &mut it, meta, &mut out) {
             Ok(outcome) => {
                 let structured: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
-                let mut ext_meta = Map::new();
-                if meta.dry_run {
-                    ext_meta.insert("dryRun".into(), true.into());
-                } else if !read_only {
-                    ext_meta.insert("outcome".into(), outcome.as_str().into());
-                }
                 let mut r = json!({
                     "content": [{"type": "text", "text": out}],
                     "structuredContent": structured,
                     "isError": outcome.is_error(),
-                    "_meta": {EXTENSION_ID: ext_meta},
+                    "_meta": {EXTENSION_ID: effect(outcome.as_str())},
                 });
                 if matches!(era, Era::Modern { .. }) {
                     r["resultType"] = "complete".into();
@@ -406,14 +408,14 @@ impl<D: Device> Host<D> {
                     era,
                     "needs_confirmation",
                     &format!("'{name}' requires a person to confirm each call, and this client can't ask (no elicitation support)."),
-                    None,
+                    effect("rejected"),
                 )),
             },
             Err(e) => {
-                let retry = match e {
-                    CallError::Policy(Decision::Deferred { retry_after_ms }) => Some(retry_after_ms),
-                    _ => None,
-                };
+                let mut ext = effect(e.outcome().as_str());
+                if let CallError::Policy(Decision::Deferred { retry_after_ms }) = e {
+                    ext["retryAfterMs"] = retry_after_ms.into();
+                }
                 let detail = match e {
                     CallError::Invalid(r) => match r.param() {
                         Some(p) => format!("rejected: {} ({p})", r.code()),
@@ -425,18 +427,13 @@ impl<D: Device> Host<D> {
                     CallError::UnknownDelivery => "No conclusive reply from the device. Read the state before trying again, and reuse the same idempotency key if you retry.".into(),
                     other => other.code().to_string(),
                 };
-                let mut r = self.tool_error(era, e.code(), &detail, retry);
-                r["_meta"][EXTENSION_ID]["outcome"] = e.outcome().as_str().into();
-                Ok(r)
+                Ok(self.tool_error(era, e.code(), &detail, ext))
             }
         }
     }
 
-    fn tool_error(&self, era: &Era, code: &str, text: &str, retry_after_ms: Option<u32>) -> Value {
-        let mut ext = json!({"reason": code});
-        if let Some(ms) = retry_after_ms {
-            ext["retryAfterMs"] = ms.into();
-        }
+    fn tool_error(&self, era: &Era, code: &str, text: &str, mut ext: Value) -> Value {
+        ext["reason"] = code.into();
         let mut r = json!({
             "content": [{"type": "text", "text": text}],
             "isError": true,

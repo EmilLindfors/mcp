@@ -3,7 +3,7 @@
 //! A binary binding of MCP tool calls for devices on serial links (UART,
 //! USB-CDC, RS-485). The device never parses JSON: requests arrive as DCP
 //! frames, it answers with DCP frames, and a gateway on the host translates
-//! to and from MCP. This is the proposal's Layer B, built on DCP v0.3's wire
+//! to and from MCP. See docs/implementation.md. It is built on DCP v0.3's wire
 //! format:
 //!
 //! ```text

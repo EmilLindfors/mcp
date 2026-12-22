@@ -1,0 +1,10 @@
+{
+  "on": true,
+  "brightness": 100,
+  "source": "commanded",
+  "verification": "mismatch",
+  "age_s": 2,
+  "lease_s": 0,
+  "measured_lux": 39.5,
+  "expected_lux": 327.7
+}

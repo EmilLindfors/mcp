@@ -417,7 +417,13 @@ fn failed_flush_leaves_effect_unknown_and_read_back_available() {
     let r = h
         .handle(&tools_call(3, "read_state", json!({}), json!({})), 20)
         .unwrap();
-    assert_eq!(r["result"]["_meta"][EXTENSION_ID]["outcome"], "failed");
+    assert_eq!(r["result"]["isError"], true);
+    let ext = &r["result"]["_meta"][EXTENSION_ID];
+    assert_eq!(ext["reason"], "transmit_failed");
+    assert!(
+        ext.get("outcome").is_none(),
+        "a read has no effect to report"
+    );
 }
 
 #[test]

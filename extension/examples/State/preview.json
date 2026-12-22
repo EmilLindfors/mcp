@@ -1,0 +1,22 @@
+{
+  "power": false,
+  "mode": "heat",
+  "target": 20,
+  "fan": "auto",
+  "source": "commanded",
+  "verification": "unverified",
+  "outcome": "unknown",
+  "age_s": 60,
+  "lease_s": 0,
+  "preview": {
+    "admitted": false,
+    "reason": "deferred",
+    "retry_after_ms": 120000,
+    "would_set": {
+      "power": true,
+      "mode": "heat",
+      "target": 21,
+      "fan": "auto"
+    }
+  }
+}

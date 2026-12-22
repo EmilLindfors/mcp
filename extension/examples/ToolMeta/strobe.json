@@ -1,0 +1,8 @@
+{
+  "safety": "hazardous",
+  "requiresConfirmation": true,
+  "minIntervalMs": 10000,
+  "units": {
+    "rate_hz": "Hz"
+  }
+}

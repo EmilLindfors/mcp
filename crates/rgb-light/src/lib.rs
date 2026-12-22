@@ -37,7 +37,7 @@ use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::{Decision, Guard, REVERT_RETRY_MS, Request};
 use mcp_device::units::{DEGREE, HERTZ, KELVIN, MILLISECOND, MINUTE, PERCENT, SECOND};
 use mcp_device::validate::{ArgValue, Args, Reject, validate};
-use mcp_device::{Observed, Outcome, Source};
+use mcp_device::{Observed, Outcome, Source, json};
 
 /// The LED driver failed; nothing changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -693,27 +693,34 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
             tool,
             now_ms: meta.now_ms,
             idempotency_key: None,
+            args_digest: args.digest(),
             lease_ms,
             confirmed: meta.confirmed,
         };
         let decision = self.guard.admit(&req);
-        let rgb = next.rgb();
-        let _ = self.begin_state(meta.now_ms, w);
-        let _ = write!(
-            w,
-            ",\"dry_run\":true,\"admitted\":{},\"would_set\":{{\"on\":{},\"brightness\":{}}},\"rgb\":[{},{},{}]",
-            matches!(decision, Decision::Proceed { .. }),
-            next.on,
-            next.brightness,
-            rgb.r,
-            rgb.g,
-            rgb.b
-        );
-        if let Some(c) = self.cal {
-            let _ = write!(w, ",\"expected_lux\":{:.1}", c.expected(rgb));
-        }
-        let _ = w.write_char('}');
+        let _ = self.write_preview(&next, decision, meta.now_ms, w);
         Ok(Outcome::Applied)
+    }
+
+    fn write_preview(
+        &self,
+        next: &LightState,
+        decision: Decision,
+        now_ms: u64,
+        mut w: &mut dyn Write,
+    ) -> fmt::Result {
+        let rgb = next.rgb();
+        self.begin_state(now_ms, w)?;
+        json::begin_preview(&mut w, decision)?;
+        write!(
+            w,
+            "\"on\":{},\"brightness\":{},\"rgb\":[{},{},{}]",
+            next.on, next.brightness, rgb.r, rgb.g, rgb.b
+        )?;
+        if let Some(c) = self.cal {
+            write!(w, ",\"expected_lux\":{:.1}", c.expected(rgb))?;
+        }
+        w.write_str("}}}")
     }
 
     fn verify(&mut self, now: u64, w: &mut dyn Write) -> Option<&'static str> {
@@ -906,6 +913,7 @@ impl<L: Led, S: LightSensor> Device for RgbLight<L, S> {
             tool,
             now_ms: now,
             idempotency_key: meta.idempotency_key,
+            args_digest: args.digest(),
             lease_ms,
             confirmed: meta.confirmed,
         };

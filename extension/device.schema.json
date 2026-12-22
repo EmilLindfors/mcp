@@ -1,0 +1,259 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MCP device extension (no.lindfors/device), experimental",
+  "description": "Each definition describes the value at one place named in device.md. The file has no root type: validate against a definition.",
+  "$defs": {
+    "ServerSettings": {
+      "description": "capabilities.extensions[\"no.lindfors/device\"] of a server.",
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string",
+          "description": "Absent in the initial revision."
+        },
+        "stateResource": {
+          "type": "string",
+          "format": "uri",
+          "description": "URI of a JSON resource that matches State."
+        }
+      }
+    },
+    "ClientSettings": {
+      "description": "capabilities.extensions[\"no.lindfors/device\"] of a client.",
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string"
+        }
+      }
+    },
+    "ToolMeta": {
+      "description": "_meta[\"no.lindfors/device\"] of a tool definition.",
+      "type": "object",
+      "required": [
+        "safety"
+      ],
+      "properties": {
+        "safety": {
+          "enum": [
+            "observe",
+            "adjust",
+            "actuate",
+            "hazardous"
+          ]
+        },
+        "requiresConfirmation": {
+          "type": "boolean",
+          "default": false
+        },
+        "dryRun": {
+          "type": "boolean",
+          "default": false,
+          "description": "The tool accepts dryRun in the request."
+        },
+        "minIntervalMs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "lease": {
+          "type": "object",
+          "required": [
+            "maxMs"
+          ],
+          "properties": {
+            "maxMs": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "defaultMs": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "required": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        },
+        "units": {
+          "type": "object",
+          "description": "UCUM code per input parameter.",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "safety": {
+            "const": "hazardous"
+          }
+        },
+        "required": [
+          "safety"
+        ]
+      },
+      "then": {
+        "properties": {
+          "requiresConfirmation": {
+            "const": true
+          }
+        },
+        "required": [
+          "requiresConfirmation"
+        ]
+      },
+      "else": {
+        "properties": {
+          "requiresConfirmation": {
+            "const": false
+          }
+        }
+      }
+    },
+    "RequestMeta": {
+      "description": "_meta[\"no.lindfors/device\"] of a tools/call request. Closed: an unknown control is an error.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dryRun": {
+          "type": "boolean",
+          "default": false
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "ResultMeta": {
+      "description": "_meta[\"no.lindfors/device\"] of a tools/call result.",
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        },
+        "dryRun": {
+          "const": true,
+          "description": "Nothing was actuated. Excludes outcome."
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "description": "Machine-readable cause of an error."
+        },
+        "retryAfterMs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "not": {
+        "required": [
+          "dryRun",
+          "outcome"
+        ]
+      },
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "deferred"
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "then": {
+        "required": [
+          "retryAfterMs"
+        ]
+      }
+    },
+    "Outcome": {
+      "enum": [
+        "verified",
+        "applied",
+        "unknown",
+        "mismatch",
+        "deferred",
+        "rejected",
+        "failed"
+      ]
+    },
+    "State": {
+      "description": "Fields shared by every device state: the JSON text of stateResource, and structuredContent of tools that return state. Other members are specific to the device.",
+      "type": "object",
+      "required": [
+        "source",
+        "age_s",
+        "verification"
+      ],
+      "properties": {
+        "source": {
+          "enum": [
+            "measured",
+            "commanded",
+            "estimated"
+          ]
+        },
+        "age_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "verification": {
+          "enum": [
+            "pending",
+            "verified",
+            "mismatch",
+            "unverified"
+          ]
+        },
+        "preview": {
+          "$ref": "#/$defs/Preview"
+        }
+      }
+    },
+    "Preview": {
+      "description": "The preview member of structuredContent after a dry run.",
+      "type": "object",
+      "required": [
+        "admitted",
+        "would_set"
+      ],
+      "properties": {
+        "admitted": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "would_set": {
+          "type": "object",
+          "description": "Predicted state, with the field names of the current state."
+        }
+      },
+      "if": {
+        "properties": {
+          "admitted": {
+            "const": false
+          }
+        },
+        "required": [
+          "admitted"
+        ]
+      },
+      "then": {
+        "required": [
+          "reason"
+        ]
+      }
+    }
+  }
+}

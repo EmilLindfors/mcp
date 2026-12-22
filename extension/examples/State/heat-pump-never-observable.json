@@ -1,0 +1,11 @@
+{
+  "power": true,
+  "mode": "heat",
+  "target": 22,
+  "fan": "auto",
+  "source": "commanded",
+  "verification": "unverified",
+  "outcome": "unknown",
+  "age_s": 3600,
+  "lease_s": 0
+}

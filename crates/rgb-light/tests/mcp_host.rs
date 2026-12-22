@@ -352,7 +352,7 @@ fn idempotency_key_and_dry_run_via_meta() {
         )
         .unwrap();
     let preview = &r["result"]["structuredContent"];
-    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["preview"]["admitted"], true);
     let list = h.handle(&req(4, "tools/list", json!({})), 5_000).unwrap();
     let tool = list["result"]["tools"]
         .as_array()
@@ -367,7 +367,7 @@ fn idempotency_key_and_dry_run_via_meta() {
         );
     }
     assert_eq!(preview["brightness"], 70);
-    assert_eq!(preview["would_set"]["brightness"], 5);
+    assert_eq!(preview["preview"]["would_set"]["brightness"], 5);
     assert_eq!(r["result"]["_meta"][EXTENSION_ID]["dryRun"], true);
     assert_eq!(world.borrow().writes, writes);
 }
@@ -470,6 +470,12 @@ fn modern_requests_validate_context_before_calling_hardware() {
     }
     let r = h.handle(&req(2, "server/discover", json!({})), 0).unwrap();
     assert_eq!(r["error"]["code"], -32602, "{r}");
+    let mut metadata = modern_meta(false);
+    metadata.as_object_mut().unwrap().remove(info);
+    let r = h
+        .handle(&req(3, "tools/list", json!({"_meta":metadata})), 0)
+        .unwrap();
+    assert!(r.get("result").is_some(), "clientInfo is optional: {r}");
     let mut metadata = modern_meta(false);
     metadata[version] = json!("1900-01-01");
     let r = h

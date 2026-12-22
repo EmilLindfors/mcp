@@ -682,10 +682,10 @@ fn dry_run_predicts_without_touching_the_led() {
         meta,
     )
     .unwrap();
-    assert_eq!(s["dry_run"], true);
-    assert_eq!(s["admitted"], true);
-    assert_eq!(s["rgb"], serde_json::json!([0, 128, 0]));
-    assert!(s["expected_lux"].as_f64().unwrap() > 40.0);
+    let p = &s["preview"];
+    assert_eq!(p["admitted"], true);
+    assert_eq!(p["would_set"]["rgb"], serde_json::json!([0, 128, 0]));
+    assert!(p["would_set"]["expected_lux"].as_f64().unwrap() > 40.0);
     assert_eq!(world.borrow().writes, writes);
     assert_eq!(
         call(

@@ -4,7 +4,7 @@
 //! NaN, turns `"false"` into `true` and truncates `10.9` to `10`; each of
 //! those is an error here.
 
-use crate::desc::{ParamKind, Tool};
+use crate::desc::{Fnv, ParamKind, Tool};
 
 /// Maximum parameters per tool (keeps [`Args`] fixed-size).
 pub const MAX_PARAMS: usize = 16;
@@ -147,6 +147,27 @@ impl<'t> Args<'t> {
             Typed::Variant(s) => Some(s),
             _ => None,
         }
+    }
+
+    /// Digest of the values, equal for equal calls however the arguments were
+    /// ordered or written (`10` and `10.0`). Tells a retry from another call.
+    pub fn digest(&self) -> u64 {
+        let mut h = Fnv::new();
+        for (i, v) in self.values.iter().enumerate() {
+            let Some(v) = v else { continue };
+            h.bytes(&[i as u8]);
+            match *v {
+                // Adding 0.0 turns -0.0 into 0.0.
+                Typed::Number(f) => h.bytes(&(f + 0.0).to_bits().to_be_bytes()),
+                Typed::Int(i) => h.bytes(&i.to_be_bytes()),
+                Typed::Bool(b) => h.bytes(&[u8::from(b)]),
+                Typed::Variant(s) => {
+                    h.bytes(s.as_bytes());
+                    h.bytes(&[0xff]);
+                }
+            }
+        }
+        h.0
     }
 
     /// Whether the argument was supplied.
