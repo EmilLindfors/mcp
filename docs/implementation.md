@@ -59,9 +59,10 @@ accepts it once.
   dark, the light uses the same blink to tell a power cut from fading daylight,
   and emits `external_change`.
 
-  The light checks itself at most once a second, and comes on from dark at most
-  three times a second. A `set_light` that would exceed that is `deferred`. Only
-  a confirmed `strobe` may flash faster. `strobe` (3.5–10 Hz, hazardous) and
+  The light checks itself at most once a second, and flashes at most three times
+  a second. A flash is coming on from dark, or a colour channel getting at least
+  10% brighter after getting that much darker. A `set_light` that would exceed
+  the limit is `deferred`. Only a confirmed `strobe` may flash faster. `strobe` (3.5–10 Hz, hazardous) and
   `blink` (at most 3 Hz) are separate tools, so the safety class stays static.
 
   If a write fails, the light retries until the LED shows the reported state.

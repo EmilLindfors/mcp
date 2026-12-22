@@ -918,7 +918,34 @@ fn calibration_needs_a_lamp_that_stands_out() {
     assert_eq!(l.verification(), Verification::Unverified);
 }
 
-/// Most times the lamp came on within any one second.
+/// Counts a flash when the lamp comes on from dark, or gets at least 10 % of
+/// full brightness brighter after getting as much darker.
+#[derive(Default)]
+struct Flashes {
+    rising: bool,
+    turn: f64,
+    times: Vec<u64>,
+}
+
+impl Flashes {
+    fn see(&mut self, world: &Room, t: u64) {
+        let now = world.borrow().led.luminance();
+        if self.rising {
+            self.turn = self.turn.max(now);
+            if now == 0.0 || self.turn - now >= 0.1 {
+                (self.rising, self.turn) = (false, now);
+            }
+        } else {
+            self.turn = self.turn.min(now);
+            if now > 0.0 && (self.turn == 0.0 || now - self.turn >= 0.1) {
+                (self.rising, self.turn) = (true, now);
+                self.times.push(t);
+            }
+        }
+    }
+}
+
+/// Most flashes within any one second.
 fn most_flashes(times: &[u64]) -> usize {
     times
         .iter()
@@ -944,9 +971,9 @@ fn only_a_confirmed_strobe_flashes_more_than_three_times_a_second() {
     // A steady stream, as from a slider, and then random commands.
     for case in 0..150 {
         let (world, mut l) = setup();
-        let (mut t, mut lit, mut flashes) = (5_000, false, vec![]);
+        let (mut t, mut flashes) = (5_000, Flashes::default());
         for _ in 0..60 {
-            let level = ("brightness", Int(20 + rnd(80) as i64));
+            let level = ("brightness", Int(1 + rnd(100) as i64));
             let _ = match if case < 40 { 0 } else { rnd(5) } {
                 0 | 1 => call(&mut l, "set_light", &[level], at(t)),
                 2 => call(&mut l, "off", &[], at(t)),
@@ -964,11 +991,7 @@ fn only_a_confirmed_strobe_flashes_more_than_three_times_a_second() {
             };
             let until = t + wait;
             loop {
-                let now = world.borrow().led != Rgb::OFF;
-                if now && !lit {
-                    flashes.push(t);
-                }
-                lit = now;
+                flashes.see(&world, t);
                 if t >= until {
                     break;
                 }
@@ -976,22 +999,127 @@ fn only_a_confirmed_strobe_flashes_more_than_three_times_a_second() {
                 l.poll(t, &mut String::new());
             }
         }
-        let most = most_flashes(&flashes);
+        let most = most_flashes(&flashes.times);
         assert!(most <= 3, "case {case}: {most} flashes in a second");
     }
 }
 
-/// Poll with the given step and note when the lamp comes on from dark.
+/// Poll with the given step and note when the lamp flashes.
 fn flashes(world: &Room, l: &mut Light, from: u64, until: u64, step: u64) -> Vec<u64> {
-    let mut times = vec![];
+    let mut flashes = Flashes::default();
     for t in (from..until).step_by(step as usize) {
-        let before = world.borrow().led;
+        flashes.see(world, t);
         l.poll(t, &mut String::new());
-        if before == Rgb::OFF && world.borrow().led != Rgb::OFF {
-            times.push(t);
-        }
+        flashes.see(world, t);
     }
-    times
+    flashes.times
+}
+
+#[test]
+fn switching_between_levels_or_colours_is_flashing_too() {
+    let level = |b| vec![("brightness", Int(b))];
+    let hue = |h| vec![("brightness", Int(100)), ("hue", Int(h))];
+    for pair in [
+        [level(100), level(1)],
+        [level(60), level(30)],
+        [hue(0), hue(240)],  // red and blue
+        [hue(0), hue(180)],  // red and cyan
+        [hue(60), hue(240)], // yellow and blue
+    ] {
+        let (world, mut l) = setup();
+        let mut flashes = Flashes::default();
+        let (mut retry_at, mut next) = (None, 0);
+        for t in (5_000..12_000).step_by(10) {
+            if t % 110 == 0 {
+                let result = call(&mut l, "set_light", &pair[next % 2], at(t));
+                match result {
+                    Err(CallError::Policy(Decision::Deferred { retry_after_ms })) => {
+                        let at = t + u64::from(retry_after_ms);
+                        assert!(retry_at.is_none_or(|earlier| earlier == at));
+                        retry_at = Some(at);
+                    }
+                    _ => {
+                        assert!(retry_at.is_none_or(|at| t >= at));
+                        retry_at = None;
+                        next += 1;
+                    }
+                }
+            }
+            flashes.see(&world, t);
+            l.poll(t, &mut String::new());
+            flashes.see(&world, t);
+        }
+        assert!(next > 10 && next < 50, "{pair:?}: {next} changes");
+        let most = most_flashes(&flashes.times);
+        assert!(most <= 3, "{pair:?}: {most} flashes in a second");
+    }
+}
+
+#[test]
+fn small_steps_are_not_flashing() {
+    let (_, mut l) = setup();
+    for i in 0..60 {
+        let t = 5_000 + i * 110;
+        // `set` fails the test if the light refuses.
+        set(&mut l, &[("brightness", Int(50 + (i % 2) as i64 * 5))], t);
+        run(&mut l, t, t + 100);
+    }
+}
+
+#[test]
+fn the_retry_time_is_long_enough() {
+    let (_, mut l) = setup();
+    let on = [("brightness", Int(100))];
+    for i in 0..3 {
+        set(&mut l, &on, 5_000 + i * 110);
+        call(&mut l, "off", &[], at(5_050 + i * 110)).unwrap();
+    }
+    for t in (5_280..5_900).step_by(10) {
+        let Err(CallError::Policy(Decision::Deferred { retry_after_ms })) =
+            call(&mut l, "set_light", &on, at(t))
+        else {
+            panic!("a fourth flash at {t}");
+        };
+        assert_eq!(t + u64::from(retry_after_ms), 6_000);
+        let (_, s) = call(
+            &mut l,
+            "set_light",
+            &on,
+            CallMeta {
+                dry_run: true,
+                ..at(t)
+            },
+        )
+        .unwrap();
+        assert_eq!(s["preview"]["retry_after_ms"], retry_after_ms, "{s}");
+    }
+    set(&mut l, &on, 6_000);
+}
+
+#[test]
+fn a_strobe_does_not_postpone_the_end_of_a_lease() {
+    for (before, during) in [(100, 0), (0, 100), (100, 50)] {
+        let (_, mut l) = setup();
+        set(&mut l, &[("brightness", Int(before))], 0);
+        run(&mut l, 0, 2_000);
+        set(
+            &mut l,
+            &[("brightness", Int(during)), ("for_min", Int(1))],
+            2_000,
+        );
+        run(&mut l, 2_000, 60_990);
+        let meta = CallMeta {
+            confirmed: true,
+            ..at(61_000)
+        };
+        let args = [("rate_hz", Int(4)), ("count", Int(50))];
+        call(&mut l, "strobe", &args, meta).unwrap();
+        let events = run(&mut l, 61_000, 62_500);
+        assert_eq!(events, ["lease_expired"], "{before} {during}");
+        run(&mut l, 62_510, 64_000); // and the check that follows
+        assert_eq!(l.state().value.on, before > 0, "{before} {during}");
+        assert_eq!(l.output(), l.state().value.rgb(), "{before} {during}");
+    }
 }
 
 #[test]

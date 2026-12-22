@@ -27,12 +27,14 @@
 #![forbid(unsafe_code)]
 
 pub mod color;
+mod flash;
 #[cfg(feature = "sim")]
 pub mod sim;
 
 use core::fmt::{self, Write};
 
 pub use color::Rgb;
+use flash::Flashes;
 use mcp_device::desc::{Field, LeaseSpec, Param, ParamKind, SafetyClass, Tool, find};
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::{Decision, Guard, REVERT_RETRY_MS, Request};
@@ -191,9 +193,6 @@ struct SwitchedOff {
 pub const SETTLE_MS: u64 = 200;
 /// Shortest time between two checks that switch the light off for a moment.
 const PROBE_INTERVAL_MS: u64 = 1_000;
-/// The light comes on from dark at most three times in this time, whatever
-/// mix of commands, effects and checks causes it. Only `strobe` may do more.
-const FLASH_WINDOW_MS: u64 = 1_000;
 /// Longest time between the two readings of a check.
 const MAX_GAP_MS: u64 = 500;
 /// How often the idle light checks for external changes.
@@ -469,8 +468,7 @@ pub struct RgbLight<L, S> {
     /// When the output last changed.
     changed_ms: u64,
     switched_off: Option<SwitchedOff>,
-    /// The last three times the LED came on from dark, oldest first.
-    came_on_ms: [Option<u64>; 3],
+    flashes: Flashes,
     last_probe_ms: Option<u64>,
     /// Light the LED was last measured to add. It only decides when to look
     /// again, and is never evidence.
@@ -509,7 +507,7 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
             checked_lux: 0.0,
             changed_ms: 0,
             switched_off: None,
-            came_on_ms: [None; 3],
+            flashes: Flashes::default(),
             last_probe_ms: None,
             shining_lux: None,
             outcome_open: false,
@@ -545,7 +543,7 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         // If this fails, `poll` finishes the job.
         let _ = self.settle(0);
         settle();
-        self.came_on_ms = [None; 3];
+        self.flashes.forget();
         let (ambient, white) = (ambient?, white?);
         let gain = white - ambient;
         self.cal = (gain >= Margin::new(0.0, white).distinct).then_some(Calibration {
@@ -584,37 +582,41 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
                 lit_lux,
                 at_ms: now,
             });
-            if self.output == Rgb::OFF {
-                self.came_on_ms = [self.came_on_ms[1], self.came_on_ms[2], Some(now)];
-            }
+            self.flashes.record(rgb, now);
             self.changed_ms = now;
             self.output = rgb;
         }
         Ok(())
     }
 
-    /// How long until the LED may come on from dark again.
-    fn flash_wait_ms(&self, now: u64) -> u64 {
-        self.came_on_ms[0].map_or(0, |t| (t + FLASH_WINDOW_MS).saturating_sub(now))
+    /// How long to wait before showing `rgb`, so as not to flash too often.
+    fn flash_wait_ms(&self, rgb: Rgb, now: u64) -> u64 {
+        if self.flashes.would_flash(rgb) {
+            self.flashes.wait_ms(now)
+        } else {
+            0
+        }
     }
 
     fn probe_wait_ms(&self, now: u64) -> u64 {
         self.last_probe_ms
             .map_or(0, |t| (t + PROBE_INTERVAL_MS).saturating_sub(now))
-            .max(self.flash_wait_ms(now))
+            .max(self.flashes.wait_ms(now)) // it comes back on afterwards
     }
 
     /// The guard's decision, unless the light has already flashed too much.
     fn admit(&self, req: &Request<'_>, next: Option<&LightState>) -> Decision {
         let decision = self.guard.admit(req);
-        let wait = self.flash_wait_ms(req.now_ms);
-        let comes_on = self.output == Rgb::OFF && next.is_some_and(|n| n.rgb() != Rgb::OFF);
-        if comes_on && wait > 0 && matches!(decision, Decision::Proceed { .. }) {
-            return Decision::Deferred {
-                retry_after_ms: wait as u32,
-            };
+        let wait = next.map_or(0, |n| self.flash_wait_ms(n.rgb(), req.now_ms)) as u32;
+        match decision {
+            Decision::Proceed { .. } if wait > 0 => Decision::Deferred {
+                retry_after_ms: wait,
+            },
+            Decision::Deferred { retry_after_ms } => Decision::Deferred {
+                retry_after_ms: retry_after_ms.max(wait),
+            },
+            other => other,
         }
-        decision
     }
 
     fn apply(&mut self, next: LightState, fade_ms: u64, now: u64) -> Outcome {
@@ -1160,8 +1162,10 @@ impl<L: Led, S: LightSensor> Device for RgbLight<L, S> {
     }
 
     fn poll(&mut self, now: u64, w: &mut dyn Write) -> Option<&'static str> {
-        if self.flash_wait_ms(now) == 0 && self.guard.take_expired(now) == Some(SET_LIGHT.id()) {
-            let back = self.restore.unwrap_or(LightState::OFF);
+        let back = self.restore.unwrap_or(LightState::OFF);
+        if self.flash_wait_ms(back.rgb(), now) == 0
+            && self.guard.take_expired(now) == Some(SET_LIGHT.id())
+        {
             if self.apply(back, 0, now) == Outcome::Failed {
                 self.guard.retry_expired(&SET_LIGHT, now);
                 return self.event("restore_failed", now, w);
@@ -1170,7 +1174,8 @@ impl<L: Led, S: LightSensor> Device for RgbLight<L, S> {
             return self.event("lease_expired", now, w);
         }
         if let Some(mut e) = self.effect {
-            let too_fast = !e.lit && e.name != STROBE.name && self.flash_wait_ms(now) > 0;
+            let next = if e.lit { Rgb::OFF } else { e.color };
+            let too_fast = e.name != STROBE.name && self.flash_wait_ms(next, now) > 0;
             if now >= e.next_ms && !too_fast {
                 e.lit = !e.lit;
                 let lost = self
