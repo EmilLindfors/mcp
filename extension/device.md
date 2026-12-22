@@ -157,11 +157,11 @@ MUST contain these fields next to those the device defines:
 |---|---|
 | `source` | `measured`, `commanded` (what was last asked for) or `estimated` (assumed, for example after a restart) |
 | `age_s` | Seconds since that state was measured, commanded or assumed |
-| `verification` | Whether a reading agrees with the setting the device last tried to reach: `pending` (a check is coming), `verified`, `mismatch` or `unverified` (no useful check is possible) |
+| `verification` | Whether a reading agrees with the current setting, which is the last one the device accepted: `pending` (a check is coming), `verified`, `mismatch` or `unverified` (no useful check is possible) |
 | `checked_age_s` | Seconds since the reading behind `verified` or `mismatch`. Required with those two |
 
-A call that ends in `failed` leaves all these fields describing the previous
-setting, because that is what the equipment still shows.
+A call that ends in `failed` doesn't change the current setting. Neither does a
+[lease](#leases) that has ended until the old state is back.
 
 `source: measured` with `verification: mismatch` means that the device reports
 what it measured, and that this isn't what it was set to. Someone may have used

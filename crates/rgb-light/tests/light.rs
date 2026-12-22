@@ -907,6 +907,265 @@ fn a_failed_command_stays_failed_after_a_check() {
     assert_eq!(s["outcome"], "failed");
 }
 
+#[test]
+fn calibration_needs_a_lamp_that_stands_out() {
+    let (world, mut l) = setup();
+    set(&mut l, &[("brightness", Int(100))], 0);
+    run(&mut l, 0, 3_000);
+    assert_eq!(l.verification(), Verification::Verified);
+    world.borrow_mut().ambient_lux = 20_000.0; // sunlight
+    assert_eq!(l.calibrate(&mut || {}), None);
+    assert_eq!(l.verification(), Verification::Unverified);
+}
+
+/// Most times the lamp came on within any one second.
+fn most_flashes(times: &[u64]) -> usize {
+    times
+        .iter()
+        .map(|&t| {
+            times
+                .iter()
+                .filter(|&&u| (t..t + 1_000).contains(&u))
+                .count()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn only_a_confirmed_strobe_flashes_more_than_three_times_a_second() {
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut rnd = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    // A steady stream, as from a slider, and then random commands.
+    for case in 0..150 {
+        let (world, mut l) = setup();
+        let (mut t, mut lit, mut flashes) = (5_000, false, vec![]);
+        for _ in 0..60 {
+            let level = ("brightness", Int(20 + rnd(80) as i64));
+            let _ = match if case < 40 { 0 } else { rnd(5) } {
+                0 | 1 => call(&mut l, "set_light", &[level], at(t)),
+                2 => call(&mut l, "off", &[], at(t)),
+                3 => call(&mut l, "set_light", &[("brightness", Int(0))], at(t)),
+                _ => {
+                    let args = [("rate_hz", Int(3)), ("count", Int(3))];
+                    call(&mut l, "blink", &args, at(t))
+                }
+            };
+            // Sometimes the device is busy and polls late.
+            let (step, wait) = if case < 40 {
+                (10, 110 + 10 * case)
+            } else {
+                ([10, 10, 10, 700][rnd(4) as usize], 10 * rnd(60))
+            };
+            let until = t + wait;
+            loop {
+                let now = world.borrow().led != Rgb::OFF;
+                if now && !lit {
+                    flashes.push(t);
+                }
+                lit = now;
+                if t >= until {
+                    break;
+                }
+                t += step;
+                l.poll(t, &mut String::new());
+            }
+        }
+        let most = most_flashes(&flashes);
+        assert!(most <= 3, "case {case}: {most} flashes in a second");
+    }
+}
+
+/// Poll with the given step and note when the lamp comes on from dark.
+fn flashes(world: &Room, l: &mut Light, from: u64, until: u64, step: u64) -> Vec<u64> {
+    let mut times = vec![];
+    for t in (from..until).step_by(step as usize) {
+        let before = world.borrow().led;
+        l.poll(t, &mut String::new());
+        if before == Rgb::OFF && world.borrow().led != Rgb::OFF {
+            times.push(t);
+        }
+    }
+    times
+}
+
+#[test]
+fn a_strobe_never_exceeds_the_confirmed_rate() {
+    let (world, mut l) = setup();
+    let meta = CallMeta {
+        confirmed: true,
+        ..at(5_000)
+    };
+    let args = [("rate_hz", Int(4)), ("count", Int(20))];
+    call(&mut l, "strobe", &args, meta).unwrap();
+    let mut times = flashes(&world, &mut l, 5_000, 6_000, 10);
+    times.extend(flashes(&world, &mut l, 8_000, 12_000, 10)); // after a stall
+    assert!(times.len() > 10 && most_flashes(&times) <= 4, "{times:?}");
+}
+
+#[test]
+fn a_lease_that_ends_during_a_blink_adds_no_flash() {
+    for start in (58_000..59_990).step_by(50) {
+        let (world, mut l) = setup();
+        set(&mut l, &[("brightness", Int(100))], 0);
+        run(&mut l, 0, 2_000);
+        set(
+            &mut l,
+            &[("brightness", Int(0)), ("for_min", Int(1))],
+            2_000,
+        );
+        let start = start + 2_000;
+        run(&mut l, 2_000, start - 10);
+        let args = [("rate_hz", Int(3)), ("count", Int(9))];
+        call(&mut l, "blink", &args, at(start)).unwrap();
+        let times = flashes(&world, &mut l, start, 66_000, 10);
+        assert!(most_flashes(&times) <= 3, "{start}: {times:?}");
+        assert!(l.state().value.on, "restored");
+    }
+}
+
+#[test]
+fn a_command_during_a_check_starts_a_new_one() {
+    for t in (110..700).step_by(20) {
+        let (_, mut l) = setup();
+        set(&mut l, &[("brightness", Int(100))], 0);
+        run(&mut l, 0, t);
+        set(&mut l, &[("brightness", Int(60))], t);
+        run(&mut l, t, t + 3_000);
+        assert_eq!(l.verification(), Verification::Verified, "at {t}");
+    }
+}
+
+#[test]
+fn a_blink_cut_short_by_the_driver_is_checked_soon() {
+    let (world, mut l) = setup();
+    set(&mut l, &[("brightness", Int(100))], 0);
+    run(&mut l, 0, 2_000);
+    let args = [("rate_hz", Number(0.2)), ("count", Int(20))];
+    call(&mut l, "blink", &args, at(2_010)).unwrap();
+    run(&mut l, 2_010, 3_000);
+    world.borrow_mut().fault = Fault::DriverError;
+    assert_eq!(run(&mut l, 3_010, 5_000), ["write_failed"]);
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 5_010, 15_000);
+    assert_eq!(l.verification(), Verification::Verified);
+}
+
+#[test]
+fn a_stream_of_commands_does_not_flicker() {
+    let (world, mut l) = setup();
+    let mut dark = 0;
+    for t in (0..5_000).step_by(10) {
+        if t % 250 == 0 {
+            let level = Int(50 + (t / 250) as i64);
+            let _ = call(&mut l, "set_light", &[("brightness", level)], at(t));
+        }
+        let before = world.borrow().led;
+        l.poll(t, &mut String::new());
+        dark += u32::from(before != Rgb::OFF && world.borrow().led == Rgb::OFF);
+    }
+    assert!(dark <= 5, "at most one check a second, not {dark}");
+}
+
+#[test]
+fn a_level_that_rounds_to_dark_is_not_verified() {
+    let (_, mut l) = setup();
+    set(&mut l, &[("brightness", Int(100))], 0);
+    run(&mut l, 0, 3_000);
+    set(&mut l, &[("brightness", Number(0.1))], 3_010);
+    run(&mut l, 3_010, 6_000);
+    assert!(l.state().value.on);
+    assert_eq!(l.output(), Rgb::OFF);
+    assert_eq!(l.verification(), Verification::Unverified);
+}
+
+#[test]
+fn a_failed_command_during_a_blink_does_not_leave_the_check_waiting() {
+    let (world, mut l) = setup();
+    set(&mut l, &[("brightness", Int(100))], 0);
+    run(&mut l, 0, 3_000);
+    let args = [("rate_hz", Number(0.2)), ("count", Int(20))];
+    call(&mut l, "blink", &args, at(3_010)).unwrap();
+    run(&mut l, 3_010, 6_500);
+    assert_ne!(l.output(), Rgb::OFF);
+    world.borrow_mut().fault = Fault::DriverError;
+    call(&mut l, "off", &[], at(6_510)).unwrap_err();
+    world.borrow_mut().fault = Fault::None;
+    run(&mut l, 6_510, 15_000);
+    assert_eq!(l.verification(), Verification::Verified);
+}
+
+#[test]
+fn a_partial_drop_does_not_verify_off() {
+    let (world, mut l) = setup();
+    set(&mut l, &[("brightness", Int(100))], 0);
+    run(&mut l, 0, 3_000);
+    world.borrow_mut().fault = Fault::DeadGreen;
+    call(&mut l, "off", &[], at(3_010)).unwrap();
+    run(&mut l, 3_010, 6_000);
+    assert_eq!(l.verification(), Verification::Unverified);
+}
+
+#[test]
+fn a_power_cut_ends_a_temporary_setting() {
+    let (world, mut l) = setup();
+    set(&mut l, &[("brightness", Int(40))], 0);
+    set(
+        &mut l,
+        &[("brightness", Int(100)), ("for_min", Int(1))],
+        3_000,
+    );
+    run(&mut l, 3_000, 6_000);
+    world.borrow_mut().powered = false;
+    assert_eq!(run(&mut l, 6_010, 90_000), ["external_change"]);
+    assert!(!l.state().value.on);
+}
+
+#[test]
+fn a_check_reports_its_age_and_what_it_expected() {
+    let (world, mut l) = setup();
+    world.borrow_mut().fault = Fault::Unplugged;
+    let white = [
+        ("brightness", Int(100)),
+        ("hue", Int(0)),
+        ("saturation", Int(0)),
+    ];
+    set(&mut l, &white, 0);
+    run(&mut l, 0, 10_000);
+    let (_, s) = call(&mut l, "read_state", &[], at(10_000)).unwrap();
+    assert_eq!(s["verification"], "mismatch");
+    assert!(
+        (8..=9).contains(&s["checked_age_s"].as_u64().unwrap()),
+        "{s}"
+    );
+    let expected = s["expected_lux"].as_f64().unwrap();
+    assert!((expected - 440.0).abs() < 15.0, "{s}");
+}
+
+#[test]
+fn a_later_write_failure_does_not_change_a_blinks_outcome() {
+    for dies in (3_000..9_000).step_by(20) {
+        let (world, mut l) = setup();
+        set(&mut l, &[("brightness", Int(100))], 0);
+        world.borrow_mut().ambient_lux = 800.0;
+        let args = [("rate_hz", Int(3)), ("count", Int(1))];
+        call(&mut l, "blink", &args, at(1_500)).unwrap();
+        run(&mut l, 1_500, 5_000);
+        // It gets dark outside, so the light checks whether it is still lit.
+        world.borrow_mut().ambient_lux = 0.0;
+        run(&mut l, 5_010, 2_010 + dies);
+        world.borrow_mut().fault = Fault::DriverError;
+        run(&mut l, 2_020 + dies, 13_000);
+        let (_, s) = call(&mut l, "read_state", &[], at(13_000)).unwrap();
+        assert_eq!(s["outcome"], "applied", "driver died at {}", 2_010 + dies);
+    }
+}
+
 /// Random commands and faults, at any time except while the LED is off for a
 /// measurement. Every new verdict is compared with what the lamp gives off.
 #[test]
