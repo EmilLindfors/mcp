@@ -740,3 +740,28 @@ fn a_circuit_that_does_not_tell_its_slope_can_be_calibrated() {
         json!({"ph": {"status": "calibrated"}})
     );
 }
+
+#[test]
+fn an_older_reading_is_not_called_calibrated() {
+    for fault in [Fault::None, Fault::Forgetful] {
+        let mut s = setup();
+        s.wait(40);
+        let mut state = s.calibrate("mid", 7.0).unwrap();
+        while s.sent("Cal,mid") == 0 {
+            s.wait_ms(10);
+        }
+        s.world.borrow_mut().fault = fault;
+        s.wait_ms(1000);
+        s.world.borrow_mut().fault = Fault::None;
+        while result(&state) == "running" {
+            assert_eq!(state["calibration"]["ph"]["status"], "unknown");
+            s.wait_ms(10);
+            state = s.state();
+        }
+        // The circuit was calibrated in both cases, but only once it's known.
+        assert_eq!(state["ph"], 7.0, "{state}");
+        let done = fault == Fault::None;
+        assert_eq!(result(&state), if done { "done" } else { "unclear" });
+        assert_eq!(state["calibration"]["ph"].get("at").is_some(), done);
+    }
+}

@@ -2,8 +2,8 @@
 //! if there is one, an EZO-RTD circuit for the temperature.
 //!
 //! A pH value is only as good as the calibration of the probe. So the state also
-//! says when that was done and in which solutions, in an experimental
-//! `calibration` object. The circuit doesn't know that, so the meter remembers
+//! says when that was done and in which solutions, in the `calibration` object of
+//! the device extension. The circuit doesn't know that, so the meter remembers
 //! it. It never guesses: if anything doesn't fit, the date is left out.
 //!
 //! `calibrate` refuses what would spoil the calibration: a reading that is still
@@ -210,6 +210,9 @@ pub struct PhMeter<I, M> {
     record: Record,
     /// `record` is of a new calibration, and its slope isn't known yet.
     unbound: bool,
+    /// How the calibration went. Told after the next reading, so that an older
+    /// one isn't taken for a calibrated value.
+    outcome: Option<&'static str>,
     /// Accepted, but the circuit is still busy with a reading.
     accepted: Option<Ask>,
     guard: Guard<8, 0>,
@@ -242,6 +245,7 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
             check_ms: 0,
             record,
             unbound: false,
+            outcome: None,
             accepted: None,
             guard: Guard::new(),
             attempt: None,
@@ -286,7 +290,7 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
             ask
         } else if now < self.next_ms {
             return None;
-        } else if !self.celsius && now >= self.look_ms {
+        } else if !self.celsius && now >= self.look_ms && self.outcome.is_none() {
             self.look_ms = now + LOOK_AGAIN_MS;
             Ask::Scale
         } else if self.celsius && !self.temperature.is_some_and(|t| now < t.at_ms + EVERY_MS) {
@@ -364,6 +368,9 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
                     self.readings += 1;
                     self.ph = Some(reading);
                     self.compensated = compensated;
+                    if let Some(result) = self.outcome.take() {
+                        return self.ended(result);
+                    }
                 } else {
                     return self.lost();
                 }
@@ -407,7 +414,9 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
                     _ if exchange.is_unclear() => {
                         self.record = Record::default();
                         self.forget_answers();
-                        self.ended("unclear")
+                        self.outcome = Some("unclear");
+                        self.next_ms = 0;
+                        None
                     }
                     _ => {
                         self.forget_answers();
@@ -432,7 +441,9 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
             self.unbound = false;
             self.record.slope = Record::slope_of(slope);
             self.memory.save(&self.record.to_bytes());
-            return self.ended("done");
+            self.outcome = Some("done");
+            self.next_ms = 0;
+            return None;
         }
         if changed {
             // Earlier readings may be from another circuit, and so may what the
@@ -454,13 +465,14 @@ impl<I: I2c, M: Memory> PhMeter<I, M> {
     /// The circuit didn't answer, so it may be another one next time.
     fn lost(&mut self) -> Option<&'static str> {
         self.forget_answers();
-        if !self.unbound {
-            return None;
+        if self.unbound {
+            // Nothing tells which circuit the new record belongs to.
+            self.unbound = false;
+            self.record = Record::default();
+            self.outcome = Some("done");
         }
-        // Nothing tells which circuit the new record belongs to.
-        self.unbound = false;
-        self.record = Record::default();
-        self.ended("done")
+        let result = self.outcome.take()?;
+        self.ended(result)
     }
 
     /// The circuit still has the calibration that it had, with the same slope.

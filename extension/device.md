@@ -15,7 +15,7 @@ A tool that switches a heater, light or lock can succeed as software while
 nothing happens in the room. This extension lets a client find out what a
 physical action did, and how the device knows. A client can preview an
 action, tell "sent" from "confirmed", read the state back, and retry without
-acting twice.
+acting twice. A device can also say how its sensors were calibrated.
 
 It adds metadata to `tools/list` and `tools/call`, and names one resource. It
 adds no methods. A client that ignores it still sees ordinary tools.
@@ -190,6 +190,56 @@ be confirmed.
 State describes the device now. Another client or a person can change it at any
 time, so it doesn't prove which command caused it.
 
+### Calibration
+
+A sensor can drift without its readings looking any different. The state MAY have
+a `calibration` object that says how the measured values were calibrated. Each
+key is the name of a field next to `calibration`:
+
+```json
+{
+  "ph": 6.82, "temperature": 21.4,
+  "source": "measured", "age_s": 1, "verification": "unverified",
+  "calibration": {
+    "ph": {
+      "status": "calibrated", "at": "2026-12-22", "due": "2027-01-21",
+      "points": [4, 7, 10]
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `status` | Required. `calibrated` (compared with a known reference, here or by the maker), `overdue` (calibrated, but `due` has passed), `uncalibrated` (never compared with one, or erased) or `unknown` (the device can't tell) |
+| `at` | UTC date of the calibration, as `YYYY-MM-DD`. If its points were calibrated on different days, that of the oldest one |
+| `due` | Last UTC date that the calibration is good for, in the same format, if the maker or owner has set one. Required with `overdue` |
+| `points` | Reference values that were used, at least one, in the unit of the measured field |
+
+- With `uncalibrated` or `unknown`, the server MUST leave out the other three.
+- **The device MUST NOT guess.** An entry describes the calibration behind the
+  value shown, as far as the device knows. It MUST leave out each of `at`, `due`
+  and `points` that it has reason to doubt, such as `at` if the clock wasn't set.
+- If the device notices that the sensor was replaced, it MUST NOT report the old
+  calibration any more. The status is `unknown` unless it knows that of the new
+  sensor.
+- While a calibration is running, `status` MUST be `unknown`. After one with an
+  unclear result, it MUST stay `unknown` until the device knows what the sensor
+  has.
+- A device that doesn't know today's date can't report `overdue`. It reports
+  `calibrated`, and the client SHOULD compare `due` with its own date.
+- A value computed from several sensors only has an entry if the result itself
+  was compared with a reference.
+
+A measured field without an entry has the status `unknown`. Without `at`, the age
+is unknown. Without `due`, the device doesn't say whether the calibration is too
+old. Values far outside `points` are less certain.
+
+An entry MAY have more fields that only fit that sensor, such as the slope of a
+pH probe. If a tool replaces the old calibration, a mistake can't be undone, so
+the tool SHOULD be `hazardous`. Setting a scale to zero before weighing isn't a
+calibration.
+
 ### Previews
 
 A `tools/call` with `dryRun: true` predicts the result. The server MUST NOT
@@ -347,8 +397,11 @@ controls, and must not assume that a success was checked.
 
 ## Security considerations
 
-- **Claims aren't proof.** A server can lie about its safety class or outcome.
-  Clients should rely on them only as far as they trust the server.
+- **Claims aren't proof.** A server can lie about its safety class, outcome or
+  calibration. Clients should rely on them only as far as they trust the server.
+- **Dates depend on a clock.** A device that gets the time from the network
+  without protection can be given a wrong date, and then a calibration looks
+  newer or older than it is.
 - **Confirmation depends on the client.** The server can bind an approval to a
   call, but can't tell whether a person saw the question. Where that isn't
   enough, use a physical interlock.
@@ -388,9 +441,10 @@ and units.
 
 ## Reference implementation
 
-This repository has two devices: a light with a sensor, and a heat pump that can
-never confirm anything. Both run as simulators, behind two servers for
-2026-07-28. See [the implementation notes](../docs/implementation.md).
+This repository has three devices: a light with a sensor, a heat pump that can
+never confirm anything, and a pH meter that reports its calibration. All run as
+simulators. There are two servers for 2026-07-28, and the pH meter only runs
+behind the second. See [the implementation notes](../docs/implementation.md).
 
 - `interop/rmcp-server` is built on `rmcp`, the official Rust SDK, without
   changing the SDK. The SDK's parser keeps the last of two equal names in a JSON
@@ -400,7 +454,7 @@ never confirm anything. Both run as simulators, behind two servers for
   an SDK nor a heap. `crates/mcp-host` runs it on a computer, over stdio or HTTP.
   Tests compare its replies with those of the SDK server.
 - `crates/mcp-host/tests/extension_schema.rs` validates the examples and what
-  both devices send against the schema.
+  the devices send against the schema.
 - `interop/rmcp` does the same from a client built with `rmcp`, and can run
   against either server.
 
@@ -415,7 +469,8 @@ Nothing has run on real hardware yet.
 3. Should `safety`, `lease` and `units` become a Primitive Annotations scheme?
 4. Are the snake_case state fields right, or should `source`, `age_s` and
    `verification` be one camelCase object?
-5. Should a reading state its accuracy and when the sensor was last calibrated?
-   `verified` is only as good as the sensor behind it.
+5. Should a reading state its accuracy? `calibration` says when and with what the
+   sensor was compared, but not how far off it may be. The pH meter here has no
+   way to know that.
 6. Should a server say how many keys it remembers, and for how long?
 7. How should one server present many devices, each with its own state?

@@ -1,0 +1,27 @@
+{
+  "ph": 6.82,
+  "temperature": 21.4,
+  "source": "measured",
+  "age_s": 1,
+  "verification": "unverified",
+  "calibration": {
+    "ph": {
+      "status": "calibrated",
+      "at": "2026-12-22",
+      "due": "2027-01-21",
+      "points": [
+        4,
+        7,
+        10
+      ],
+      "slope_percent": [
+        99.8,
+        97.5
+      ],
+      "offset_mv": -28.56
+    },
+    "temperature": {
+      "status": "unknown"
+    }
+  }
+}
