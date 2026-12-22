@@ -112,6 +112,24 @@ any serial monitor first; only one program can hold the port.
 The gateway asks the device for its tool-table digest on start and refuses
 to run if the firmware was built from a different tool description.
 
+## Set up a sensor
+
+To connect a new I2C sensor, flash the tools for that instead of the light. The
+steps are the same as for WiFi, but with `--features bench`:
+
+```sh
+WIFI_SSID=... WIFI_PASSWORD=... MCP_TOKEN=... TLS_DIR="$HOME/rgb-light" \
+  cargo run --release --features bench --bin wifi
+```
+
+Then ask Claude to find the sensor. [`i2c-bench`](../../crates/i2c-bench) describes the
+tools. Connect the sensor to 3V3, GND, SDA (GPIO6) and SCL (GPIO7), with pull-up
+resistors to 3.3 V if its board has none. **Don't power it from 5 V if that also
+pulls SDA and SCL up to 5 V**: the chip's pins only tolerate 3.3 V.
+
+Flash the normal program again afterwards. With these tools, a client can write to
+every chip on the bus.
+
 ## Things to check on first run
 
 - **No WiFi?** The program sends at 15 dBm. Some routers may need more, and some

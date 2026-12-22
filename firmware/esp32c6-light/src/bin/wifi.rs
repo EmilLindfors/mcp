@@ -11,6 +11,9 @@
 //! ```
 //!
 //! Anyone with the board or the firmware file can read them.
+//!
+//! With `--features bench`, it has tools for setting up I2C sensors instead of the
+//! light.
 #![no_std]
 #![no_main]
 // For the types of the TLS tasks.
@@ -34,7 +37,7 @@ use esp_radio::wifi::{
     AuthenticationMethodConfig, Config as WifiConfig, ControllerConfig, Interface, WifiController,
 };
 use esp_rtos::embassy::InterruptExecutor;
-use esp32c6_light::{Light, now_ms};
+use esp32c6_light::now_ms;
 use mbedtls_rs::{
     Certificate, Credentials, PrivateKey, ServerSessionConfig, SessionConfig, Tls, TlsVersion, X509,
 };
@@ -60,11 +63,16 @@ const KEY: &[u8] = include_bytes!(concat!(env!("TLS_DIR"), "/key.der"));
 const CONNECTIONS: usize = 3;
 const TLS_HEAP: usize = CONNECTIONS * 56 * 1024;
 
-/// The network waits while the light is polled, not the other way around.
-const LIGHT_PRIORITY: Priority = Priority::Priority1;
+/// The network waits while the device is polled, not the other way around.
+const DEVICE_PRIORITY: Priority = Priority::Priority1;
 
-type Shared = Mutex<RawPriorityLimitedMutex, RefCell<Server<Light>>>;
-type LightService = Service<'static, RawPriorityLimitedMutex, Light>;
+#[cfg(not(feature = "bench"))]
+type Served = esp32c6_light::Light;
+#[cfg(feature = "bench")]
+type Served = esp32c6_light::Bench;
+
+type Shared = Mutex<RawPriorityLimitedMutex, RefCell<Server<Served>>>;
+type SharedService = Service<'static, RawPriorityLimitedMutex, Served>;
 
 #[esp_hal::main]
 async fn main(spawner: Spawner) -> ! {
@@ -74,23 +82,26 @@ async fn main(spawner: Spawner) -> ! {
     esp_alloc::heap_allocator!(size: 36 * 1024 + TLS_HEAP);
     esp_rtos::start(TimerGroup::new(p.TIMG0).timer0, p.FROM_CPU_INTR0);
 
-    let light = esp32c6_light::light(p.RMT, p.GPIO8, p.I2C0, p.GPIO6, p.GPIO7);
+    #[cfg(not(feature = "bench"))]
+    let device = esp32c6_light::light(p.RMT, p.GPIO8, p.I2C0, p.GPIO6, p.GPIO7);
+    #[cfg(feature = "bench")]
+    let device = esp32c6_light::bench(p.I2C0, p.GPIO6, p.GPIO7);
     // Until this is dropped, the random numbers are fit for keys.
     let _entropy = TrngSource::new(p.RNG, p.ADC1);
     let random = |bytes: &mut [u8]| Rng::new().read(bytes);
     static SERVER: StaticCell<Shared> = StaticCell::new();
     let server: &'static Shared = SERVER.init(Mutex::const_new(
-        RawPriorityLimitedMutex::new(LIGHT_PRIORITY),
-        RefCell::new(Server::new(light, random)),
+        RawPriorityLimitedMutex::new(DEVICE_PRIORITY),
+        RefCell::new(Server::new(device, random)),
     ));
 
-    // Setting up TLS keeps the processor busy for a while. The light goes on
+    // Setting up TLS keeps the processor busy for a while. The device goes on
     // meanwhile, because it runs in an interrupt.
     static EXECUTOR: StaticCell<InterruptExecutor<1>> = StaticCell::new();
     EXECUTOR
         .init(InterruptExecutor::new(p.FROM_CPU_INTR1))
-        .start(LIGHT_PRIORITY)
-        .spawn(run_light(server).expect("one task"));
+        .start(DEVICE_PRIORITY)
+        .spawn(run_device(server).expect("one task"));
 
     let station = StationConfig::default()
         .with_ssid(SSID.try_into().expect("a valid WIFI_SSID"))
@@ -135,7 +146,7 @@ async fn main(spawner: Spawner) -> ! {
     static TRNG: StaticCell<Trng> = StaticCell::new();
     static TLS: StaticCell<Tls<'static>> = StaticCell::new();
     static TLS_CONFIG: StaticCell<SessionConfig<'static>> = StaticCell::new();
-    static SERVICE: StaticCell<LightService> = StaticCell::new();
+    static SERVICE: StaticCell<SharedService> = StaticCell::new();
     let trng = TRNG.init(Trng::try_new().expect("a source of entropy"));
     let tls = TLS.init(Tls::new(trng).expect("the first"));
     let credentials = Credentials {
@@ -167,7 +178,7 @@ async fn main(spawner: Spawner) -> ! {
 }
 
 #[embassy_executor::task]
-async fn run_light(server: &'static Shared) {
+async fn run_device(server: &'static Shared) {
     loop {
         // Clients read the state, so its events aren't sent anywhere.
         server.lock(|server| {
@@ -178,7 +189,7 @@ async fn run_light(server: &'static Shared) {
     }
 }
 
-/// Refuses everything, so that the light stops formatting at once. That would
+/// Refuses everything, so that the device stops formatting at once. That would
 /// take 2 KB of stack, and in an interrupt it's the stack of any other task.
 struct Discard;
 
@@ -221,7 +232,7 @@ async fn tell_address(stack: Stack<'static>) {
 #[embassy_executor::task(pool_size = CONNECTIONS)]
 async fn serve(
     stack: Stack<'static>,
-    service: &'static LightService,
+    service: &'static SharedService,
     tls: &'static Tls<'static>,
     tls_config: &'static SessionConfig<'static>,
 ) {
