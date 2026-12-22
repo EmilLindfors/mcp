@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mcp_rs: MCP for devices that can tell you it didn't work</title>
+<meta name="description" content="A small MCP server in Rust, made to run on the microcontroller itself and to report what happened in the room. Try it in your browser: pull the plug on a lamp.">
+<link rel="canonical" href="https://emillindfors.github.io/mcp/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://emillindfors.github.io/mcp/">
+<meta property="og:title" content="The AI says the light is on. Is it?">
+<meta property="og:description" content="A small MCP server in Rust, made to run on the microcontroller itself and to report what happened in the room. Try it in your browser: pull the plug on a lamp.">
+<meta property="og:image" content="https://emillindfors.github.io/mcp/og.png">
+<meta property="og:image:alt" content="A dark room with an unplugged lamp. The device reports: mismatch, expected 270 lux, measured 40.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M5 2h6l3 7H2z' fill='%23f5a524'/%3E%3Cpath d='M7 9h2v4h2v1H5v-1h2z' fill='%23777'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="demo.js"></script>
+</head>
+<body>
+<header>
+  <a href="./"><b>mcp_rs</b></a>
+  <nav>
+    <a href="#use">Use it</a>
+    <a href="https://github.com/EmilLindfors/mcp/blob/master/extension/device.md">Specification</a>
+    <a href="https://github.com/EmilLindfors/mcp">GitHub</a>
+  </nav>
+</header>
+
+<main>
+<h1>The AI says the light is on. Is it?</h1>
+<p class="lead">When an AI assistant uses a tool, “success” means that the code ran. It doesn’t
+mean that anything happened in the room. <b>mcp_rs</b> is a small
+<a href="https://modelcontextprotocol.io">MCP</a> server in Rust, made to run on the
+microcontroller itself, so that the device can answer for what it did.</p>
+
+<section id="demo" aria-label="Demo">
+  <div class="room">
+    <svg viewBox="0 0 400 330" role="img" aria-labelledby="lamp-state">
+      <title id="lamp-state">A lamp that is off</title>
+      <defs>
+        <radialGradient id="halo"><stop offset="0" stop-color="var(--glow)" stop-opacity=".85"/><stop offset=".35" stop-color="var(--glow)" stop-opacity=".28"/><stop offset="1" stop-color="var(--glow)" stop-opacity="0"/></radialGradient>
+      </defs>
+      <circle class="halo" cx="150" cy="130" r="230" fill="url(#halo)"/>
+      <path d="M0 262H400V330H0Z" fill="#15171a"/>
+      <path class="cord" d="M160 254C205 276 250 284 270 240S292 176 320 176"/>
+      <path class="cord loose" d="M160 254C195 280 215 292 246 288S282 282 296 290"/>
+      <rect x="318" y="150" width="40" height="52" rx="5" fill="#d9dadb"/>
+      <circle cx="338" cy="169" r="3.2" fill="#333"/><circle cx="338" cy="183" r="3.2" fill="#333"/>
+      <g class="plug"><rect x="318" y="163" width="26" height="26" rx="5" fill="#8d9196"/></g>
+      <g class="plug loose" transform="rotate(12 306 291)"><rect x="294" y="280" width="24" height="22" rx="5" fill="#8d9196"/><path d="M318 286h9M318 296h9" stroke="#c9cccf" stroke-width="3"/></g>
+      <path d="M146 150h8v96h-8zM112 246h76v9h-76z" fill="#6d7176"/>
+      <path class="shade" d="M112 72h76l34 84H78z"/>
+    </svg>
+    <button id="plug" type="button" disabled>Pull the plug</button>
+  </div>
+  <div class="talk">
+    <p id="hint">Turn the lamp on. Then pull the plug, and try again.</p>
+    <div class="buttons">
+      <button type="button" data-do="on" class="main" disabled>Turn it on</button>
+      <button type="button" data-do="off" disabled>Turn it off</button>
+      <button type="button" data-do="preview" disabled>Preview 30%</button>
+      <button type="button" data-do="tooMuch" disabled>Set to 500%</button>
+      <button type="button" data-do="strobe" disabled>Strobe</button>
+    </div>
+    <ol id="log" role="log" aria-label="What the client asked and the device answered"></ol>
+  </div>
+  <details>
+    <summary>Show the last MCP messages</summary>
+    <pre id="messages" tabindex="0"></pre>
+  </details>
+</section>
+<p class="note">This is the real server and lamp code, compiled to WebAssembly. Only the room, the
+lamp and its light sensor are simulated. Nothing you do here leaves your browser.</p>
+<noscript><p class="note">The demo needs JavaScript. With the plug pulled, the lamp’s first answer
+is <code>applied</code>, and a moment later <code>mismatch</code>: expected 270 lux, measured 40.</p></noscript>
+
+<h2>“I don’t know” is a valid answer</h2>
+<p>Every action ends in an outcome, and the device says how it knows. The model gets the same
+information in the state it reads back, so it can say “I couldn’t confirm that” and be right. The most important ones:</p>
+<table>
+  <tr><th scope="row"><code>verified</code></th><td>Done, and a sensor agrees.</td></tr>
+  <tr><th scope="row"><code>applied</code></th><td>The device did its part. Nothing has checked the effect.</td></tr>
+  <tr><th scope="row"><code>unknown</code></th><td>Sent, but there’s no way to know. An infrared remote never gets a reply from the heat pump.</td></tr>
+  <tr><th scope="row"><code>mismatch</code></th><td>Sent, but a sensor disagrees. The plug is out, or a channel is dead.</td></tr>
+  <tr><th scope="row"><code>rejected</code></th><td>Refused, and nothing moved.</td></tr>
+</table>
+
+<h2>The limits live in the device</h2>
+<p>A prompt is not a safety mechanism. These rules run next to the hardware, so they hold when the
+model is wrong or the connection is gone.</p>
+<dl>
+  <dt>Time limits</dt><dd>“Heat for 30 minutes” ends after 30 minutes, also if the client has crashed.</dd>
+  <dt>Safe retries</dt><dd>A lost reply can be retried with the same key, without feeding the cat twice.</dd>
+  <dt>Previews</dt><dd>A client can ask what would happen, and nothing moves.</dd>
+  <dt>Approval</dt><dd>Dangerous actions need a person’s yes, every time. If the client can’t ask, the answer is no.</dd>
+  <dt>Strict arguments</dt><dd>500% is an error, not 100%. So is the text <code>"false"</code> where a yes or no belongs.</dd>
+</dl>
+
+<h2>Small enough for the chip</h2>
+<p>There’s no gateway and no cloud service in between. The firmware joins the WiFi and serves MCP
+over HTTPS by itself. A board without a network can be reached over USB. <a href="#status">None of it
+has run on a real board yet.</a></p>
+<table>
+  <tr><th scope="row">Flash</th><td>107 KB for the server and the lamp on an ESP32-C6’s processor, without WiFi and TLS</td></tr>
+  <tr><th scope="row">Memory</th><td>A 4 KB buffer for the request and 1 KB for the state. No heap, except for TLS</td></tr>
+  <tr><th scope="row">Rust</th><td><code>no_std</code>, and no <code>unsafe</code> in the server</td></tr>
+  <tr><th scope="row">Protocol</th><td>MCP 2026-07-28 and three older versions, over HTTP or stdio</td></tr>
+</table>
+
+<h2 id="use">Use it</h2>
+<h3>Try the lamp in Claude Code</h3>
+<p>You need Rust, but no hardware. This lamp is unplugged:</p>
+<pre tabindex="0"><code>git clone https://github.com/EmilLindfors/mcp &amp;&amp; cd mcp
+cargo build -p rgb-light --features sim --example sim_stdio
+claude mcp add lamp -e RGB_SIM_FAULT=unplugged -- "$PWD/target/debug/examples/sim_stdio"</code></pre>
+<p>Then ask: “Turn on the lamp and check that it worked.” It works with any other MCP client that
+can start a program, too.</p>
+
+<h3>Make your own device</h3>
+<pre tabindex="0"><code>[dependencies]
+mcp_rs = { git = "https://github.com/EmilLindfors/mcp", version = "0.2", features = ["std"] }</code></pre>
+<p>You describe each tool once. The device checks arguments against the description, and clients
+get it as JSON Schema with units.</p>
+<pre tabindex="0"><code>static SET_HEAT: Tool = Tool {
+    params: &amp;[Param {
+        name: "target",
+        description: "Temperature to hold.",
+        kind: ParamKind::Number { min: 5.0, max: 30.0, unit: units::CELSIUS },
+        required: true,
+    }],
+    safety: SafetyClass::Actuate,
+    ..Tool::observe("set_heat", "Set the heating", "Heat the room to a temperature.")
+};</code></pre>
+<p>Then implement the trait <code>Device</code>, with a function for calls and one for what the
+device does by itself. The
+<a href="https://github.com/EmilLindfors/mcp/tree/master/crates/mcp_rs#example">complete example</a>
+is a relay in about 100 lines.</p>
+
+<h3>Put it on a board</h3>
+<p>The repository has <a href="https://github.com/EmilLindfors/mcp/tree/master/firmware/esp32c6-light">firmware
+for the ESP32-C6</a> with three devices to choose from: the lamp, a pH meter that
+knows when its probe was last calibrated, and a workbench that helps you connect a new I²C
+sensor by asking about it.</p>
+
+<h2 id="status">What it isn’t, yet</h2>
+<ul>
+  <li><b>It hasn’t run on a real board.</b> The firmware builds, and everything else is tested against
+  simulated hardware. Don’t connect anything that can do harm.</li>
+  <li><b>The device extension is an experiment,</b> not part of MCP. Other clients ignore it and still see
+  ordinary tools.</li>
+  <li><b>It’s only a server, for one device.</b> For clients or a general server, use the official SDK,
+  <a href="https://github.com/modelcontextprotocol/rust-sdk">rmcp</a>.</li>
+  <li><b>The code was written largely by Claude Code,</b> with reviews and
+  <a href="https://github.com/EmilLindfors/mcp/pulls?q=is%3Apr">pull requests</a> you can read.</li>
+</ul>
+<p>Do you have a device that lies about what it did?
+<a href="https://github.com/EmilLindfors/mcp/issues">Tell me about it</a>. Those cases shape the
+<a href="https://github.com/EmilLindfors/mcp/blob/master/extension/device.md">specification</a>.</p>
+</main>
+
+<footer>By Emil Lindfors. MIT licence. <a href="https://github.com/EmilLindfors/mcp/tree/master/site">Source of this page</a></footer>
+</body>
+</html>

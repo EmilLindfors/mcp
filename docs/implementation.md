@@ -44,6 +44,15 @@ device's state.
   network, also without the token, can keep others out by connecting again and
   again. The light itself goes on.
 
+The server with the light takes 107 KB of flash on the ESP32-C6's processor and 85 KB
+on a Cortex-M0+, without WiFi and TLS. To measure it:
+
+```sh
+cd footprint
+cargo build --release --target riscv32imac-unknown-none-elf --features mcp
+size target/riscv32imac-unknown-none-elf/release/dcp-footprint   # the column "text"
+```
+
 ### TLS
 
 The `tls` feature of `mcp_rs` adds TLS 1.3 with
