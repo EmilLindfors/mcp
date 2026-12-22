@@ -1,12 +1,16 @@
 //! Full chain in one process: MCP JSON → mcp_rs → gateway → binary frames →
 //! device link → simulated light. The fake serial port runs the device side.
 
+#[path = "../../mcp_rs/tests/common/json_host.rs"]
+mod json_host;
+
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::rc::Rc;
 use std::time::Duration;
 
+use json_host::JsonHost;
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::validate::ArgValue::Int;
 use mcp_device::{EXTENSION_ID, Outcome};
@@ -271,7 +275,7 @@ fn mcp_end_to_end_with_confirmation_and_events() {
     assert_eq!(r["result"]["isError"], false, "{r}");
     let mut events = vec![];
     for t in 0..200 {
-        if let Some((name, payload)) = h.poll(t * 10) {
+        if let Some((name, payload)) = h.event(t * 10) {
             events.push((name, payload));
         }
     }

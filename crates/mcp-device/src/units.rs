@@ -1,8 +1,7 @@
 //! Units as [UCUM](https://ucum.org/ucum) case-sensitive codes.
 //!
-//! DCP uses free-form unit strings ("percent", "celsius"). UCUM is the
-//! established machine-readable standard (also used by HL7 FHIR and the W3C
-//! Web of Things), so `Cel` means degrees Celsius everywhere and an LLM or a
+//! UCUM is the established machine-readable standard for units (also used by HL7
+//! FHIR and the W3C Web of Things), so `Cel` means degrees Celsius everywhere and an LLM or a
 //! gateway can convert units without guessing.
 
 /// A UCUM unit code.

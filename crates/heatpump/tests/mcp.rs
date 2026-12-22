@@ -1,9 +1,13 @@
 //! The heat pump behind `mcp_rs`: an actuator nobody can observe.
 
+#[path = "../../mcp_rs/tests/common/json_host.rs"]
+mod json_host;
+
 use std::cell::Cell;
 use std::rc::Rc;
 
 use heatpump::{Command, HeatPump, IrError, IrSink};
+use json_host::JsonHost;
 use mcp_device::EXTENSION_ID;
 use mcp_rs::STATE_URI;
 use mcp_rs::host::Host;
@@ -109,13 +113,13 @@ fn failed_restore_is_an_event_and_so_is_the_recovery() {
     request(&mut h, 0, "tools/call", boost, json!({}));
 
     ir.fail.set(true);
-    let (name, payload) = h.poll(60_000).unwrap();
+    let (name, payload) = h.event(60_000).unwrap();
     assert_eq!(name, "restore_failed");
     assert_eq!(payload["state"]["power"], true);
 
     ir.fail.set(false);
     assert_eq!(h.poll(60_001), None);
-    let (name, payload) = h.poll(65_000).unwrap();
+    let (name, payload) = h.event(65_000).unwrap();
     assert_eq!(name, "lease_expired");
     assert_eq!(payload["state"]["power"], false);
 }

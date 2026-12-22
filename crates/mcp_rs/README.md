@@ -4,11 +4,14 @@ A small [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server f
 devices. An AI assistant can use it to read a sensor or switch a light. It runs on a
 microcontroller by itself, or on a computer.
 
-- `no_std`, no heap and no `unsafe`
+- `no_std` and no `unsafe`. On a microcontroller it needs no heap, except for TLS
 - Streamable HTTP, and stdio on a computer
-- MCP version 2026-07-28, and 2025-03-26 to 2025-11-25 for older clients
+- MCP version 2026-07-28, and 2025-03-26 to 2025-11-25 for older clients, but not the
+  batches of 2025-03-26
 - Units, safety classes, approval of dangerous actions and dry runs, through
   [`mcp-device`](https://crates.io/crates/mcp-device)
+
+Dangerous actions are refused if the client can't ask a person, as with older clients.
 
 **It hasn't been tested with real hardware yet.** It's only a server, and only for one
 device with tools and a state. For clients, prompts or a general server, use the
@@ -64,7 +67,8 @@ static TOOLS: [Tool; 2] = [
 
 struct Relay {
     on: bool,
-    /// Remembers 8 requests, so that a repeated one doesn't act again.
+    /// Remembers the last 8 idempotency keys, so that a client can safely try again
+    /// with the same key. Requests without a key always act.
     guard: Guard<8, 0>,
 }
 
@@ -89,26 +93,35 @@ impl Device for Relay {
         if meta.dry_run {
             return Err(CallError::DryRunUnsupported);
         }
-        if let Some(on) = args.bool("on") {
-            let request = Request {
-                tool,
-                now_ms: meta.now_ms,
-                idempotency_key: meta.idempotency_key,
-                args_digest: args.digest(),
-                lease_ms: None,
-                confirmed: meta.confirmed,
-            };
-            match self.guard.admit(&request) {
-                decision @ Decision::Proceed { .. } => {
-                    self.on = on; // Switch the real relay here.
-                    self.guard.record(&request, decision, Outcome::Applied);
+        let outcome = match tool.name {
+            "read_state" => Outcome::Applied,
+            "set_relay" => {
+                let request = Request {
+                    tool,
+                    now_ms: meta.now_ms,
+                    idempotency_key: meta.idempotency_key,
+                    args_digest: args.digest(),
+                    lease_ms: None,
+                    confirmed: meta.confirmed,
+                };
+                match self.guard.admit(&request) {
+                    decision @ Decision::Proceed { .. } => {
+                        // Switch the real relay here. If you can't know whether it
+                        // worked, the outcome is `Unknown`.
+                        self.on = args.bool("on") == Some(true);
+                        let outcome = Outcome::Applied;
+                        self.guard.record(&request, decision, outcome);
+                        outcome
+                    }
+                    // Repeated, so tell what happened the first time.
+                    Decision::Replay(outcome) => outcome,
+                    refused => return Err(CallError::Policy(refused)),
                 }
-                Decision::Replay(_) => {}
-                refused => return Err(CallError::Policy(refused)),
             }
-        }
+            _ => return Err(CallError::UnknownTool),
+        };
         let _ = write!(out, "{{\"on\":{}}}", self.on);
-        Ok(Outcome::Applied)
+        Ok(outcome)
     }
 
     fn poll(&mut self, _now_ms: u64, _out: &mut dyn Write) -> Option<&'static str> {
@@ -128,8 +141,9 @@ To use it in Claude Code:
 claude mcp add relay -- /path/to/the/program
 ```
 
-Over stdio, the device stops when the client leaves. For real hardware, use
-`serve_http` or a microcontroller.
+Over stdio, the program ends when the client leaves. **The hardware then stays as it
+was, and time limits no longer end.** For real hardware, use `serve_http` or a
+microcontroller.
 
 ## Features
 

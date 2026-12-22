@@ -9,7 +9,6 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use mcp_device::device::Device;
-use serde_json::Value;
 
 use crate::Server;
 
@@ -33,21 +32,16 @@ impl<D: Device> Host<D> {
         self.0.device_mut()
     }
 
-    /// Run device housekeeping. Returns `(event, payload)` when something happened.
-    pub fn poll(&mut self, now_ms: u64) -> Option<(&'static str, Value)> {
-        let mut s = String::new();
-        let name = self.device_mut().poll(now_ms, &mut s)?;
-        Some((name, serde_json::from_str(&s).unwrap_or(Value::String(s))))
+    /// Poll the device. When something happened, returns the event's name and a
+    /// JSON object that describes it.
+    pub fn poll(&mut self, now_ms: u64) -> Option<(&'static str, String)> {
+        let mut payload = String::new();
+        let name = self.device_mut().poll(now_ms, &mut payload)?;
+        Some((name, payload))
     }
 
     /// Handle one JSON-RPC message. Returns the response, or `None` for a
     /// notification.
-    pub fn handle(&mut self, message: &Value, now_ms: u64) -> Option<Value> {
-        let reply = self.handle_line(&message.to_string(), now_ms)?;
-        Some(serde_json::from_str(&reply).expect("the server writes JSON"))
-    }
-
-    /// The same for a message as it was received.
     pub fn handle_line(&mut self, message: &str, now_ms: u64) -> Option<String> {
         let mut state = [0; STATE];
         let reply = self

@@ -1,10 +1,14 @@
 //! A pH meter with simulated circuits, from the first start to a worn probe.
 
+#[path = "../../mcp_rs/tests/common/json_host.rs"]
+mod json_host;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use atlas_ezo::sim::{Fault, SimBus, World, bus};
 use embedded_hal::i2c::I2c;
+use json_host::JsonHost;
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
 use mcp_device::outcome::Outcome;

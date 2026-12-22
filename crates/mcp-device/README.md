@@ -6,9 +6,9 @@ no heap and has no dependencies, so it runs on the device itself.
 
 - **One description of each tool** gives strict argument checks on the device and the
   JSON Schema that clients see, with units and a safety class.
-- **A guard** stops the device from acting twice on the same request or too often, and
-  asks for a person's approval of dangerous actions. An action can also have a time
-  limit, after which the device undoes it.
+- **A guard** stops the device from acting too often, or twice when a client repeats a
+  request with the same key. Dangerous actions need a person's approval. An action can
+  also have a time limit, after which the device undoes it.
 - **Results say how sure the device is.** Many can't tell whether something happened,
   such as an infrared remote. Then the outcome is `unknown`, not success.
 

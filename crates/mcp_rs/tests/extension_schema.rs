@@ -1,10 +1,14 @@
 //! `extension/device.schema.json` against its examples and against what the
 //! reference devices really send.
 
+#[path = "common/json_host.rs"]
+mod json_host;
+
 use std::fs;
 use std::path::Path;
 
 use heatpump::{Command, HeatPump, IrError, IrSink};
+use json_host::JsonHost;
 use mcp_device::EXTENSION_ID;
 use mcp_device::device::Device;
 use mcp_rs::STATE_URI;

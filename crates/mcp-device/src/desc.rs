@@ -157,7 +157,7 @@ impl Tool {
         }
     }
 
-    /// 16-bit id for binary bindings: CRC-16/CCITT of the name, as in DCP.
+    /// 16-bit id for binary bindings: CRC-16/CCITT of the name.
     pub const fn id(&self) -> u16 {
         let b = self.name.as_bytes();
         let mut crc: u16 = 0xFFFF;

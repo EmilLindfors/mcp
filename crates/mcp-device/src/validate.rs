@@ -1,8 +1,7 @@
 //! Strict argument validation against a [`Tool`] description.
 //!
-//! Rejects rather than coerces. The Python DCP Bridge (pydcp 0.3.1) accepts
-//! NaN, turns `"false"` into `true` and truncates `10.9` to `10`; each of
-//! those is an error here.
+//! Rejects rather than coerces: NaN, the string `"false"` for a boolean, and
+//! `10.9` for an integer are all errors.
 
 use core::fmt::{self, Write};
 

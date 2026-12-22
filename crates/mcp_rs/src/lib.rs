@@ -83,7 +83,7 @@ pub fn fill(value: &impl fmt::Display, offset: usize, buf: &mut [u8]) -> usize {
 }
 
 /// The length of `value` in bytes.
-pub fn length(value: &impl fmt::Display) -> usize {
+pub(crate) fn length(value: &impl fmt::Display) -> usize {
     struct Count(usize);
     impl Write for Count {
         fn write_str(&mut self, s: &str) -> fmt::Result {

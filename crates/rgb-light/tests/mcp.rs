@@ -1,5 +1,9 @@
 //! MCP protocol behaviour of `mcp_rs`, driven with the simulated light.
 
+#[path = "../../mcp_rs/tests/common/json_host.rs"]
+mod json_host;
+
+use json_host::JsonHost;
 use mcp_device::EXTENSION_ID;
 use mcp_rs::host::Host;
 use rgb_light::RgbLight;
@@ -386,7 +390,7 @@ fn poll_surfaces_device_events() {
     .unwrap();
     let mut events = vec![];
     for t in (0..1_000).step_by(10) {
-        if let Some((name, payload)) = h.poll(t) {
+        if let Some((name, payload)) = h.event(t) {
             events.push((name, payload));
         }
     }
