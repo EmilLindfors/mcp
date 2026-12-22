@@ -303,11 +303,11 @@ across devices if some names are shared. A state object SHOULD contain these.
 | `verification` | `pending`, `verified`, `mismatch` or `unverified` |
 
 A client reads until `verification` leaves `pending`. `unverified` means that
-no check is under way, so it should stop waiting. Commanding again won't
-produce evidence either. The output schema SHOULD list only the values a
-device can report for these fields. The heat pump lists `unverified` alone, so
-a client can know before acting that success can't be confirmed. The light
-adds `measured_lux` and `measured_age_s`.
+no check is under way, so it should stop waiting. The output schema SHOULD
+list only the values a device can report for these fields. The heat pump lists
+`unverified` alone, so a client can know before acting that success can't be
+confirmed, however often it repeats the command. The light adds
+`measured_lux` and `measured_age_s`.
 
 State describes the device now. A later command or a wall
 switch can change it, so it cannot prove which command caused the change.
