@@ -482,6 +482,67 @@ fn dusk_and_a_weak_channel_are_not_a_wall_switch() {
 }
 
 #[test]
+fn a_power_cut_with_a_failing_driver_is_not_verified() {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+    run(&mut l, 0, 2_000);
+    assert_eq!(l.verification(), Verification::Verified);
+    world.borrow_mut().powered = false;
+    world.borrow_mut().fault = Fault::DriverError;
+    run(&mut l, 2_010, 6_000);
+    assert!(matches!(l.verification(), Verification::Mismatch { .. }));
+    world.borrow_mut().fault = Fault::None;
+    assert_eq!(run(&mut l, 6_010, 10_000), ["external_change"]);
+}
+
+/// Cut the power and stop while the light checks whether it is still lit.
+fn during_power_check() -> (Room, Light, u64) {
+    let (world, mut l) = setup();
+    call(&mut l, "set_light", &[("brightness", Int(100))], at(0)).unwrap();
+    run(&mut l, 0, 2_000);
+    world.borrow_mut().powered = false;
+    let mut now = 2_000;
+    while l.output() != Rgb::OFF {
+        now += 10;
+        assert!(now < 10_000, "never checked");
+        l.poll(now, &mut String::new());
+    }
+    (world, l, now)
+}
+
+#[test]
+fn a_command_or_calibration_replaces_a_running_power_check() {
+    for calibrate in [true, false] {
+        let (world, mut l, now) = during_power_check();
+        world.borrow_mut().powered = true;
+        if calibrate {
+            l.calibrate(&mut || {}).unwrap();
+        } else {
+            call(&mut l, "set_light", &[("brightness", Int(60))], at(now)).unwrap();
+        }
+        assert!(run(&mut l, now, now + 5_000).is_empty());
+        assert!(l.state().value.on);
+        assert_eq!(world.borrow().emitted(), l.state().value.rgb());
+    }
+}
+
+#[test]
+fn a_dead_channel_does_not_make_the_light_blink_forever() {
+    let (world, mut l) = setup();
+    let args = [("brightness", Int(100)), ("kelvin", Int(6500))];
+    call(&mut l, "set_light", &args, at(0)).unwrap();
+    run(&mut l, 0, 2_000);
+    world.borrow_mut().fault = Fault::DeadGreen;
+    let writes = world.borrow().writes;
+    run(&mut l, 2_010, 120_000);
+    assert_eq!(
+        world.borrow().writes,
+        writes + 2,
+        "checked once: off and on"
+    );
+}
+
+#[test]
 fn an_effect_on_a_dead_driver_fails() {
     let (world, mut l) = setup();
     world.borrow_mut().fault = Fault::DriverError;

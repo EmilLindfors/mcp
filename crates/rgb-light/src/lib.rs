@@ -469,6 +469,7 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
     /// sensor (no-op in simulation). Returns `None` if the sensor doesn't
     /// answer or barely sees the LED; verification then stays `unverified`.
     pub fn calibrate(&mut self, settle: &mut dyn FnMut()) -> Option<Calibration> {
+        self.probe = None;
         let _ = self.drive(Rgb::OFF);
         settle();
         let ambient = self.sensor.read_lux();
@@ -779,6 +780,7 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
         if self.dark_reads >= 2 {
             self.dark_reads = 0;
             // Either the light lost power or only the daylight faded.
+            let expected_lux = cal.expected(self.output);
             if self.drive(Rgb::OFF).is_ok() {
                 let at_ms = now + SETTLE_MS;
                 self.probe = Some(Probe {
@@ -786,6 +788,13 @@ impl<L: Led, S: LightSensor> RgbLight<L, S> {
                     at_ms,
                 });
                 self.verification = Verification::Pending { at_ms };
+            } else {
+                // Can't find out which, but the last check no longer holds.
+                self.verification = Verification::Mismatch {
+                    expected_lux,
+                    measured_lux: lux,
+                };
+                self.last_outcome = Outcome::Mismatch;
             }
         }
     }
