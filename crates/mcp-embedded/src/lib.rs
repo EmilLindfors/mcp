@@ -1,7 +1,7 @@
 //! # mcp-embedded
 //!
 //! An MCP server that runs on the device itself: `no_std`, no allocator and no
-//! `unsafe`. It serves an [`mcp_device::Device`] with the device extension.
+//! `unsafe`. It serves an [`mcp_device::device::Device`] with the device extension.
 //!
 //! - [`Server::handle`] takes one JSON-RPC message and returns a [`Reply`]. It
 //!   serves 2026-07-28 and older versions that start with `initialize`. Nothing

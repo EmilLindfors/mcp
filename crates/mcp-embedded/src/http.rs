@@ -366,7 +366,7 @@ impl Iterator for Base64<'_> {
         while self.count < 8 {
             let Some(digit) = self.digits.next() else {
                 // What is left over must be padding.
-                self.valid &= self.bits & ((1 << self.count) - 1) == 0 && self.count < 6;
+                self.valid &= self.bits & ((1 << self.count) - 1) == 0;
                 return None;
             };
             let value = match digit {
