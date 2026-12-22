@@ -613,7 +613,7 @@ async fn an_action_that_has_started_is_finished_after_the_client_leaves() {
 struct Process {
     child: std::process::Child,
     input: std::process::ChildStdin,
-    output: std::io::BufReader<std::process::ChildStdout>,
+    output: mpsc::Receiver<String>,
 }
 
 impl Process {
@@ -624,9 +624,16 @@ impl Process {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let (lines, output) = mpsc::channel();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        std::thread::spawn(move || {
+            stdout
+                .lines()
+                .try_for_each(|line| lines.send(line.unwrap()))
+        });
         Self {
             input: child.stdin.take().unwrap(),
-            output: std::io::BufReader::new(child.stdout.take().unwrap()),
+            output,
             child,
         }
     }
@@ -646,8 +653,8 @@ impl Process {
     fn request(&mut self, message: &Value) -> Value {
         writeln!(self.input, "{message}").unwrap();
         loop {
-            let mut line = String::new();
-            assert_ne!(self.output.read_line(&mut line).unwrap(), 0, "a reply");
+            let line = self.output.recv_timeout(Duration::from_secs(5));
+            let line = line.expect("a reply in time");
             // The test harness writes to stdout as well.
             if let Some(start) = line.find('{') {
                 return serde_json::from_str(&line[start..]).unwrap();
