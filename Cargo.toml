@@ -6,6 +6,7 @@ members = [
     "crates/mcp-device",
     "crates/mcp-embedded",
     "crates/heatpump",
+    "crates/board-setup",
     "crates/ph-meter",
     "crates/rgb-light",
     "crates/atlas-ezo",

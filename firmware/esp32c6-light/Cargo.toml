@@ -17,12 +17,12 @@ bench = ["wifi", "dep:i2c-bench"]
 # The `wifi` program as a pH meter, instead of the light.
 ph = [
     "wifi",
-    "dep:esp-storage",
     "dep:ph-meter",
     "embassy-net/dns",
     "embassy-net/udp",
 ]
 wifi = [
+    "dep:board-setup",
     "dep:embassy-executor",
     "dep:embassy-net",
     "dep:embassy-sync",
@@ -31,6 +31,7 @@ wifi = [
     "dep:esp-println",
     "dep:esp-radio",
     "dep:esp-rtos",
+    "dep:esp-storage",
     "dep:mbedtls-rs",
     "dep:mbedtls-rs-sys-esp",
     "dep:mcp-embedded",
@@ -65,6 +66,7 @@ esp-rtos = { version = "0.4", features = ["embassy", "esp-radio", "esp32c6"], op
 # Other features than these would need a C compiler for the chip.
 mbedtls-rs = { version = "0.4", optional = true }
 mbedtls-rs-sys-esp = { version = "0.1", features = ["esp32c6"], optional = true }
+board-setup = { path = "../../crates/board-setup", features = ["make"], optional = true }
 mcp-embedded = { path = "../../crates/mcp-embedded", features = ["tls"], optional = true }
 static_cell = { version = "2", optional = true }
 # A C function that Mbed TLS needs.

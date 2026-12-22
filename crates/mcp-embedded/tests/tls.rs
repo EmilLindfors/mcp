@@ -1,4 +1,4 @@
-//! The server over TLS, with a certificate from the firmware's script.
+//! The server over TLS, with a certificate like that of a board.
 
 mod common;
 
@@ -27,16 +27,24 @@ use rand::rngs::SysRng;
 
 const TIMEOUT: Duration = Duration::from_millis(1000);
 
-/// Make a certificate for these names.
-fn certificate(directory: &str, names: &[&str]) -> PathBuf {
+/// Make a certificate for these names, like the ones that `board-setup` makes.
+fn certificate(directory: &str, names: &str) -> PathBuf {
     let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(directory);
     let _ = std::fs::remove_dir_all(&directory);
-    let script = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../firmware/esp32c6-light/make-cert.sh"
-    );
-    let made = Command::new(script).arg(&directory).args(names).status();
-    assert!(made.expect("the script and openssl").success());
+    std::fs::create_dir(&directory).unwrap();
+    let openssl = |args: &str| {
+        let args = args.split(' ');
+        let mut command = Command::new("openssl");
+        let status = command.args(args).current_dir(&directory).status();
+        assert!(status.expect("openssl").success());
+    };
+    openssl(&format!(
+        "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -days 1 \
+         -subj /CN=mcp-device -addext basicConstraints=CA:FALSE \
+         -addext subjectAltName={names} -keyout key.pem -out cert.pem"
+    ));
+    openssl("x509 -in cert.pem -outform DER -out cert.der");
+    openssl("pkey -in key.pem -outform DER -out key.der");
     directory
 }
 
@@ -108,8 +116,8 @@ fn body(response: &str) -> serde_json::Value {
 /// Everything is in one test, since a process can have only one [`Tls`].
 #[test]
 fn it_is_served_over_tls() {
-    let own = certificate("own", &["light.test", "10.0.0.1"]);
-    let other = certificate("other", &["light.test"]);
+    let own = certificate("own", "DNS:light.test,IP:10.0.0.1");
+    let other = certificate("other", "DNS:light.test");
     let read = |file: &str| std::fs::read(own.join(file)).unwrap();
     let pem = |directory: &Path| CString::new(std::fs::read(directory.join("cert.pem")).unwrap());
     let (cert, key) = (read("cert.der"), read("key.der"));

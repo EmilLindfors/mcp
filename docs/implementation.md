@@ -50,10 +50,10 @@ The `tls` feature of `mcp-embedded` adds TLS 1.3 with
 [`mbedtls-rs`](https://github.com/esp-rs/mbedtls-rs), a wrapper around the C
 library Mbed TLS. The rest of the crate still has no heap and no `unsafe`.
 
-- **Trust:** the certificate is made by
-  [`make-cert.sh`](../firmware/esp32c6-light/make-cert.sh) and built into the
-  firmware. Clients must be told to trust it. It can't sign others, so a key read
-  from a stolen board can only imitate that board.
+- **Trust:** the board makes its key and certificate itself, when
+  [`board-setup`](../crates/board-setup) sets it up over USB. Clients must be told
+  to trust it. It can't sign others, so a key read from a stolen board can only
+  imitate that board.
 - **Memory:** each connection needs up to 56 KB of heap, mostly for two buffers of
   16 KB. That was measured on a 64-bit computer, and a 32-bit chip should need less.
 - **Time:** every request sets up a new connection, because each carries one
