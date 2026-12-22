@@ -1,7 +1,8 @@
 # Web page
 
-The project's page, with the real server and lamp compiled to WebAssembly in
-[`demo/`](demo). To see it on your own computer:
+The project's page, with the real server and two simulated devices compiled to
+WebAssembly in [`demo/`](demo). The chat in `demo.js` is written in advance, but its tool
+calls go to that server. To see it on your own computer:
 
 ```sh
 rustup target add wasm32-unknown-unknown

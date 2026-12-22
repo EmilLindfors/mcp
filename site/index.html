@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>mcp_rs: MCP for devices that can tell you it didn't work</title>
-<meta name="description" content="A small MCP server in Rust, made to run on the microcontroller itself and to report what happened in the room. Try it in your browser: pull the plug on a lamp.">
+<meta name="description" content="A small MCP server in Rust, made to run on the microcontroller itself and to report what happened in the room. Try it in your browser, with an unplugged lamp.">
 <link rel="canonical" href="https://emillindfors.github.io/mcp/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://emillindfors.github.io/mcp/">
 <meta property="og:title" content="The AI says the light is on. Is it?">
-<meta property="og:description" content="A small MCP server in Rust, made to run on the microcontroller itself and to report what happened in the room. Try it in your browser: pull the plug on a lamp.">
+<meta property="og:description" content="A small MCP server in Rust, made to run on the microcontroller itself and to report what happened in the room. Try it in your browser, with an unplugged lamp.">
 <meta property="og:image" content="https://emillindfors.github.io/mcp/og.png">
-<meta property="og:image:alt" content="A dark room with an unplugged lamp. The device reports: mismatch, expected 270 lux, measured 40.">
+<meta property="og:image:alt" content="A dark room with an unplugged lamp. The device reports: mismatch, expected 140 lux, measured 40.">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M5 2h6l3 7H2z' fill='%23f5a524'/%3E%3Cpath d='M7 9h2v4h2v1H5v-1h2z' fill='%23777'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
@@ -36,8 +36,12 @@ microcontroller itself, so that the device can answer for what it did. So far it
 hardware.</p>
 
 <section id="demo" aria-label="Demo">
-  <div class="room">
-    <svg viewBox="0 0 400 330" role="img" aria-label="A lamp that is off">
+  <div class="stories">
+    <button type="button" data-tell="lamp" aria-pressed="true" disabled>Did the lamp turn on?</button>
+    <button type="button" data-tell="fish" aria-pressed="false" disabled>Is the water OK?</button>
+  </div>
+  <div id="scene" class="unplugged" data-story="lamp">
+    <svg id="lamp" viewBox="0 0 400 330" role="img" aria-label="A lamp that is off, with the plug on the floor">
       <defs>
         <radialGradient id="halo"><stop offset="0" stop-color="var(--glow)" stop-opacity=".85"/><stop offset=".35" stop-color="var(--glow)" stop-opacity=".28"/><stop offset="1" stop-color="var(--glow)" stop-opacity="0"/></radialGradient>
       </defs>
@@ -52,29 +56,30 @@ hardware.</p>
       <path d="M146 150h8v96h-8zM112 246h76v9h-76z" fill="#6d7176"/>
       <path class="shade" d="M112 72h76l34 84H78z"/>
     </svg>
-    <button id="plug" type="button" disabled>Pull the plug</button>
+    <svg id="meter" viewBox="0 0 400 330" role="img" aria-label="A pH probe in a fish tank">
+      <path d="M0 262H400V330H0Z" fill="#15171a"/>
+      <path d="M22 150H198V262H22Z" fill="#1d4a5c"/>
+      <path d="M20 122V262H200V122" fill="none" stroke="#9aa3aa" stroke-width="4"/>
+      <path d="M22 252H198V262H22Z" fill="#6b6250"/>
+      <path d="M44 252C36 228 52 218 44 194M56 252C64 234 52 224 60 208" fill="none" stroke="#4f8a5b" stroke-width="5" stroke-linecap="round"/>
+      <g fill="#f5a524"><path d="M84 206c12-12 28-8 36 0-8 8-24 12-36 0zM122 206l14-10v20z"/><path d="M96 234c8-8 20-6 26 0-6 6-18 8-26 0zM124 234l10-7v14z" opacity=".75"/></g>
+      <g class="glass"><path d="M232 208h54v54h-54z" fill="#b9a83c"/><path d="M230 186v76h58v-76"/><text x="259" y="286">pH 7</text></g>
+      <g class="glass"><path d="M322 208h54v54h-54z" fill="#b5534a"/><path d="M320 186v76h58v-76"/><text x="349" y="286">pH 4</text></g>
+      <g class="probe"><path d="M0 -190V60" stroke="#777b80" stroke-width="4"/><rect x="-7" y="60" width="14" height="78" rx="4" fill="#c9cccf"/><rect x="-5" y="136" width="10" height="12" rx="5" fill="#8fd0e6"/></g>
+    </svg>
   </div>
   <div class="talk">
-    <p id="hint">Turn the lamp on. Then pull the plug, and try again.</p>
-    <div class="buttons">
-      <button type="button" data-do="on" class="main" disabled>Turn it on</button>
-      <button type="button" data-do="off" disabled>Turn it off</button>
-      <button type="button" data-do="preview" disabled>Preview 30%</button>
-      <button type="button" data-do="tooMuch" disabled>Set to 500%</button>
-      <button type="button" data-do="strobe" disabled>Strobe</button>
-    </div>
-    <div id="log" role="log" tabindex="0" aria-label="What the client asked and the device answered"></div>
+    <div id="chat" role="log" tabindex="0" aria-label="Chat"></div>
+    <div id="choices" role="group" aria-label="Your answer"></div>
   </div>
-  <details>
-    <summary>Show the last MCP messages</summary>
-    <pre id="messages" tabindex="0"></pre>
-  </details>
 </section>
-<p class="note">This is the real server and lamp code, compiled to WebAssembly. The room, the
-lamp and its light sensor are simulated. There’s no AI here: this page is the MCP client. Nothing you
-do leaves your browser.</p>
-<noscript><p class="note">The demo needs JavaScript. With the plug pulled, the lamp’s first answer
-is <code>applied</code>, and a moment later <code>mismatch</code>: expected 270 lux, measured 40.</p></noscript>
+<p class="note">You play the person. The assistant’s lines were written in advance, based on what Claude
+said when it was given the same devices. Its tool calls are real: they go to the actual server and device
+code, compiled to WebAssembly, and what the assistant says depends on the answers. Open a call to see the MCP
+messages. The hardware is simulated, waiting is sped up, and nothing you do leaves your browser.</p>
+<noscript><p class="note">The demo needs JavaScript. In it, an assistant is asked to turn on a lamp that is
+unplugged. The lamp answers <code>mismatch</code>: expected 140 lux, measured 40. So the assistant asks if it’s
+plugged in, instead of saying that it’s on.</p></noscript>
 
 <h2>“I don’t know” is a valid answer</h2>
 <p>Every action ends in an outcome. The lamp also puts it in the state that the model reads, so
@@ -119,7 +124,8 @@ has run on a real board yet.</a></p>
 cargo build -p rgb-light --features sim --example sim_stdio
 claude mcp add lamp -e RGB_SIM_FAULT=unplugged -- "$PWD/target/debug/examples/sim_stdio"</code></pre>
 <p>Then ask: “Turn on the lamp and check that it worked.” It works with any other MCP client that
-can start a program, too.</p>
+can start a program, too. You can <a href="https://github.com/EmilLindfors/mcp/tree/master/crates/ph-meter#try-it-without-hardware">try
+the pH meter</a> the same way.</p>
 
 <h3>Make your own device</h3>
 <pre tabindex="0"><code>[dependencies]
