@@ -121,7 +121,7 @@ differences from `mcp-host`:
 | Key and argument comparison | 64-bit FNV-1a hashes |
 | Outstanding confirmations | The last 4 (32 on the official SDK), valid for 5 minutes. Lost on restart |
 | Request over HTTP, with its headers | 4 KB on the ESP32, 8 KB on a computer |
-| JSON message | 32 levels deep, 128 object members in all |
+| JSON message | 32 levels deep, 64 object members in all |
 | Retry after a failed write or restoration | Every 5 seconds |
 
 A confirmation is kept on the server under a random ID. It approves one call

@@ -215,7 +215,7 @@ fn the_number_of_members_is_limited() {
     assert!(Json::parse(&object(0, MAX_MEMBERS)).is_ok());
     assert!(Json::parse(&object(0, MAX_MEMBERS + 1)).is_err());
     // Spread over several objects, they take as long.
-    let two = |n| format!("[{},{}]", object(0, 100), object(0, n));
-    assert!(Json::parse(&two(MAX_MEMBERS - 100)).is_ok());
-    assert!(Json::parse(&two(MAX_MEMBERS - 99)).is_err());
+    let two = |n| format!("[{},{}]", object(0, 40), object(0, n));
+    assert!(Json::parse(&two(MAX_MEMBERS - 40)).is_ok());
+    assert!(Json::parse(&two(MAX_MEMBERS - 39)).is_err());
 }

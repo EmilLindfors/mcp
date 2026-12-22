@@ -11,8 +11,8 @@ pub const MAX_DEPTH: usize = 32;
 
 /// Most members accepted, in all objects together. Bounds the time to compare
 /// their names, during which a device does nothing else, and the stack for it:
-/// 1 KB on a 32-bit chip.
-pub const MAX_MEMBERS: usize = 128;
+/// 512 bytes on a 32-bit chip.
+pub const MAX_MEMBERS: usize = 64;
 
 /// The text isn't JSON, exceeds [`MAX_DEPTH`] or [`MAX_MEMBERS`], or has an object
 /// with two members of the same name. The last one could hide a contradiction,

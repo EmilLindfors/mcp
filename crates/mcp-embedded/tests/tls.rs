@@ -2,10 +2,13 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::ffi::{CStr, CString};
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::Command;
+use std::task::Poll;
 
 use common::{SERVER, light, network, now_ms, request};
 use embassy_futures::block_on;
@@ -182,10 +185,44 @@ fn it_is_served_over_tls() {
             assert!(!reply[..n].starts_with(b"HTTP"));
         }
     };
+    let mut network = pin!(network);
+    finish(select3(
+        network.as_mut(),
+        serve,
+        with_timeout(Duration::from_secs(30), test),
+    ));
+
+    // A session can't start, as when the heap is full. A client that has already
+    // sent its first message is told.
+    let unusable = SessionConfig::Client(ClientSessionConfig {
+        key_exchange_groups: Some(&[]),
+        ..ClientSessionConfig::new()
+    });
+    let service = Service {
+        port: 444,
+        ..service
+    };
+    let busy = Cell::new(false);
+    let mut serve = pin!(connection.serve_tls(server_stack, &service, &tls, &unusable));
+    let serve = poll_fn(|cx| match busy.get() {
+        true => Poll::Pending,
+        false => serve.as_mut().poll(cx),
+    });
+    let test = async {
+        Timer::after_millis(20).await;
+        busy.set(true);
+        let (mut rx, mut tx) = ([0; 100], [0; 100]);
+        let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+        socket.connect((SERVER, 444)).await.unwrap();
+        socket.write(b"hello").await.unwrap();
+        socket.flush().await.unwrap();
+        busy.set(false);
+        assert!(matches!(socket.read(&mut [0; 10]).await, Ok(0) | Err(_)));
+    };
     finish(select3(
         network,
         serve,
-        with_timeout(Duration::from_secs(30), test),
+        with_timeout(Duration::from_secs(3), test),
     ));
 }
 

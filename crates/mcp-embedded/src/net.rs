@@ -115,6 +115,7 @@ impl<const REQUEST: usize, const STATE: usize> Connection<REQUEST, STATE> {
                 continue;
             };
             let Ok(mut session) = Session::new(tls.reference(), &mut socket, tls_config) else {
+                hang_up(&mut socket, Err(Gone)).await;
                 continue;
             };
             // The first read also agrees on the keys, so the client has to do

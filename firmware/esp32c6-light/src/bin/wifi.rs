@@ -178,11 +178,13 @@ async fn run_light(server: &'static Shared) {
     }
 }
 
+/// Refuses everything, so that the light stops formatting at once. That would
+/// take 2 KB of stack, and in an interrupt it's the stack of any other task.
 struct Discard;
 
 impl core::fmt::Write for Discard {
     fn write_str(&mut self, _: &str) -> core::fmt::Result {
-        Ok(())
+        Err(core::fmt::Error)
     }
 }
 
