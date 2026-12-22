@@ -155,8 +155,7 @@ impl Exchange {
 
     /// The first value of the answer, if it's a number.
     pub fn number(&self) -> Option<f64> {
-        let first = self.answer().split(',').next()?;
-        first.trim().parse().ok().filter(|n: &f64| n.is_finite())
+        decimal(self.answer().split(',').next()?.trim())
     }
 
     /// Time until the answer is due.
@@ -242,5 +241,61 @@ fn or_retry(status: Status, now: u64, give_up_ms: u64) -> Status {
             due_ms: now + RETRY_MS,
             give_up_ms,
         },
+    }
+}
+
+/// Read a number such as `-7.46`. The one in `core` takes 1.6 KB of stack,
+/// which is a lot in an interrupt.
+fn decimal(text: &str) -> Option<f64> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+    // Up to here, both numbers below are exact, so the division rounds correctly.
+    if whole.is_empty() || whole.len() + part.len() > 15 {
+        return None;
+    }
+    let (mut value, mut scale) = (0u64, 1u64);
+    for digit in whole.bytes().chain(part.bytes()) {
+        value = value * 10 + u64::from(digit.checked_sub(b'0').filter(|d| *d < 10)?);
+    }
+    for _ in 0..part.len() {
+        scale *= 10;
+    }
+    let value = value as f64 / scale as f64;
+    Some(if digits == text { value } else { -value })
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::decimal;
+
+    #[test]
+    fn decimals_are_read_like_in_core() {
+        for text in [
+            "7.46",
+            "-5.003",
+            "0",
+            "14.000",
+            "100000",
+            "0.1",
+            "9.",
+            "123456789.012345",
+        ] {
+            assert_eq!(decimal(text), text.parse().ok(), "{text}");
+        }
+        for text in [
+            "",
+            "-",
+            ".5",
+            "--1",
+            "1.2.3",
+            "1e3",
+            "nan",
+            "+1",
+            "1,2",
+            "1234567890.1234567",
+        ] {
+            assert_eq!(decimal(text), None, "{text}");
+        }
     }
 }
