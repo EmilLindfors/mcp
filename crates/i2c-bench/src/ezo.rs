@@ -23,6 +23,8 @@ pub struct Chip {
     pub calibrate_ms: u32,
     /// Decimals of a calibration value.
     pub decimals: usize,
+    /// The tool parameter for that value.
+    pub value: &'static str,
     /// How it can be calibrated.
     pub points: &'static [Point],
     /// What it can be asked besides [`COMMON`].
@@ -72,6 +74,7 @@ pub const CHIPS: &[Chip] = &[
         reading_ms: 900,
         calibrate_ms: 900,
         decimals: 2,
+        value: "ph",
         points: &[
             point("mid", "Cal,mid", Some((6.0, 8.0))),
             point("low", "Cal,low", Some((1.0, 6.0))),
@@ -87,11 +90,12 @@ pub const CHIPS: &[Chip] = &[
         reading_ms: 600,
         calibrate_ms: 600,
         decimals: 0,
+        value: "us_per_cm",
         points: &[
             point("dry", "Cal,dry", None),
-            point("single", "Cal", Some((1.0, 500_000.0))),
-            point("low", "Cal,low", Some((1.0, 500_000.0))),
-            point("high", "Cal,high", Some((1.0, 500_000.0))),
+            point("single", "Cal", Some((10.0, 500_000.0))),
+            point("low", "Cal,low", Some((10.0, 500_000.0))),
+            point("high", "Cal,high", Some((10.0, 500_000.0))),
             CLEAR,
         ],
         questions: &[TEMPERATURE, OUTPUTS, ("probe_constant", "K,?")],
@@ -103,12 +107,18 @@ pub const CHIPS: &[Chip] = &[
         reading_ms: 600,
         calibrate_ms: 1300,
         decimals: 0,
+        value: "",
         points: &[
-            point("air", "Cal", None),
             point("zero", "Cal,0", None),
+            point("air", "Cal", None),
             CLEAR,
         ],
-        questions: &[TEMPERATURE, OUTPUTS],
+        questions: &[
+            TEMPERATURE,
+            OUTPUTS,
+            ("salinity", "S,?"),
+            ("pressure", "P,?"),
+        ],
     },
     Chip {
         name: "rtd",
@@ -117,8 +127,9 @@ pub const CHIPS: &[Chip] = &[
         reading_ms: 600,
         calibrate_ms: 600,
         decimals: 2,
+        value: "celsius",
         points: &[point("single", "Cal", Some((-100.0, 500.0))), CLEAR],
-        questions: &[],
+        questions: &[("scale", "S,?")],
     },
 ];
 

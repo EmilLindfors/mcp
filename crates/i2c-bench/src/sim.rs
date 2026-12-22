@@ -25,6 +25,8 @@ pub enum Fault {
     BusStuck,
     /// The pH probe is worn or dirty.
     WornProbe,
+    /// Every other transfer that reads or commands is cut off halfway.
+    LooseWire,
 }
 
 /// One circuit with its probe.
@@ -47,6 +49,7 @@ pub struct World {
     /// Commands that arrived, for tests.
     pub log: Vec<String>,
     chips: Vec<SimChip>,
+    transfers: u32,
 }
 
 /// The simulated bus.
@@ -78,6 +81,7 @@ pub fn bus(fault: Fault) -> (Rc<RefCell<World>>, SimBus) {
         fault,
         log: vec![],
         chips,
+        transfers: 0,
     }));
     (world.clone(), SimBus(world))
 }
@@ -186,6 +190,10 @@ impl SimChip {
             })
         } else if Some(&lower) == own("temperature").as_ref() {
             Some("?T,25.00".to_string())
+        } else if Some(&lower) == own("probe_constant").as_ref() {
+            Some("?K,1.00".to_string())
+        } else if Some(&lower) == own("scale").as_ref() {
+            Some("?S,c".to_string())
         } else {
             None
         };
@@ -230,6 +238,13 @@ impl I2c for SimBus {
             Fault::BusStuck => return Err(ErrorKind::Bus),
             Fault::UartMode => return Err(nobody),
             _ => {}
+        }
+        let quiet = matches!(operations, [Operation::Write([])]);
+        if fault == Fault::LooseWire && !quiet {
+            world.transfers += 1;
+            if world.transfers % 2 == 0 {
+                return Err(ErrorKind::NoAcknowledge(NoAcknowledgeSource::Data));
+            }
         }
         let chip = world
             .chips

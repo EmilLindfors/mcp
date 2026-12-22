@@ -9,10 +9,10 @@
 
 use esp_hal::Blocking;
 use esp_hal::delay::Delay;
-use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+use esp_hal::i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout};
 use esp_hal::peripherals::{GPIO6, GPIO7, GPIO8, I2C0, RMT};
 use esp_hal::rmt::Rmt;
-use esp_hal::time::{Instant, Rate};
+use esp_hal::time::{Duration, Instant, Rate};
 use esp_hal_smartled::{RmtSmartLeds, WS2812_TIMING, buffer_size, color_order};
 use rgb_light::{DriverError, Led, LightSensor, Rgb, RgbLight};
 use smart_leds::{RGB8, SmartLedsWrite};
@@ -76,7 +76,11 @@ pub fn now_ms() -> u64 {
 }
 
 fn i2c_bus(i2c: I2C0<'static>, sda: GPIO6<'static>, scl: GPIO7<'static>) -> I2c<'static, Blocking> {
-    let config = I2cConfig::default().with_frequency(Rate::from_khz(100));
+    // The network waits meanwhile, so don't wait long for a broken bus.
+    let limit = SoftwareTimeout::Transaction(Duration::from_millis(20));
+    let config = I2cConfig::default()
+        .with_frequency(Rate::from_khz(100))
+        .with_software_timeout(limit);
     I2c::new(i2c, config)
         .expect("I2C")
         .with_sda(sda)

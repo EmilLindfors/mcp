@@ -7,7 +7,7 @@
 //! The pH probe starts in pH 7 buffer. To move a probe while it runs, write a
 //! line such as `ph 4.00` to the file that `BENCH_SIM_PROBES` names.
 //!
-//! `BENCH_SIM_FAULT=uart_mode|bus_stuck|worn_probe` breaks something.
+//! `BENCH_SIM_FAULT=uart_mode|bus_stuck|worn_probe|loose_wire` breaks something.
 
 use i2c_bench::Bench;
 use i2c_bench::sim::{Fault, bus};
@@ -19,6 +19,7 @@ fn main() {
         Ok("uart_mode") => Fault::UartMode,
         Ok("bus_stuck") => Fault::BusStuck,
         Ok("worn_probe") => Fault::WornProbe,
+        Ok("loose_wire") => Fault::LooseWire,
         Ok(other) => panic!("unknown BENCH_SIM_FAULT {other}"),
     };
     let probes = std::env::var("BENCH_SIM_PROBES").ok();

@@ -14,22 +14,24 @@ extern crate std;
 
 use core::fmt::{self, Write};
 
-use embedded_hal::i2c::{Error, ErrorKind, I2c};
+use embedded_hal::i2c::{Error, ErrorKind, I2c, NoAcknowledgeSource};
 use mcp_device::desc::{Field, Param, ParamKind, SafetyClass, Tool, find};
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
 use mcp_device::json::{Escaper, SliceWriter};
 use mcp_device::outcome::Outcome;
-use mcp_device::units;
+use mcp_device::units::{self, Unit};
 use mcp_device::validate::{ArgValue, Args, Reject, validate};
 
 pub mod ezo;
 #[cfg(feature = "sim")]
 pub mod sim;
 
-use ezo::{CHIPS, Chip, SHORT_MS};
+use ezo::{CHIPS, Chip, Point, SHORT_MS};
 
-/// Longest register read.
+/// Most readings in one watch, which can't be stopped. Takes about a minute.
+pub const MAX_SAMPLES: i64 = 60;
+/// Longest read.
 pub const MAX_READ: usize = 32;
 /// How long a circuit may stay busy after its answer was due.
 const PATIENCE_MS: u64 = 2000;
@@ -47,6 +49,32 @@ const ADDRESS: Param = Param {
     },
     required: true,
 };
+
+const COUNT: Param = Param {
+    name: "count",
+    description: "Bytes to read",
+    kind: ParamKind::Integer {
+        min: 1,
+        max: MAX_READ as i64,
+        unit: None,
+    },
+    required: true,
+};
+
+const fn known(
+    name: &'static str,
+    description: &'static str,
+    min: f64,
+    max: f64,
+    unit: Unit,
+) -> Param {
+    Param {
+        name,
+        description,
+        kind: ParamKind::Number { min, max, unit },
+        required: false,
+    }
+}
 
 const CHIP: Param = Param {
     name: "chip",
@@ -76,7 +104,7 @@ const ANSWERED: Field = Field {
 
 const JOB: &[Field] = &[Field {
     name: "status",
-    description: "running: ask again after ready_in_ms. done: `answer` is the circuit's own text. refused: it didn't accept the command. no_answer: nothing at that address, so check power, wiring and that its LED is blue (I2C mode). bus_error: the wires don't work. not_ready: it stayed busy. no_data: it had no answer. garbled: this isn't an EZO circuit. idle: nothing was asked yet",
+    description: "running: ask again after ready_in_ms. done: `answer` is the circuit's own text. refused: it didn't accept the command. no_answer: nothing at that address, so check power, wiring and that its LED is blue (I2C mode). bus_error: the wires don't work. cut_off: it stopped listening halfway. not_ready: it stayed busy. no_data: it had no answer. not_a_number: a reading without a number, perhaps because its outputs are turned off. garbled: this isn't an EZO circuit. idle: nothing was asked yet. If `sent` is true, the circuit got the command, whatever happened later",
     kind: ParamKind::Enum(&[
         "idle",
         "running",
@@ -84,8 +112,10 @@ const JOB: &[Field] = &[Field {
         "refused",
         "no_answer",
         "bus_error",
+        "cut_off",
         "not_ready",
         "no_data",
+        "not_a_number",
         "garbled",
     ]),
 }];
@@ -117,31 +147,30 @@ pub const TOOLS: &[Tool] = &[
         )
     },
     Tool {
-        params: &[
-            ADDRESS,
-            byte(
-                "register",
-                "Send this byte first, to choose a register",
-                false,
-            ),
-            Param {
-                name: "count",
-                description: "Bytes to read",
-                kind: ParamKind::Integer {
-                    min: 1,
-                    max: MAX_READ as i64,
-                    unit: None,
-                },
-                required: true,
-            },
-        ],
+        params: &[ADDRESS, COUNT],
         output: &[ANSWERED],
         // Reading can clear a flag or take an answer that was waiting.
         idempotent: false,
         ..Tool::observe(
             "i2c_read",
             "Read from an I2C chip",
-            "Read bytes from any chip, for example an ID register to check that it's the right one",
+            "Read bytes from any chip without choosing a register",
+        )
+    },
+    Tool {
+        params: &[
+            ADDRESS,
+            byte("register", "Sent to the chip first", true),
+            COUNT,
+        ],
+        output: &[ANSWERED],
+        // To some chips, that byte is a command.
+        safety: SafetyClass::Hazardous,
+        idempotent: false,
+        ..Tool::observe(
+            "i2c_read_register",
+            "Read a register of an I2C chip",
+            "Read bytes from a register, for example the chip's ID to check that it's the right one. Read several registers at once where possible, since a person must approve each call",
         )
     },
     Tool {
@@ -168,7 +197,7 @@ pub const TOOLS: &[Tool] = &[
             CHIP,
             Param {
                 name: "question",
-                description: "status has the last restart's reason and the supply voltage. slope (pH only) has the acid and base slope in percent and the offset in mV: a new probe has over 90 % and under about 15 mV. temperature is the compensation setting. outputs (ec, do) is the order of the values in a reading. probe_constant is for ec",
+                description: "status has the last restart's reason and the supply voltage. slope (pH only) has the acid and base slope in percent and the offset in mV: a new probe has over 90 % and under about 15 mV. temperature is the compensation setting. outputs (ec, do) is the order of the values in a reading. probe_constant (ec) must be the K of the probe. salinity and pressure (do) are compensation settings. scale (rtd) is c, k or f",
                 kind: ParamKind::Enum(&[
                     "reading",
                     "info",
@@ -178,6 +207,9 @@ pub const TOOLS: &[Tool] = &[
                     "temperature",
                     "outputs",
                     "probe_constant",
+                    "salinity",
+                    "pressure",
+                    "scale",
                 ]),
                 required: true,
             },
@@ -197,7 +229,7 @@ pub const TOOLS: &[Tool] = &[
                 description: "Readings to take, one after the other. Each takes 0.6 to 1 second",
                 kind: ParamKind::Integer {
                     min: 2,
-                    max: 120,
+                    max: MAX_SAMPLES,
                     unit: None,
                 },
                 required: true,
@@ -215,22 +247,33 @@ pub const TOOLS: &[Tool] = &[
             CHIP,
             Param {
                 name: "point",
-                description: "ph: mid first, since it erases the others, then low and high. ec: dry first, then either single, or low and high. do: air, and zero in a zero-oxygen solution. rtd: single. clear erases the calibration",
+                description: "ph: mid first, since it erases the others, then low and high. ec: check first that probe_constant is right, then dry, then either single, or low and high. do: zero in a zero-oxygen solution if needed, then air, with temperature, salinity and pressure at their defaults (20 °C, 0, 101.3 kPa). rtd: single, with scale c. clear erases the calibration. Check that with ezo_ask, since pH circuits before version 2.12 don't",
                 kind: ParamKind::Enum(&[
                     "mid", "low", "high", "dry", "single", "air", "zero", "clear",
                 ]),
                 required: true,
             },
-            Param {
-                name: "value",
-                description: "What the solution really is: pH, µS/cm or °C. For mid, low, high and single",
-                kind: ParamKind::Number {
-                    min: -100.0,
-                    max: 500_000.0,
-                    unit: units::RATIO,
-                },
-                required: false,
-            },
+            known(
+                "ph",
+                "True pH of the solution, with at most 2 decimals. For ph: mid, low and high",
+                0.0,
+                14.0,
+                units::PH,
+            ),
+            known(
+                "us_per_cm",
+                "True conductivity of the solution in µS/cm (not mS/cm), as a whole number. For ec: single, low and high",
+                0.0,
+                500_000.0,
+                units::US_PER_CM,
+            ),
+            known(
+                "celsius",
+                "True temperature, with at most 2 decimals. For rtd: single",
+                -100.0,
+                500.0,
+                units::CELSIUS,
+            ),
         ],
         output: JOB,
         safety: SafetyClass::Hazardous,
@@ -245,13 +288,20 @@ pub const TOOLS: &[Tool] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Status {
-    Running { due_ms: u64, give_up_ms: u64 },
+    Running {
+        due_ms: u64,
+        give_up_ms: u64,
+    },
     Done,
     Refused,
+    /// The address wasn't acknowledged, so nothing was sent.
     NoAnswer,
     BusError,
+    /// Something was sent, or the driver can't tell.
+    CutOff,
     NotReady,
     NoData,
+    NotANumber,
     Garbled,
 }
 
@@ -263,8 +313,10 @@ impl Status {
             Status::Refused => "refused",
             Status::NoAnswer => "no_answer",
             Status::BusError => "bus_error",
+            Status::CutOff => "cut_off",
             Status::NotReady => "not_ready",
             Status::NoData => "no_data",
+            Status::NotANumber => "not_a_number",
             Status::Garbled => "garbled",
         }
     }
@@ -273,7 +325,8 @@ impl Status {
 impl<E: Error> From<E> for Status {
     fn from(error: E) -> Self {
         match error.kind() {
-            ErrorKind::NoAcknowledge(_) => Status::NoAnswer,
+            ErrorKind::NoAcknowledge(NoAcknowledgeSource::Address) => Status::NoAnswer,
+            ErrorKind::NoAcknowledge(_) => Status::CutOff,
             _ => Status::BusError,
         }
     }
@@ -364,8 +417,12 @@ struct Job {
     chip: &'static Chip,
     command: Line<24>,
     wait_ms: u32,
+    /// Whether this changes the calibration.
+    calibrates: bool,
     started_ms: u64,
     status: Status,
+    /// The circuit has the whole command.
+    sent: bool,
     answer: Line<48>,
     answered_ms: u64,
     /// Of a watch: readings still to come, including this one.
@@ -374,18 +431,37 @@ struct Job {
 }
 
 impl Job {
+    /// Time until the last answer, while there is one to wait for.
+    fn ready_in_ms(&self, now: u64) -> Option<u64> {
+        let Status::Running { due_ms, .. } = self.status else {
+            return None;
+        };
+        let more = u64::from(self.left.saturating_sub(1)) * u64::from(self.wait_ms);
+        Some(due_ms.saturating_sub(now) + more)
+    }
+
+    /// Whether it ended without saying if the command was carried out.
+    fn may_have_changed(&self) -> bool {
+        !matches!(
+            self.status,
+            Status::Running { .. } | Status::Done | Status::Refused | Status::NoAnswer
+        ) || (self.status == Status::NoAnswer && self.sent)
+    }
+
     fn write(&self, now: u64, w: &mut dyn Write) -> fmt::Result {
         write!(
             w,
-            "{{\"status\":\"{}\",\"chip\":\"{}\",\"command\":\"{}\"",
+            "{{\"status\":\"{}\",\"chip\":\"{}\",\"command\":\"{}\",\"sent\":{}",
             self.status.name(),
             self.chip.name,
-            self.command.as_str()
+            self.command.as_str(),
+            self.sent
         )?;
-        if let Status::Running { due_ms, .. } = self.status {
-            let more = u64::from(self.left.saturating_sub(1)) * u64::from(self.wait_ms);
-            let ready = due_ms.saturating_sub(now) + more;
+        if let Some(ready) = self.ready_in_ms(now) {
             write!(w, ",\"ready_in_ms\":{ready}")?;
+        }
+        if self.calibrates && self.may_have_changed() {
+            w.write_str(",\"hint\":\"The calibration may have changed. Check it with ezo_ask and ezo_watch\"")?;
         }
         if self.answer.len > 0 {
             w.write_str(",\"answer\":\"")?;
@@ -422,83 +498,83 @@ impl<I: I2c> Bench<I> {
     }
 
     /// Tell a circuit something. Its answer comes later.
-    fn start(
-        &mut self,
-        chip: &'static Chip,
-        command: Line<24>,
-        wait_ms: u32,
-        samples: Option<u32>,
-        now: u64,
-    ) {
+    fn start(&mut self, order: Order, now: u64) {
         let mut job = Job {
-            chip,
-            command,
-            wait_ms,
+            chip: order.chip,
+            command: order.command,
+            wait_ms: order.wait_ms,
+            calibrates: order.calibrates,
             started_ms: now,
             status: Status::Done,
+            sent: false,
             answer: Line::from_answer(&[]),
             answered_ms: now,
-            left: samples.unwrap_or(1),
-            samples: samples.map(|_| Samples::default()),
+            left: order.samples.unwrap_or(1),
+            samples: order.samples.map(|_| Samples::default()),
         };
-        self.send(&mut job, now);
+        job.status = self.send(&mut job, now, now + PATIENCE_MS);
         self.job = Some(job);
     }
 
-    fn send(&mut self, job: &mut Job, now: u64) {
+    fn send(&mut self, job: &mut Job, now: u64, give_up_ms: u64) -> Status {
         let command = job.command.as_str().as_bytes();
-        job.status = match self.i2c.write(job.chip.address, command) {
-            Ok(()) => {
-                let due_ms = now + u64::from(job.wait_ms);
-                Status::Running {
-                    due_ms,
-                    give_up_ms: due_ms + PATIENCE_MS,
-                }
-            }
+        let result = self.i2c.write(job.chip.address, command);
+        job.sent = result.is_ok();
+        match result {
+            Ok(()) => Status::Running {
+                due_ms: now + u64::from(job.wait_ms),
+                give_up_ms: give_up_ms + u64::from(job.wait_ms),
+            },
             Err(error) => error.into(),
-        };
+        }
     }
 
-    /// Fetch an answer that is due.
+    /// Fetch an answer that is due, or in a watch, ask again if that failed.
     fn receive(&mut self, job: &mut Job, give_up_ms: u64, now: u64) {
         let mut frame = [0; 40];
-        if let Err(error) = self.i2c.read(job.chip.address, &mut frame) {
-            job.status = error.into();
-            return;
-        }
+        let result = match job.sent {
+            true => self.i2c.read(job.chip.address, &mut frame),
+            false => {
+                let status = self.send(job, now, give_up_ms);
+                job.status = or_retry(status, give_up_ms, now);
+                return;
+            }
+        };
         let [code, answer @ ..] = &frame;
-        job.status = match code {
-            1 => Status::Done,
-            2 => Status::Refused,
-            254 if now >= give_up_ms => Status::NotReady,
-            254 => Status::Running {
-                due_ms: now + RETRY_MS,
-                give_up_ms,
-            },
-            255 => Status::NoData,
+        let status = match (result, code) {
+            (Err(error), _) => or_retry(error.into(), give_up_ms, now),
+            (Ok(()), 1) => Status::Done,
+            (Ok(()), 2) => Status::Refused,
+            (Ok(()), 254) => or_retry(Status::NotReady, give_up_ms, now),
+            // After a failed read, the answer may be gone.
+            (Ok(()), 255) if job.samples.is_some() => {
+                job.sent = false;
+                or_retry(Status::NoData, give_up_ms, now)
+            }
+            (Ok(()), 255) => Status::NoData,
             _ => Status::Garbled,
         };
-        if job.status != Status::Done {
+        job.status = status;
+        if status != Status::Done {
             return;
         }
         job.answer = Line::from_answer(answer);
         job.answered_ms = now;
         job.left = job.left.saturating_sub(1);
-        if let Some(samples) = &mut job.samples {
-            let first = job.answer.as_str().split(',').next().unwrap_or("");
-            match first.trim().parse() {
-                Ok(value) => {
-                    let ms = now.saturating_sub(job.started_ms);
-                    samples.add(value, ms as f64 / 60_000.0);
-                }
-                Err(_) => {
-                    job.status = Status::Garbled;
-                    return;
-                }
-            }
-            if job.left > 0 {
-                self.send(job, now);
-            }
+        let Some(samples) = &mut job.samples else {
+            return;
+        };
+        let first = job.answer.as_str().split(',').next().unwrap_or("");
+        let Ok(value) = first.trim().parse() else {
+            job.status = Status::NotANumber;
+            return;
+        };
+        let ms = now.saturating_sub(job.started_ms);
+        samples.add(value, ms as f64 / 60_000.0);
+        if job.left > 0 {
+            let give_up_ms = now + PATIENCE_MS;
+            let status = self.send(job, now, give_up_ms);
+            job.status = or_retry(status, give_up_ms, now);
         }
     }
 
@@ -519,7 +595,7 @@ impl<I: I2c> Bench<I> {
                         )?;
                     }
                 }
-                Err(Status::NoAnswer) => {}
+                Err(Status::NoAnswer | Status::CutOff) => {}
                 Err(_) => errors += 1,
             }
             // Each may take until a timeout, and the bus won't recover.
@@ -545,11 +621,12 @@ impl<I: I2c> Bench<I> {
         let count = usize::from(byte_arg(args, "count")?).min(MAX_READ);
         let mut buf = [0; MAX_READ];
         let bytes = &mut buf[..count];
-        let result = match args.int("register") {
-            Some(_) => self
-                .i2c
-                .write_read(address, &[byte_arg(args, "register")?], bytes),
-            None => self.i2c.read(address, bytes),
+        let result = match args.tool().name {
+            "i2c_read" => self.i2c.read(address, bytes),
+            _ => {
+                let register = [byte_arg(args, "register")?];
+                self.i2c.write_read(address, &register, bytes)
+            }
         };
         Ok(write_read(result.map_err(Status::from), bytes, out))
     }
@@ -573,36 +650,91 @@ impl<I: I2c> Bench<I> {
         })
     }
 
-    fn calibrate(&mut self, args: &Args<'_>, now: u64) -> Result<(), CallError> {
-        let chip = chip_arg(args)?;
-        let point = args
-            .variant("point")
-            .and_then(|name| chip.point(name))
-            .ok_or(CallError::Invalid(Reject::Conflict("point")))?;
-        let command = match (point.range, args.number("value")) {
-            (None, None) => Line::new(format_args!("{}", point.command)),
-            (None, Some(_)) => return Err(CallError::Invalid(Reject::Conflict("value"))),
-            (Some(_), None) => return Err(CallError::Invalid(Reject::Missing("value"))),
-            (Some((min, max)), Some(value)) => {
-                if !(min..=max).contains(&value) {
-                    return Err(CallError::Invalid(Reject::Range("value")));
-                }
-                Line::new(format_args!("{},{value:.*}", point.command, chip.decimals))
-            }
-        };
-        let wait = match point.name {
-            "clear" => SHORT_MS,
-            _ => chip.calibrate_ms,
-        };
-        self.start(chip, command, wait, None, now);
-        Ok(())
-    }
-
     fn write_state(&self, now: u64, w: &mut dyn Write) -> fmt::Result {
         match &self.job {
             Some(job) => job.write(now, w),
             None => w.write_str("{\"status\":\"idle\"}"),
         }
+    }
+}
+
+/// What to tell a circuit.
+struct Order {
+    chip: &'static Chip,
+    command: Line<24>,
+    wait_ms: u32,
+    calibrates: bool,
+    samples: Option<u32>,
+}
+
+impl Order {
+    /// The command for an `ezo_*` call. Fails if it doesn't suit the circuit.
+    fn new(args: &Args<'_>) -> Result<Self, Reject> {
+        let chip = args
+            .variant("chip")
+            .and_then(ezo::chip)
+            .ok_or(Reject::Missing("chip"))?;
+        let mut order = Order {
+            chip,
+            command: Line::new(format_args!("R")),
+            wait_ms: chip.reading_ms,
+            calibrates: false,
+            samples: args.int("samples").and_then(|n| u32::try_from(n).ok()),
+        };
+        if let Some(question) = args.variant("question") {
+            let command = chip
+                .question(question)
+                .ok_or(Reject::Conflict("question"))?;
+            order.command = Line::new(format_args!("{command}"));
+            if question != "reading" {
+                order.wait_ms = SHORT_MS;
+            }
+        }
+        if let Some(point) = args.variant("point") {
+            let point = chip.point(point).ok_or(Reject::Conflict("point"))?;
+            order.command = calibration(chip, point, args)?;
+            order.calibrates = true;
+            order.wait_ms = match point.name {
+                "clear" => SHORT_MS,
+                _ => chip.calibrate_ms,
+            };
+        }
+        Ok(order)
+    }
+}
+
+fn calibration(chip: &Chip, point: &Point, args: &Args<'_>) -> Result<Line<24>, Reject> {
+    for name in ["ph", "us_per_cm", "celsius"] {
+        let wanted = point.range.is_some() && name == chip.value;
+        if !wanted && args.number(name).is_some() {
+            return Err(Reject::Conflict(name));
+        }
+    }
+    let Some((min, max)) = point.range else {
+        return Ok(Line::new(format_args!("{}", point.command)));
+    };
+    let value = args.number(chip.value).ok_or(Reject::Missing(chip.value))?;
+    let text: Line<16> = Line::new(format_args!("{value:.*}", chip.decimals));
+    // Never calibrate with another number than the person approved.
+    if !(min..=max).contains(&value) || text.as_str().parse() != Ok(value) {
+        return Err(Reject::Range(chip.value));
+    }
+    Ok(Line::new(format_args!(
+        "{},{}",
+        point.command,
+        text.as_str()
+    )))
+}
+
+/// Try again soon after a failure, as long as there is time.
+fn or_retry(status: Status, give_up_ms: u64, now: u64) -> Status {
+    match status {
+        Status::Running { .. } => status,
+        _ if now >= give_up_ms => status,
+        _ => Status::Running {
+            due_ms: now + RETRY_MS,
+            give_up_ms,
+        },
     }
 }
 
@@ -644,12 +776,6 @@ fn byte_arg(args: &Args<'_>, name: &'static str) -> Result<u8, CallError> {
         .ok_or(CallError::Invalid(Reject::Missing(name)))
 }
 
-fn chip_arg(args: &Args<'_>) -> Result<&'static Chip, CallError> {
-    args.variant("chip")
-        .and_then(ezo::chip)
-        .ok_or(CallError::Invalid(Reject::Missing("chip")))
-}
-
 impl<I: I2c> Device for Bench<I> {
     fn tools(&self) -> &'static [Tool] {
         TOOLS
@@ -676,48 +802,33 @@ impl<I: I2c> Device for Bench<I> {
             let _ = self.write_state(now, out);
             return Ok(Outcome::Applied);
         }
+        // Before a person is asked, so that nobody approves what can't be done.
+        let order = match tool.name.starts_with("ezo_") {
+            true => Some(Order::new(&args).map_err(CallError::Invalid)?),
+            false => None,
+        };
         // Anything else on the bus could take the answer that is awaited.
-        if let Some(Job {
-            status: Status::Running { due_ms, .. },
-            ..
-        }) = self.job
-        {
-            let retry_after_ms = due_ms.saturating_sub(now).max(RETRY_MS) as u32;
+        if let Some(ready) = self.job.as_ref().and_then(|job| job.ready_in_ms(now)) {
+            let retry_after_ms = u32::try_from(ready.max(RETRY_MS)).unwrap_or(u32::MAX);
             return Err(CallError::Policy(Decision::Deferred { retry_after_ms }));
         }
         if tool.safety.requires_confirmation() && !meta.confirmed {
             return Err(CallError::Policy(Decision::NeedsConfirmation));
         }
-        match tool.name {
-            "i2c_scan" => {
-                let _ = self.scan(out);
-                return Ok(Outcome::Applied);
-            }
-            "i2c_read" => {
-                let _ = self.read(&args, out)?;
-                return Ok(Outcome::Applied);
-            }
-            "i2c_write" => return self.write(&args, out),
-            "ezo_ask" => {
-                let chip = chip_arg(&args)?;
-                let question = args.variant("question").unwrap_or("");
-                let command = chip
-                    .question(question)
-                    .ok_or(CallError::Invalid(Reject::Conflict("question")))?;
-                let wait = match question {
-                    "reading" => chip.reading_ms,
-                    _ => SHORT_MS,
-                };
-                self.start(chip, Line::new(format_args!("{command}")), wait, None, now);
-            }
-            "ezo_watch" => {
-                let chip = chip_arg(&args)?;
-                let samples = u32::from(byte_arg(&args, "samples")?);
-                let command = Line::new(format_args!("R"));
-                self.start(chip, command, chip.reading_ms, Some(samples), now);
-            }
-            _ => self.calibrate(&args, now)?,
-        }
+        let Some(order) = order else {
+            return match tool.name {
+                "i2c_write" => self.write(&args, out),
+                "i2c_scan" => {
+                    let _ = self.scan(out);
+                    Ok(Outcome::Applied)
+                }
+                _ => {
+                    let _ = self.read(&args, out)?;
+                    Ok(Outcome::Applied)
+                }
+            };
+        };
+        self.start(order, now);
         let _ = self.write_state(now, out);
         Ok(match (&self.job, tool.safety.read_only()) {
             (_, true) => Outcome::Applied,

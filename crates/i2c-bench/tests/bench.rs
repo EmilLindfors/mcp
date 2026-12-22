@@ -154,7 +154,13 @@ fn failures_are_told_apart() {
     s.call("ezo_ask", ask);
     s.world.borrow_mut().fault = Fault::UartMode;
     s.wait(1000);
-    assert_eq!(s.state()["status"], "no_answer");
+    assert_eq!(s.state()["status"], "running");
+    s.wait(3000);
+    let gone = s.state();
+    assert_eq!(
+        (&gone["status"], &gone["sent"]),
+        (&json!("no_answer"), &json!(true))
+    );
 }
 
 #[test]
@@ -199,7 +205,7 @@ fn a_ph_probe_is_calibrated_in_three_solutions() {
     for (point, value) in [("mid", 7.0), ("low", 4.0), ("high", 10.0)] {
         s.put("ph", value);
         s.wait(120_000);
-        let args = json!({"chip": "ph", "point": point, "value": value});
+        let args = json!({"chip": "ph", "point": point, "ph": value});
         assert_eq!(s.finish("ezo_calibrate", args)["status"], "done");
         let reading = s.finish("ezo_watch", json!({"chip": "ph", "samples": 2}));
         assert!((number(&reading, "mean") - value).abs() < 0.01, "{reading}");
@@ -218,6 +224,10 @@ fn writing_needs_a_person() {
     for (tool, args) in [
         ("ezo_calibrate", json!({"chip": "ph", "point": "clear"})),
         ("i2c_write", json!({"address": 99, "register": 82})),
+        (
+            "i2c_read_register",
+            json!({"address": 99, "register": 82, "count": 1}),
+        ),
     ] {
         let error = s.call_as(false, tool, &args).unwrap_err();
         assert_eq!(error, CallError::Policy(Decision::NeedsConfirmation));
@@ -226,27 +236,97 @@ fn writing_needs_a_person() {
 }
 
 #[test]
+fn a_calibration_that_may_have_happened_says_so() {
+    let clear = json!({"chip": "ph", "point": "clear"});
+    // Nothing was sent.
+    let mut s = setup(Fault::UartMode);
+    let (outcome, state) = s.call_as(true, "ezo_calibrate", &clear).unwrap();
+    assert_eq!((outcome, &state["sent"]), (Outcome::Failed, &json!(false)));
+    assert!(state.get("hint").is_none());
+    // The answer never came.
+    let mut s = setup(Fault::None);
+    let (outcome, _) = s.call_as(true, "ezo_calibrate", &clear).unwrap();
+    assert_eq!(outcome, Outcome::Unknown);
+    s.world.borrow_mut().fault = Fault::UartMode;
+    s.wait(4000);
+    let state = s.state();
+    assert_eq!(
+        (&state["status"], &state["sent"]),
+        (&json!("no_answer"), &json!(true))
+    );
+    assert!(state["hint"].as_str().unwrap().contains("may have changed"));
+    // It was cut off halfway.
+    let mut s = setup(Fault::LooseWire);
+    s.call("i2c_read", json!({"address": 99, "count": 1}));
+    let (outcome, state) = s.call_as(true, "ezo_calibrate", &clear).unwrap();
+    assert_eq!(
+        (outcome, &state["status"]),
+        (Outcome::Unknown, &json!("cut_off"))
+    );
+    assert!(state["hint"].is_string());
+}
+
+#[test]
+fn a_loose_wire_does_not_end_a_watch() {
+    let mut s = setup(Fault::LooseWire);
+    s.call("ezo_watch", json!({"chip": "ph", "samples": 5}));
+    s.wait(20_000);
+    let state = s.state();
+    assert_eq!(
+        (&state["status"], &state["samples"]),
+        (&json!("done"), &json!(5)),
+        "{state}"
+    );
+}
+
+#[test]
+fn a_watch_tells_how_long_the_bus_is_busy() {
+    let mut s = setup(Fault::None);
+    let started = s.call("ezo_watch", json!({"chip": "ph", "samples": 10}));
+    assert_eq!(started["ready_in_ms"], 9000);
+    let error = s.call_as(true, "i2c_scan", &json!({})).unwrap_err();
+    let wait = Decision::Deferred {
+        retry_after_ms: 9000,
+    };
+    assert_eq!(error, CallError::Policy(wait));
+}
+
+#[test]
 fn a_calibration_must_make_sense() {
     let mut s = setup(Fault::None);
     for (args, reject) in [
+        (json!({"chip": "ph", "point": "mid"}), Reject::Missing("ph")),
         (
-            json!({"chip": "ph", "point": "mid"}),
-            Reject::Missing("value"),
+            json!({"chip": "ph", "point": "mid", "ph": 4}),
+            Reject::Range("ph"),
         ),
         (
-            json!({"chip": "ph", "point": "mid", "value": 4}),
-            Reject::Range("value"),
+            json!({"chip": "ph", "point": "mid", "us_per_cm": 7}),
+            Reject::Conflict("us_per_cm"),
         ),
         (
             json!({"chip": "ph", "point": "air"}),
             Reject::Conflict("point"),
         ),
         (
-            json!({"chip": "do", "point": "air", "value": 9}),
-            Reject::Conflict("value"),
+            json!({"chip": "do", "point": "air", "ph": 7}),
+            Reject::Conflict("ph"),
+        ),
+        // Never rounded, and 1.413 is the usual 1413 µS/cm in mS/cm.
+        (
+            json!({"chip": "ph", "point": "mid", "ph": 6.865}),
+            Reject::Range("ph"),
+        ),
+        (
+            json!({"chip": "ec", "point": "single", "us_per_cm": 1.413}),
+            Reject::Range("us_per_cm"),
+        ),
+        (
+            json!({"chip": "ec", "point": "single", "us_per_cm": 10.5}),
+            Reject::Range("us_per_cm"),
         ),
     ] {
-        let error = s.call_as(true, "ezo_calibrate", &args).unwrap_err();
+        let error = s.call_as(false, "ezo_calibrate", &args).unwrap_err();
         assert_eq!(error, CallError::Invalid(reject), "{args}");
     }
     assert!(s.world.borrow().log.is_empty());
@@ -295,7 +375,7 @@ fn it_works_over_mcp() {
             .as_array()
             .unwrap()
             .len(),
-        7
+        8
     );
     let scan = ask("tools/call", json!({"name": "i2c_scan", "arguments": {}}));
     assert_eq!(scan["structuredContent"]["count"], 4);
