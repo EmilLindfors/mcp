@@ -94,14 +94,13 @@ impl<const N: usize> Receiver<N> {
         let end = match self.body {
             Some((_, end)) => end,
             None => {
-                let Some(at) = find(&self.buf[from..self.len], b"\r\n\r\n") else {
+                let Some(start) = end_of_head(&self.buf[..self.len], from) else {
                     return if self.len == N {
                         Progress::Refused(431)
                     } else {
                         Progress::More
                     };
                 };
-                let start = from + at + 4;
                 let length = match Head::parse(&self.buf[..start]).and_then(|h| h.check(config)) {
                     Ok(length) => length,
                     Err(status) => return Progress::Refused(status),
@@ -203,9 +202,10 @@ impl Display for Response<'_> {
     }
 }
 
-/// The request line and the headers.
-#[derive(Clone, Copy)]
-struct Head<'a> {
+/// The request line and the headers, read strictly. Other servers can build on
+/// it: find the end with [`end_of_head`], and answer an `Err` with [`refuse`].
+#[derive(Debug, Clone, Copy)]
+pub struct Head<'a> {
     method: &'a str,
     path: &'a str,
     /// Each ends with CRLF.
@@ -213,7 +213,9 @@ struct Head<'a> {
 }
 
 impl<'a> Head<'a> {
-    fn parse(bytes: &'a [u8]) -> Result<Self, u16> {
+    /// Read `bytes`, up to and including the empty line. A line that two programs
+    /// could read differently is refused.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, u16> {
         let text = core::str::from_utf8(bytes).map_err(|_| 400u16)?;
         let text = text.strip_suffix("\r\n").ok_or(400u16)?;
         let (first, lines) = text.split_once("\r\n").ok_or(400u16)?;
@@ -228,7 +230,6 @@ impl<'a> Head<'a> {
             path,
             lines,
         };
-        // A line that two programs could read differently is refused.
         let clear = head.headers().all(|(name, value)| {
             !name.is_empty()
                 && name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
@@ -245,8 +246,18 @@ impl<'a> Head<'a> {
         })
     }
 
+    /// The method, such as `POST`.
+    pub fn method(self) -> &'a str {
+        self.method
+    }
+
+    /// The path as it was sent, with its query.
+    pub fn path(self) -> &'a str {
+        self.path
+    }
+
     /// A header that may occur once.
-    fn get(self, name: &str) -> Result<Option<&'a str>, u16> {
+    pub fn get(self, name: &str) -> Result<Option<&'a str>, u16> {
         let mut found = self.headers().filter(|(n, _)| n.eq_ignore_ascii_case(name));
         let value = found.next().map(|(_, value)| value);
         if found.next().is_some() {
@@ -260,13 +271,10 @@ impl<'a> Head<'a> {
         if self.get("Origin")?.is_some() {
             return Err(403);
         }
-        let sent = self.get("Authorization")?.and_then(|value| {
-            let (scheme, sent) = value.split_once(' ')?;
-            scheme
-                .eq_ignore_ascii_case("Bearer")
-                .then(|| sent.trim_matches(' '))
-        });
-        if !sent.is_some_and(|sent| same_secret(sent.as_bytes(), config.token.as_bytes())) {
+        if !self
+            .bearer()?
+            .is_some_and(|sent| same_secret(sent, config.token))
+        {
             return Err(401);
         }
         if self.path != config.path {
@@ -275,6 +283,21 @@ impl<'a> Head<'a> {
         if self.method != "POST" {
             return Err(405);
         }
+        self.body_length()
+    }
+
+    /// The token in `Authorization: Bearer <token>`.
+    pub fn bearer(self) -> Result<Option<&'a str>, u16> {
+        Ok(self.get("Authorization")?.and_then(|value| {
+            let (scheme, sent) = value.split_once(' ')?;
+            scheme
+                .eq_ignore_ascii_case("Bearer")
+                .then(|| sent.trim_matches(' '))
+        }))
+    }
+
+    /// The length of the body, which must be JSON and not chunked.
+    pub fn body_length(self) -> Result<usize, u16> {
         if self.get("Transfer-Encoding")?.is_some() {
             return Err(411);
         }
@@ -291,7 +314,8 @@ impl<'a> Head<'a> {
         length.parse().map_err(|_| 413)
     }
 
-    fn mcp(self) -> Headers<'a> {
+    /// The headers that repeat parts of the message.
+    pub fn mcp(self) -> Headers<'a> {
         let mut malformed = false;
         let mut get = |name| {
             let value = self.get(name);
@@ -312,25 +336,36 @@ impl<'a> Head<'a> {
     }
 }
 
-fn find(bytes: &[u8], pattern: &[u8]) -> Option<usize> {
-    bytes.windows(pattern.len()).position(|w| w == pattern)
+/// Where the body starts, if the whole head has arrived. `from` is where to start
+/// looking: at most 3 bytes before the ones that are new.
+pub fn end_of_head(bytes: &[u8], from: usize) -> Option<usize> {
+    let end = b"\r\n\r\n";
+    let at = bytes.get(from..)?.windows(4).position(|w| w == end)?;
+    Some(from + at + 4)
 }
 
-/// Takes the same time wherever they differ, so that a token can't be guessed
-/// one character at a time.
-fn same_secret(sent: &[u8], secret: &[u8]) -> bool {
+/// Whether a token is the right one. An empty `secret` never is. Takes the same
+/// time wherever they differ, so that a token can't be guessed one character at a
+/// time.
+pub fn same_secret(sent: &str, secret: &str) -> bool {
+    let (sent, secret) = (sent.as_bytes(), secret.as_bytes());
     let differ = sent.iter().zip(secret).fold(0, |d, (a, b)| d | (a ^ b));
     !secret.is_empty() && sent.len() == secret.len() && core::hint::black_box(differ) == 0
 }
 
-/// Whether a header stands for the same text as a string in the message. If
-/// the text can't be written in a header, it's sent as `=?base64?…?=`.
+/// [`same_text`] for a string in the message.
 pub(crate) fn same(header: &str, text: Text<'_>) -> bool {
+    same_text(header, text.chars())
+}
+
+/// Whether a header such as `Mcp-Name` stands for `text`. If the text can't be
+/// written in a header, it's sent as `=?base64?…?=`.
+pub fn same_text(header: &str, mut text: impl Iterator<Item = char>) -> bool {
     let encoded = header
         .strip_prefix("=?base64?")
         .and_then(|rest| rest.strip_suffix("?="));
     let Some(encoded) = encoded else {
-        return text == *header;
+        return text.eq(header.chars());
     };
     let digits = encoded.trim_end_matches('=');
     if encoded.len() % 4 != 0 || encoded.len() - digits.len() > 2 {
@@ -342,7 +377,7 @@ pub(crate) fn same(header: &str, text: Text<'_>) -> bool {
         count: 0,
         valid: true,
     };
-    let same = text.chars().all(|c| {
+    let same = text.all(|c| {
         let mut buf = [0; 4];
         c.encode_utf8(&mut buf)
             .bytes()

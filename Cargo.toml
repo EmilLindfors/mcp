@@ -5,6 +5,7 @@ members = [
     "crates/dcp-device",
     "crates/mcp-device",
     "crates/mcp_rs",
+    "crates/mcp-serve",
     "crates/heatpump",
     "crates/board-setup",
     "crates/ph-meter",

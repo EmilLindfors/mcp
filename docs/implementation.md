@@ -211,6 +211,13 @@ cargo run --manifest-path interop/rmcp/Cargo.toml -- \
   interop/rmcp-server/target/debug/{light,heat_pump}
 ```
 
+[`mcp-serve`](../crates/mcp-serve), the server for ordinary tools, is tested with the
+SDK's client too:
+
+```sh
+cargo test --manifest-path interop/rmcp/Cargo.toml
+```
+
 `device_stdio.py` previews and sends a command to an unplugged light, and reads
 back `mismatch`. The Rust harness does this with both devices and both protocol
 versions, and with the light also over HTTP. The heat pump's infrared is blocked, which it can't detect, so it

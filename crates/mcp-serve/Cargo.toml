@@ -1,0 +1,30 @@
+[package]
+name = "mcp-serve"
+description = "Small MCP server for tools on a computer: Streamable HTTP and OAuth, with few dependencies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# let chains
+rust-version = "1.88"
+publish = false
+
+[features]
+# Check JWT access tokens against an issuer's published keys.
+jwt = ["dep:jsonwebtoken"]
+
+[dependencies]
+mcp_rs.workspace = true
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"], optional = true }
+serde = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+aws-lc-rs = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[[test]]
+name = "jwt"
+required-features = ["jwt"]
