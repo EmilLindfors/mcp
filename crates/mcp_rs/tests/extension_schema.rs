@@ -412,3 +412,60 @@ fn the_ph_meter_conforms() {
     DAY.set(20_809 + 31);
     assert_eq!(s.state()["calibration"]["ph"]["status"], "overdue");
 }
+
+#[test]
+fn the_eye_conforms() {
+    use spectral_eye::Eye;
+    use spectral_eye::sim::{Object, room};
+
+    let (world, sensor) = room();
+    let mut s = Session {
+        host: Host::new(Eye::new(sensor)),
+        now: 0,
+    };
+    let wait = |s: &mut Session<_>| {
+        for _ in 0..500 {
+            s.now += 10;
+            world.borrow_mut().now_ms = s.now;
+            s.host.poll(s.now);
+        }
+    };
+    wait(&mut s);
+    s.definitions();
+    for (point, object) in [("empty", None), ("white", Some(Object::White))] {
+        world.borrow_mut().object = object;
+        let params = json!({"name": "calibrate", "arguments": {"point": point}});
+        let asked = s.send("tools/call", params.clone(), Some(json!({})));
+        assert_eq!(asked["resultType"], "input_required");
+        // The person approves.
+        let mut params = params;
+        let id = asked["inputRequests"]
+            .as_object()
+            .and_then(|requests| requests.keys().next())
+            .unwrap();
+        params["inputResponses"] = json!({id: {"action": "accept", "content": {"approve": true}}});
+        params["requestState"] = asked["requestState"].clone();
+        let started = s.send("tools/call", params, Some(json!({})));
+        let meta = &started["_meta"][EXTENSION_ID];
+        check("ResultMeta", meta);
+        assert_eq!(meta["outcome"], "applied", "{started}");
+        let state = &started["structuredContent"];
+        check("State", state);
+        assert_eq!(state["calibration"]["look"], json!({"status": "unknown"}));
+        // The lamp is in use, so nothing can look.
+        let e = s.ext("look", json!({}), json!({}));
+        assert_eq!(e["reason"], "deferred");
+        assert!(e["retryAfterMs"].as_u64().unwrap() > 0 && e.get("outcome").is_none());
+        wait(&mut s);
+    }
+    world.borrow_mut().object = Some(Object::Red);
+    // Looking is no action, so it has no outcome.
+    assert_eq!(s.ext("look", json!({}), json!({})), json!({}));
+    wait(&mut s);
+    let state = s.state();
+    assert_eq!(state["look"]["seen"], "object");
+    assert_eq!(
+        state["calibration"]["look"],
+        json!({"status": "calibrated", "points": [0, 100]})
+    );
+}

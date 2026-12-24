@@ -441,10 +441,11 @@ and units.
 
 ## Reference implementation
 
-This repository has three devices: a light with a sensor, a heat pump that can
-never confirm anything, and a pH meter that reports its calibration. All run as
-simulators. There are two servers for 2026-07-28, and the pH meter only runs
-behind the second. See [the implementation notes](../docs/implementation.md).
+This repository has four devices: a light with a sensor, a heat pump that can
+never confirm anything, a pH meter that reports its calibration, and an eye that
+tells colours. All run as simulators. There are two servers for 2026-07-28, and the
+pH meter and the eye only run behind the second. See
+[the implementation notes](../docs/implementation.md).
 
 - `interop/rmcp-server` is built on `rmcp`, the official Rust SDK, without
   changing the SDK. The SDK's parser keeps the last of two equal names in a JSON

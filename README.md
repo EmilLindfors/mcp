@@ -42,6 +42,7 @@ across resets.
 | [`atlas-ezo`](crates/atlas-ezo) | Atlas Scientific EZO circuits over I2C, without waiting for them. Has simulated ones for tests |
 | [`board-setup`](crates/board-setup) | Gives a board its WiFi network over USB, and lets it make its own TLS key and token |
 | [`ph-meter`](crates/ph-meter) | A pH meter that also says when its probe was calibrated, and how |
+| [`spectral-eye`](crates/spectral-eye) | An eye: sees the light in the room, and with its own lamp the colour of what is in front of it. Knows when it can't see. Only simulated so far |
 | [`i2c-bench`](crates/i2c-bench) | Tools for setting up I2C sensors over MCP: find them, watch their readings and calibrate them. Knows the Atlas Scientific EZO circuits |
 | [`firmware/esp32c6-light`](firmware/esp32c6-light) | ESP32-C6 firmware: onboard WS2812 + optional BH1750, by itself over WiFi or through `mcp-gateway` over USB (builds; not yet run on hardware) |
 | [`heatpump`](crates/heatpump) | Second test device: an IR heat pump that never acknowledges. Exercises outcome `unknown`, state that stays `unverified`, dry-run, leases and compressor protection with a mock IR sink |

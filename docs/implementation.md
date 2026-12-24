@@ -13,7 +13,7 @@ this implementation.
 | The same on the official Rust SDK | `interop/rmcp-server` | Host (`std`) |
 | Serial link to a device | `mcp-gateway`, `mcp-serial` | Host, device |
 | Tool descriptions, validation, policy | `mcp-device` | Device (`no_std`, no heap) |
-| Devices | `rgb-light`, `heatpump` | Device or simulator |
+| Devices | `rgb-light`, `heatpump`, `ph-meter`, `spectral-eye` | Device or simulator |
 
 One static tool table drives argument checking, the policy guard and the
 `tools/list` JSON. The device writes its structured result once, as JSON text.
@@ -164,6 +164,9 @@ with the same arguments and controls, once.
 - **[pH meter](../crates/ph-meter):** only measures, so `verification` is always
   `unverified`. It reports how its probe was calibrated, and forgets the date if
   it can't be sure that it still applies.
+- **[Eye](../crates/spectral-eye):** only measures too. It checks itself with the
+  flash of its own lamp, and says `nothing` only if it would have seen something.
+  `look` counts as `observe`, although it lights that lamp for a moment.
 
 The light and the heat pump emit `lease_expired` when a lease ends and `restore_failed` for each
 failed attempt.
@@ -227,10 +230,12 @@ output schema and the extension's schema.
 ## Next steps
 
 1. Run the light on an ESP32 with a BH1750 or photoresistor, over WiFi and USB.
-2. Measure how long TLS takes on the chip. If it's too slow, let a connection
+2. Run the eye on a board with an AS7343. Then tell clients when what it sees
+   changes, which needs subscriptions.
+3. Measure how long TLS takes on the chip. If it's too slow, let a connection
    carry several requests.
-3. Discuss the extension with an MCP working or interest group. Tool
+4. Discuss the extension with an MCP working or interest group. Tool
    Annotations and Triggers & Events are closest. Every official extension
    needs such a group.
-4. If it becomes official: move to the `io.modelcontextprotocol` prefix and the
+5. If it becomes official: move to the `io.modelcontextprotocol` prefix and the
    Apache 2.0 licence. This repository uses MIT.

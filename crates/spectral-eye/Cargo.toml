@@ -1,0 +1,29 @@
+[package]
+name = "spectral-eye"
+description = "An eye for agents as an MCP device: a spectral sensor with its own lamp, plus a host simulator (no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+# Host-side simulated room, objects and sensor (std).
+sim = []
+
+[dependencies]
+mcp-device.workspace = true
+
+[dev-dependencies]
+mcp_rs = { workspace = true, features = ["std"] }
+serde_json = "1"
+
+[[example]]
+name = "eye_stdio"
+required-features = ["sim"]
+
+[[test]]
+name = "eye"
+required-features = ["sim"]

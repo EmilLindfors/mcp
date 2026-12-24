@@ -10,6 +10,7 @@ members = [
     "crates/board-setup",
     "crates/ph-meter",
     "crates/rgb-light",
+    "crates/spectral-eye",
     "crates/atlas-ezo",
     "crates/i2c-bench",
     "crates/mcp-serial",
