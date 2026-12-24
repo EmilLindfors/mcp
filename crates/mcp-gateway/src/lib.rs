@@ -4,8 +4,8 @@
 //! [`mcp_rs::host`] can serve it to MCP clients. The device speaks the
 //! [`mcp_serial`] binary binding; the gateway:
 //!
-//! - checks the device's tool-table digest against the description it was
-//!   built with, and refuses to start on a mismatch (firmware drift);
+//! - finds the device's tool table by its digest among those it was built with,
+//!   and refuses to start if there is none (firmware drift);
 //! - forwards calls, including idempotency keys, dry-run and a person's
 //!   confirmation (which [`mcp_rs::host`] obtained through `input_required`);
 //! - reports an actuating call without a conclusive reply as outcome `unknown`
@@ -32,12 +32,12 @@ pub enum GatewayError {
     Io(io::Error),
     /// No answer to `server/discover`.
     NoAnswer,
-    /// The device runs firmware built from a different tool description.
+    /// The device runs firmware with tools that this gateway wasn't built with.
     Drift {
+        /// What the device calls itself.
+        name: String,
         /// Digest the device reported.
-        device: u64,
-        /// Digest of the description this gateway was built with.
-        expected: u64,
+        digest: u64,
     },
 }
 
@@ -46,9 +46,9 @@ impl fmt::Display for GatewayError {
         match self {
             GatewayError::Io(e) => write!(f, "serial I/O: {e}"),
             GatewayError::NoAnswer => f.write_str("the device did not answer server/discover"),
-            GatewayError::Drift { device, expected } => write!(
+            GatewayError::Drift { name, digest } => write!(
                 f,
-                "tool description mismatch: device {device:016x}, gateway {expected:016x}; rebuild one of them"
+                "this gateway doesn't know the tools of {name} ({digest:016x}); build it and the firmware from the same version"
             ),
         }
     }
@@ -76,15 +76,16 @@ pub struct SerialDevice<P> {
 }
 
 impl<P: Read + Write> SerialDevice<P> {
-    /// Attach: send `server/discover` and check the tool-table digest.
+    /// Attach: send `server/discover` and find the table with the device's digest
+    /// among those in `known`.
     pub fn connect(
         port: P,
-        tools: &'static [Tool],
+        known: &[&'static [Tool]],
         timeout: Duration,
     ) -> Result<Self, GatewayError> {
         let mut d = SerialDevice {
             port,
-            tools,
+            tools: &[],
             name: "device",
             version: "?",
             rx: Deframer::new(),
@@ -103,13 +104,10 @@ impl<P: Read + Write> SerialDevice<P> {
                 digest,
                 ..
             }) => {
-                let expected = table_digest(tools);
-                if digest != expected {
-                    return Err(GatewayError::Drift {
-                        device: digest,
-                        expected,
-                    });
-                }
+                let Some(tools) = known.iter().find(|tools| table_digest(tools) == digest) else {
+                    return Err(GatewayError::Drift { name, digest });
+                };
+                d.tools = tools;
                 d.name = Box::leak(name.into_boxed_str());
                 d.version = Box::leak(version.into_boxed_str());
                 Ok(d)

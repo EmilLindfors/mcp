@@ -22,6 +22,8 @@ use rgb_light::{RgbLight, TOOLS};
 use serde_json::{Value, json};
 
 const N: usize = 1024;
+/// The tools of another device.
+static ONLY_SET: [mcp_device::Tool; 1] = [rgb_light::SET_LIGHT];
 
 struct FakePort {
     light: RgbLight<SimLed, SimSensor>,
@@ -120,15 +122,15 @@ fn connect() -> (Rig, SerialDevice<FakePort>) {
     let (rig, p) = port();
     (
         rig,
-        SerialDevice::connect(p, TOOLS, Duration::from_millis(200)).expect("connects"),
+        SerialDevice::connect(p, &[&ONLY_SET, TOOLS], Duration::from_millis(200))
+            .expect("connects"),
     )
 }
 
 #[test]
 fn connect_checks_the_tool_digest() {
     let (_, p) = port();
-    static ONLY_SET: [mcp_device::Tool; 1] = [rgb_light::SET_LIGHT];
-    match SerialDevice::connect(p, &ONLY_SET, Duration::from_millis(200)) {
+    match SerialDevice::connect(p, &[&ONLY_SET], Duration::from_millis(200)) {
         Err(GatewayError::Drift { .. }) => {}
         other => panic!("expected drift, got {:?}", other.err()),
     }

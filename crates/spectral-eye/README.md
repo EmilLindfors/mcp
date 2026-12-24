@@ -24,8 +24,9 @@ model can use it.
 }
 ```
 
-Status: tested with a simulated sensor, **not yet with a real one**. There is no
-firmware for it yet. A board needs an implementation of the `Sensor` trait.
+Status: tested with a simulated sensor, **not yet with a real one**. There is
+[firmware for the RP2350](../../firmware/rp2350-eye). Another board or sensor needs an
+implementation of the `Sensor` trait.
 
 ## Knowing when it can't see
 

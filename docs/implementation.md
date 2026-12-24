@@ -183,8 +183,8 @@ version negotiation, resource registry or JSON parser.
   reserved: `_idem` (integer) and `_confirmed` (boolean) come from the gateway.
 - At connection time the gateway compares a digest of the tool table: names,
   IDs, safety, dry-run, idempotence and input limits, but not lease policy,
-  intervals or outputs. A match doesn't authenticate the firmware or detect a
-  later swap.
+  intervals or outputs. It knows the light and the eye. A match doesn't
+  authenticate the firmware or detect a later swap.
 - If no conclusive reply arrives, an action ends as `unknown`. A read or
   preview fails instead, since it can't have had an effect.
 - Anyone who can write to the bus can claim that a call was confirmed. Use a
@@ -230,8 +230,8 @@ output schema and the extension's schema.
 ## Next steps
 
 1. Run the light on an ESP32 with a BH1750 or photoresistor, over WiFi and USB.
-2. Run the eye on a board with an AS7343. Then tell clients when what it sees
-   changes, which needs subscriptions.
+2. Run the [eye](../firmware/rp2350-eye) on an RP2350 with an AS7343. Then
+   tell clients when what it sees changes, which needs subscriptions.
 3. Measure how long TLS takes on the chip. If it's too slow, let a connection
    carry several requests.
 4. Discuss the extension with an MCP working or interest group. Tool

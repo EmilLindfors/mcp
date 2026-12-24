@@ -1,7 +1,7 @@
 //! `mcp-gateway --port /dev/ttyACM0`
 //!
-//! Serves the RGB light firmware on a serial port as an MCP server on
-//! stdio. Add it to an MCP client, for example:
+//! Serves a device on a serial port as an MCP server on stdio: the RGB light or
+//! the spectral eye. Add it to an MCP client, for example:
 //!
 //! ```sh
 //! claude mcp add esp32-light -- /path/to/mcp-gateway --port /dev/ttyACM0
@@ -43,8 +43,8 @@ fn main() {
             std::process::exit(1);
         });
 
-    let device = match SerialDevice::connect(serial, rgb_light::TOOLS, Duration::from_millis(1_500))
-    {
+    let known = [rgb_light::TOOLS, spectral_eye::TOOLS];
+    let device = match SerialDevice::connect(serial, &known, Duration::from_millis(1_500)) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("[gateway] {e}");

@@ -14,6 +14,7 @@ mcp-device.workspace = true
 mcp-serial = { path = "../mcp-serial", features = ["host"] }
 mcp_rs = { workspace = true, features = ["std"] }
 rgb-light = { path = "../rgb-light" }
+spectral-eye = { path = "../spectral-eye" }
 serialport = { version = "4", default-features = false }
 
 [dev-dependencies]

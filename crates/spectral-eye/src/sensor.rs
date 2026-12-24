@@ -35,6 +35,15 @@ impl Gain {
     /// 2048x.
     pub const MAX: Gain = Gain(RATIOS.len() as u8 - 1);
 
+    /// The step with this number, if there is one.
+    pub const fn new(step: u8) -> Option<Gain> {
+        if step <= Gain::MAX.0 {
+            Some(Gain(step))
+        } else {
+            None
+        }
+    }
+
     /// Number of the step, as the chip counts them.
     pub const fn step(self) -> u8 {
         self.0

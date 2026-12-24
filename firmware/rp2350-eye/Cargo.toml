@@ -1,0 +1,43 @@
+[package]
+name = "rp2350-eye"
+description = "RP2350 firmware: the spectral eye with an AS7343 sensor, over USB"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "rp2350-eye"
+test = false
+
+[dependencies]
+as7343 = { path = "../../../as7343-rs", default-features = false, features = ["blocking"] }
+embedded-hal = "1"
+spectral-eye = { path = "../../crates/spectral-eye" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+cortex-m = { version = "0.7", features = ["inline-asm"] }
+cortex-m-rt = "0.7"
+embassy-executor = { version = "0.10", features = ["executor-thread", "platform-cortex-m"] }
+embassy-futures = "0.1"
+embassy-rp = { version = "0.10", features = ["binary-info", "critical-section-impl", "rp235xa", "time-driver"] }
+embassy-time = "0.5"
+embassy-usb = "0.6"
+embedded-hal-async = "1"
+mcp-device = { path = "../../crates/mcp-device" }
+mcp-serial = { path = "../../crates/mcp-serial" }
+static_cell = "2"
+
+[dev-dependencies]
+mcp-device = { path = "../../crates/mcp-device" }
+serde_json = "1"
+spectral-eye = { path = "../../crates/spectral-eye", features = ["sim"] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = 2
+
+[profile.dev]
+opt-level = "s"
