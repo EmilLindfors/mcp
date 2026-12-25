@@ -6,7 +6,6 @@ use std::rc::Rc;
 
 use atlas_ezo::sim::{self as ezo, SimBus};
 use mcp_rs::Server;
-use mcp_rs::mcp_device::device::Device;
 use ph_meter::{Config, Memory, PhMeter, RECORD};
 use rgb_light::RgbLight;
 use rgb_light::sim::{Fault, Room, SimLed, SimSensor, room};
@@ -114,10 +113,10 @@ pub extern "C" fn handle(length: usize, now_ms: f64) -> usize {
 pub extern "C" fn poll(now_ms: f64) {
     let (now, mut event) = (now_ms as u64, String::new());
     DEMO.with_borrow_mut(|demo| match demo {
-        Demo::Lamp(_, server) => server.device_mut().poll(now, &mut event),
+        Demo::Lamp(_, server) => server.poll(now, &mut event),
         Demo::Meter(world, server) => {
             world.borrow_mut().now_ms = now;
-            server.device_mut().poll(now, &mut event)
+            server.poll(now, &mut event)
         }
     });
 }

@@ -54,7 +54,11 @@ program can use it at a time. After you have unplugged the board, reconnect the 
 with `/mcp`.
 
 Then ask Claude to calibrate the eye. See [how](../../crates/spectral-eye/README.md#calibrate),
-and what the eye can't notice.
+and what the eye can't notice. It can also [wake
+Claude](../../crates/spectral-eye/README.md#wake-an-agent) when the light changes.
+
+If the gateway says that it doesn't know the tools and events, the firmware is from another
+version. Build and flash it again.
 
 ## Things to check on first run
 
@@ -65,6 +69,8 @@ and what the eye can't notice.
 - **No `flicker_hz`?** The datasheet doesn't say how long the sensor needs to find
   flicker. So the detector runs between the measurements, up to a second. The value is
   missing right after a `look`, and when it's dark.
+- **Too many `light_changed` events, or none?** The limits are at the top of
+  `crates/spectral-eye/src/lib.rs`. They come from the simulator.
 - **`lux` is off?** Chips differ by up to a quarter, and a window in front of the sensor
   takes some light away.
 

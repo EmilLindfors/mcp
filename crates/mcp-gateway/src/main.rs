@@ -43,7 +43,10 @@ fn main() {
             std::process::exit(1);
         });
 
-    let known = [rgb_light::TOOLS, spectral_eye::TOOLS];
+    let known = [
+        (rgb_light::TOOLS, [].as_slice()),
+        (spectral_eye::TOOLS, spectral_eye::EVENTS),
+    ];
     let device = match SerialDevice::connect(serial, &known, Duration::from_millis(1_500)) {
         Ok(d) => d,
         Err(e) => {

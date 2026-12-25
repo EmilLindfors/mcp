@@ -1,11 +1,11 @@
 //! # mcp-gateway
 //!
-//! Presents a device on a serial link as an [`mcp_device::Device`], so
+//! Presents a device on a serial link as an [`mcp_device::device::Device`], so
 //! [`mcp_rs::host`] can serve it to MCP clients. The device speaks the
 //! [`mcp_serial`] binary binding; the gateway:
 //!
-//! - finds the device's tool table by its digest among those it was built with,
-//!   and refuses to start if there is none (firmware drift);
+//! - finds the device's tools and events by their digest among those it was built
+//!   with, and refuses to start if there is none (firmware drift);
 //! - forwards calls, including idempotency keys, dry-run and a person's
 //!   confirmation (which [`mcp_rs::host`] obtained through `input_required`);
 //! - reports an actuating call without a conclusive reply as outcome `unknown`
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use dcp_wire::cobs::Deframer;
 use mcp_device::Outcome;
-use mcp_device::desc::{Tool, table_digest};
+use mcp_device::desc::{Event, Tool, digest};
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
 use mcp_device::validate::{ArgValue, Reject};
@@ -32,7 +32,7 @@ pub enum GatewayError {
     Io(io::Error),
     /// No answer to `server/discover`.
     NoAnswer,
-    /// The device runs firmware with tools that this gateway wasn't built with.
+    /// The device runs firmware with tools or events that this gateway wasn't built with.
     Drift {
         /// What the device calls itself.
         name: String,
@@ -48,7 +48,7 @@ impl fmt::Display for GatewayError {
             GatewayError::NoAnswer => f.write_str("the device did not answer server/discover"),
             GatewayError::Drift { name, digest } => write!(
                 f,
-                "this gateway doesn't know the tools of {name} ({digest:016x}); build it and the firmware from the same version"
+                "this gateway doesn't know the tools and events of {name} ({digest:016x}); build it and the firmware from the same version"
             ),
         }
     }
@@ -62,10 +62,13 @@ impl From<io::Error> for GatewayError {
     }
 }
 
+/// The tools and events of one kind of device.
+pub type Kind = (&'static [Tool], &'static [Event]);
+
 /// A device reached over a byte stream with a read timeout.
 pub struct SerialDevice<P> {
     port: P,
-    tools: &'static [Tool],
+    kind: Kind,
     name: &'static str,
     version: &'static str,
     rx: Deframer<4096>,
@@ -76,16 +79,12 @@ pub struct SerialDevice<P> {
 }
 
 impl<P: Read + Write> SerialDevice<P> {
-    /// Attach: send `server/discover` and find the table with the device's digest
-    /// among those in `known`.
-    pub fn connect(
-        port: P,
-        known: &[&'static [Tool]],
-        timeout: Duration,
-    ) -> Result<Self, GatewayError> {
+    /// Attach: send `server/discover` and find the device's digest among those of
+    /// `known`.
+    pub fn connect(port: P, known: &[Kind], timeout: Duration) -> Result<Self, GatewayError> {
         let mut d = SerialDevice {
             port,
-            tools: &[],
+            kind: (&[], &[]),
             name: "device",
             version: "?",
             rx: Deframer::new(),
@@ -101,13 +100,19 @@ impl<P: Read + Write> SerialDevice<P> {
             Some(Incoming::Discover {
                 name,
                 version,
-                digest,
+                digest: reported,
                 ..
             }) => {
-                let Some(tools) = known.iter().find(|tools| table_digest(tools) == digest) else {
-                    return Err(GatewayError::Drift { name, digest });
+                let known = known
+                    .iter()
+                    .find(|(tools, events)| digest(tools, events) == reported);
+                let Some(kind) = known else {
+                    return Err(GatewayError::Drift {
+                        name,
+                        digest: reported,
+                    });
                 };
-                d.tools = tools;
+                d.kind = *kind;
                 d.name = Box::leak(name.into_boxed_str());
                 d.version = Box::leak(version.into_boxed_str());
                 Ok(d)
@@ -233,7 +238,11 @@ fn outcome(s: &str) -> Outcome {
 
 impl<P: Read + Write> Device for SerialDevice<P> {
     fn tools(&self) -> &'static [Tool] {
-        self.tools
+        self.kind.0
+    }
+
+    fn events(&self) -> &'static [Event] {
+        self.kind.1
     }
 
     fn info(&self) -> (&'static str, &'static str) {
@@ -248,7 +257,8 @@ impl<P: Read + Write> Device for SerialDevice<P> {
         out: &mut dyn fmt::Write,
     ) -> Result<Outcome, CallError> {
         let t = *self
-            .tools
+            .kind
+            .0
             .iter()
             .find(|t| t.name == tool)
             .ok_or(CallError::UnknownTool)?;

@@ -81,7 +81,7 @@ mod mcp {
         let mut now = 0;
         loop {
             now += 1;
-            let _ = server.device_mut().poll(now, &mut Tx);
+            let _ = server.poll(now, &mut Tx);
             request.space()[0] = super::rx();
             let _ = match request.received(1, &config) {
                 Progress::More => continue,

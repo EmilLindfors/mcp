@@ -44,7 +44,7 @@ device's state.
   network, also without the token, can keep others out by connecting again and
   again. The light itself goes on.
 
-The server with the light takes 107 KB of flash on the ESP32-C6's processor and 85 KB
+The server with the light takes 108 KB of flash on the ESP32-C6's processor and 87 KB
 on a Cortex-M0+, without WiFi and TLS. To measure it:
 
 ```sh
@@ -85,7 +85,32 @@ The server supports 2026-07-28 and, through `initialize`, 2025-11-25,
 - An unknown resource gives `-32002` instead of `-32602`.
 
 `device://local/state` maps to a parameterless, read-only `read_state` tool.
-Device events go to stderr. There are no subscriptions.
+There are no resource subscriptions. Device events go to stderr, and those that a
+device declares also to clients that ask for them:
+
+## Events
+
+An agent doesn't have to keep looking. The server supports the
+[events extension](https://github.com/modelcontextprotocol/ext-events) (beta) for
+2026-07-28. The client polls, and the agent only wakes when something has happened.
+
+- **Only polling**, not `events/stream` or webhooks. A poll is a normal request, so it
+  needs no open connection and works the same over stdio, HTTP and USB. The server
+  suggests one every second, or every five over HTTP, where each needs a connection.
+- **The last 4 events are kept**, for all clients together. The cursor says how far a
+  client has read. One that falls behind, or comes back after a restart, gets
+  `truncated: true` and what is left.
+- **Silence means that nothing happened.** Each poll also reads the state. If the device
+  doesn't answer, the poll fails, so an agent doesn't wait for a device that is broken.
+- **Events need a date.** On a microcontroller, the server only offers them if it's
+  given a clock with `Server::with_clock`.
+- **Older firmware is refused** by `mcp-gateway` if it doesn't have the events that the
+  gateway would offer.
+
+Only the [eye](../crates/spectral-eye/README.md#wake-an-agent) declares an event so far.
+The messages were checked against the extension's JSON schema. Claude Code 2.1.358
+connects with 2026-07-28, but nobody has subscribed with it yet: it only offers that
+in a local terminal session.
 
 ## On the official SDK
 
@@ -182,7 +207,7 @@ version negotiation, resource registry or JSON parser.
   the name). A preview is its own kind. Argument names starting with `_` are
   reserved: `_idem` (integer) and `_confirmed` (boolean) come from the gateway.
 - At connection time the gateway compares a digest of the tool table: names,
-  IDs, safety, dry-run, idempotence and input limits, but not lease policy,
+  IDs, safety, dry-run, idempotence and input limits, and the names of the events, but not lease policy,
   intervals or outputs. It knows the light and the eye. A match doesn't
   authenticate the firmware or detect a later swap.
 - If no conclusive reply arrives, an action ends as `unknown`. A read or
@@ -230,8 +255,8 @@ output schema and the extension's schema.
 ## Next steps
 
 1. Run the light on an ESP32 with a BH1750 or photoresistor, over WiFi and USB.
-2. Run the [eye](../firmware/rp2350-eye) on an RP2350 with an AS7343. Then
-   tell clients when what it sees changes, which needs subscriptions.
+2. Run the [eye](../firmware/rp2350-eye) on an RP2350 with an AS7343, and let it
+   wake Claude Code.
 3. Measure how long TLS takes on the chip. If it's too slow, let a connection
    carry several requests.
 4. Discuss the extension with an MCP working or interest group. Tool

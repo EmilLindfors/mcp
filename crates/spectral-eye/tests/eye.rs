@@ -415,3 +415,118 @@ fn each_look_ends_with_an_event() {
     s.calibrate("empty");
     assert_eq!(s.events, ["look", "calibration"]);
 }
+
+/// The event since the last call. There must be at most one.
+fn light_changed(s: &mut Setup, ms: u64) -> Option<Value> {
+    let mut found = None;
+    for _ in 0..ms / 10 {
+        s.now += 10;
+        s.room.borrow_mut().now_ms = s.now;
+        let mut out = String::new();
+        if s.eye.poll(s.now, &mut out) == Some("light_changed") {
+            assert!(found.is_none(), "twice");
+            found = Some(serde_json::from_str(&out).unwrap());
+        }
+    }
+    found
+}
+
+fn change(s: &mut Setup, ms: u64, change: impl FnOnce(&mut World)) -> Option<Value> {
+    change(&mut s.room.borrow_mut());
+    light_changed(s, ms)
+}
+
+#[test]
+fn a_lamp_that_goes_on_or_off_is_an_event() {
+    for light in LIGHTS {
+        let mut s = new();
+        s.set(|w| (w.light, w.lux) = (light, 0.5));
+        light_changed(&mut s, 20_000);
+        let event = change(&mut s, 4000, |w| w.lux = 100.0).expect("on");
+        assert_eq!(event["previous_light"], "dark");
+        assert!(
+            (90..110).contains(&event["lux"].as_i64().unwrap()),
+            "{event}"
+        );
+        assert_eq!(s.state()["light"], event["light"]);
+        light_changed(&mut s, 10_000);
+        let event = change(&mut s, 4000, |w| w.lux = 0.0).expect("off");
+        assert_eq!(event["light"], "dark");
+        assert!(event["lux"].as_f64().unwrap() < 0.3, "{event}");
+    }
+}
+
+#[test]
+fn another_kind_of_light_is_an_event() {
+    let mut s = new();
+    s.set(|w| (w.light, w.lux) = (Light::Daylight, 200.0));
+    light_changed(&mut s, 20_000);
+    for (light, name) in [
+        (Light::Led, "led_or_fluorescent"),
+        (Light::Incandescent, "incandescent"),
+        (Light::Daylight, "daylight"),
+    ] {
+        let event = change(&mut s, 20_000, |w| w.light = light).expect(name);
+        assert_eq!(event["light"], name);
+    }
+}
+
+#[test]
+fn small_or_short_changes_are_no_event() {
+    let mut s = new();
+    s.set(|w| (w.light, w.lux) = (Light::Daylight, 200.0));
+    light_changed(&mut s, 20_000);
+    assert_eq!(light_changed(&mut s, 60_000), None);
+    for lux in [100.0, 390.0, 200.0] {
+        assert_eq!(change(&mut s, 20_000, |w| w.lux = lux), None, "{lux}");
+    }
+    // Someone walks past.
+    for _ in 0..20 {
+        assert_eq!(change(&mut s, 1000, |w| w.covered = true), None);
+        assert_eq!(change(&mut s, 3000, |w| w.covered = false), None);
+    }
+    // Its own lamp.
+    for _ in 0..5 {
+        s.call("look", None, CallMeta::default()).unwrap();
+        assert_eq!(light_changed(&mut s, 5000), None);
+    }
+}
+
+/// Only what is left after a while counts, so that an agent isn't woken all the time.
+#[test]
+fn events_keep_their_distance() {
+    let mut s = new();
+    s.set(|w| w.lux = 200.0);
+    light_changed(&mut s, 20_000);
+    assert!(change(&mut s, 3000, |w| w.lux = 0.0).is_some());
+    assert_eq!(change(&mut s, 3000, |w| w.lux = 200.0), None, "too soon");
+    let event = light_changed(&mut s, 10_000).expect("later");
+    assert_eq!(event["previous_light"], "dark");
+
+    assert!(change(&mut s, 13_000, |w| w.lux = 0.0).is_some());
+    assert!(change(&mut s, 13_000, |w| w.lux = 200.0).is_some());
+}
+
+/// Dusk, from 10 000 lux to nothing.
+#[test]
+fn slow_changes_are_reported_now_and_then() {
+    let mut s = new();
+    s.set(|w| w.lux = 10_000.0);
+    light_changed(&mut s, 20_000);
+    let (mut lux, mut events) = (10_000.0, vec![]);
+    while lux > 0.1 {
+        lux *= 0.97;
+        events.extend(change(&mut s, 5000, |w| w.lux = lux));
+    }
+    assert!((7..=9).contains(&events.len()), "{events:?}");
+    assert_eq!(events.last().unwrap()["light"], "dark");
+}
+
+#[test]
+fn a_silent_sensor_is_no_event() {
+    let mut s = new();
+    light_changed(&mut s, 20_000);
+    assert_eq!(change(&mut s, 30_000, |w| w.fault = Fault::NoAnswer), None);
+    assert!(s.try_state().is_err());
+    assert_eq!(change(&mut s, 30_000, |w| w.fault = Fault::None), None);
+}

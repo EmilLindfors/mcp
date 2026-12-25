@@ -427,9 +427,9 @@ Checked in December 2026. The drafts can change.
 - **[Tasks](https://github.com/modelcontextprotocol/ext-tasks)** follow work
   that takes a long time. Here the call is finished and the evidence comes
   later. A device can use both.
-- **[Events](https://github.com/modelcontextprotocol/ext-events)** could tell
-  the client when `verification` or the state changes. This revision only
-  supports reading.
+- **[Events](https://github.com/modelcontextprotocol/ext-events)** can tell
+  the client when `verification` or the state changes. This extension only
+  covers reading. A server can support both, as the eye below does.
 - **[Request idempotency (SEP-3182)](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3182)**
   was closed without being adopted. If the core gets a key, this extension
   should use it.

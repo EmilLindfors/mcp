@@ -13,8 +13,8 @@ use std::time::Duration;
 use json_host::JsonHost;
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::validate::ArgValue::Int;
-use mcp_device::{EXTENSION_ID, Outcome};
-use mcp_gateway::{GatewayError, SerialDevice};
+use mcp_device::{ArgValue, EXTENSION_ID, Event, Outcome, Tool};
+use mcp_gateway::{GatewayError, Kind, SerialDevice};
 use mcp_rs::host::Host;
 use mcp_serial::DeviceLink;
 use rgb_light::sim::{Fault, Room, SimLed, SimSensor, room};
@@ -25,8 +25,10 @@ const N: usize = 1024;
 /// The tools of another device.
 static ONLY_SET: [mcp_device::Tool; 1] = [rgb_light::SET_LIGHT];
 
-struct FakePort {
-    light: RgbLight<SimLed, SimSensor>,
+type Light = RgbLight<SimLed, SimSensor>;
+
+struct FakePort<D = Light> {
+    device: D,
     link: DeviceLink<N>,
     out: VecDeque<u8>,
     clock: Rc<Cell<u64>>,
@@ -35,7 +37,7 @@ struct FakePort {
     fail_flush: Rc<Cell<bool>>,
 }
 
-impl Write for FakePort {
+impl<D: Device> Write for FakePort<D> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.drop_calls.get() {
             return Ok(buf.len());
@@ -44,7 +46,7 @@ impl Write for FakePort {
         for &b in buf {
             if let Some(n) = self
                 .link
-                .push(&mut self.light, b, self.clock.get(), &mut out)
+                .push(&mut self.device, b, self.clock.get(), &mut out)
             {
                 if !self.mute.get() {
                     self.out.extend(&out[..n]);
@@ -62,12 +64,12 @@ impl Write for FakePort {
     }
 }
 
-impl Read for FakePort {
+impl<D: Device> Read for FakePort<D> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // Every read lets 10 ms of device time pass.
         self.clock.set(self.clock.get() + 10);
         let mut ev = vec![0u8; DeviceLink::<N>::OUT_LEN];
-        if let Some(n) = self.link.poll(&mut self.light, self.clock.get(), &mut ev) {
+        if let Some(n) = self.link.poll(&mut self.device, self.clock.get(), &mut ev) {
             self.out.extend(&ev[..n]);
         }
         if self.out.is_empty() {
@@ -81,8 +83,8 @@ impl Read for FakePort {
     }
 }
 
-struct Rig {
-    world: Room,
+struct Rig<W = Room> {
+    world: W,
     clock: Rc<Cell<u64>>,
     mute: Rc<Cell<bool>>,
     drop_calls: Rc<Cell<bool>>,
@@ -93,6 +95,10 @@ fn port() -> (Rig, FakePort) {
     let (world, led, sensor) = room();
     let mut light = RgbLight::new(led, sensor);
     light.calibrate(&mut || {}).unwrap();
+    port_of(light, world)
+}
+
+fn port_of<D, W>(device: D, world: W) -> (Rig<W>, FakePort<D>) {
     let clock = Rc::new(Cell::new(0));
     let mute = Rc::new(Cell::new(false));
     let drop_calls = Rc::new(Cell::new(false));
@@ -107,7 +113,7 @@ fn port() -> (Rig, FakePort) {
     (
         rig,
         FakePort {
-            light,
+            device,
             link: DeviceLink::new(),
             out: VecDeque::new(),
             clock,
@@ -122,15 +128,19 @@ fn connect() -> (Rig, SerialDevice<FakePort>) {
     let (rig, p) = port();
     (
         rig,
-        SerialDevice::connect(p, &[&ONLY_SET, TOOLS], Duration::from_millis(200))
-            .expect("connects"),
+        SerialDevice::connect(
+            p,
+            &[(&ONLY_SET, &[]), (TOOLS, &[])],
+            Duration::from_millis(200),
+        )
+        .expect("connects"),
     )
 }
 
 #[test]
 fn connect_checks_the_tool_digest() {
     let (_, p) = port();
-    match SerialDevice::connect(p, &[&ONLY_SET], Duration::from_millis(200)) {
+    match SerialDevice::connect(p, &[(&ONLY_SET, &[])], Duration::from_millis(200)) {
         Err(GatewayError::Drift { .. }) => {}
         other => panic!("expected drift, got {:?}", other.err()),
     }
@@ -489,4 +499,102 @@ fn repeating_a_lost_call_with_its_key_acts_exactly_once() {
         assert_eq!(send(), Ok(Outcome::Applied));
         assert_eq!(rig.world.borrow().writes - before, 1);
     }
+}
+
+/// The eye, or with older firmware that doesn't report changes yet.
+struct Eye {
+    eye: spectral_eye::Eye<spectral_eye::sim::SimSensor>,
+    room: spectral_eye::sim::Room,
+    events: &'static [Event],
+}
+
+impl Device for Eye {
+    fn tools(&self) -> &'static [Tool] {
+        self.eye.tools()
+    }
+
+    fn events(&self) -> &'static [Event] {
+        self.events
+    }
+
+    fn info(&self) -> (&'static str, &'static str) {
+        self.eye.info()
+    }
+
+    fn call<'a>(
+        &mut self,
+        tool: &str,
+        args: &mut dyn Iterator<Item = (&'a str, ArgValue<'a>)>,
+        meta: CallMeta,
+        out: &mut dyn std::fmt::Write,
+    ) -> Result<Outcome, CallError> {
+        self.eye.call(tool, args, meta, out)
+    }
+
+    fn poll(&mut self, now_ms: u64, out: &mut dyn std::fmt::Write) -> Option<&'static str> {
+        self.room.borrow_mut().now_ms = now_ms;
+        self.eye.poll(now_ms, out)
+    }
+}
+
+const EYE: Kind = (spectral_eye::TOOLS, spectral_eye::EVENTS);
+
+fn eye(
+    events: &'static [Event],
+) -> (
+    Rig<spectral_eye::sim::Room>,
+    Result<SerialDevice<FakePort<Eye>>, GatewayError>,
+) {
+    let (room, sensor) = spectral_eye::sim::room();
+    let eye = Eye {
+        eye: spectral_eye::Eye::new(sensor),
+        room: room.clone(),
+        events,
+    };
+    let (rig, port) = port_of(eye, room);
+    (
+        rig,
+        SerialDevice::connect(port, &[EYE], Duration::from_millis(200)),
+    )
+}
+
+#[test]
+fn an_agent_can_wait_for_the_light_to_change() {
+    let (rig, device) = eye(spectral_eye::EVENTS);
+    let mut host = Host::new(device.expect("connects"));
+    let mut send = |ms: u64, method: &str, params: Value| {
+        let end = rig.clock.get() + ms;
+        while rig.clock.get() < end {
+            host.poll(rig.clock.get());
+        }
+        let mut params = params;
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        let message = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let reply = host.handle(&message, rig.clock.get()).unwrap();
+        assert!(reply["error"].is_null(), "{reply}");
+        reply["result"].clone()
+    };
+    rig.world.borrow_mut().lux = 200.0;
+    let types = send(20_000, "events/list", json!({}));
+    assert_eq!(types["events"][0]["name"], "light_changed");
+    let page = send(0, "events/poll", json!({"name": "light_changed"}));
+    assert_eq!(page["events"], json!([]));
+
+    rig.world.borrow_mut().lux = 0.0;
+    let params = json!({"name": "light_changed", "cursor": page["cursor"]});
+    let page = send(4000, "events/poll", params);
+    let event = &page["events"][0];
+    assert_eq!(event["data"]["light"], "dark");
+    assert_eq!(event["data"]["previous_lux"], 200);
+    assert_eq!(page["truncated"], false);
+}
+
+/// It would never report anything, and nobody would notice.
+#[test]
+fn firmware_without_the_events_is_refused() {
+    let (_, device) = eye(&[]);
+    assert!(matches!(device, Err(GatewayError::Drift { .. })));
 }

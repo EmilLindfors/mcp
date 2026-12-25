@@ -7,6 +7,9 @@
 //! - [`Server::handle`] takes one JSON-RPC message and returns a [`Reply`]. It
 //!   serves 2026-07-28 and older versions that start with `initialize`. Nothing
 //!   about a client is remembered, except questions that wait for a person.
+//! - [`Server::poll`] drives the device and keeps its latest events. Clients that
+//!   support the [events extension](https://github.com/modelcontextprotocol/ext-events)
+//!   ask for them, which can wake an agent.
 //! - [`http`] puts that behind Streamable HTTP. It works on bytes, so it runs
 //!   on any network stack.
 //! - `net` serves it on a microcontroller with `embassy-net`, if that feature is
@@ -22,6 +25,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod events;
 #[cfg(feature = "std")]
 pub mod host;
 pub mod http;
@@ -42,6 +46,8 @@ use core::fmt::{self, Write};
 pub const MODERN: &str = "2026-07-28";
 /// Older versions, which start with `initialize`.
 pub const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+/// The extension for events.
+pub const EVENTS_ID: &str = "io.modelcontextprotocol/events";
 /// The resource with the device's current state.
 pub const STATE_URI: &str = "device://local/state";
 

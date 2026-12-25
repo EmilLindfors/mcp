@@ -6,7 +6,7 @@ mod http;
 
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use mcp_device::device::Device;
 
@@ -24,7 +24,8 @@ impl<D: Device> Host<D> {
     /// Wrap a device.
     pub fn new(device: D) -> Self {
         let random = |bytes: &mut [u8]| getrandom::fill(bytes).expect("OS randomness");
-        Host(Server::new(device, random))
+        let unix_time = || Some(SystemTime::UNIX_EPOCH.elapsed().ok()?.as_secs());
+        Host(Server::new(device, random).with_clock(unix_time))
     }
 
     /// The wrapped device.
@@ -33,10 +34,10 @@ impl<D: Device> Host<D> {
     }
 
     /// Poll the device. When something happened, returns the event's name and a
-    /// JSON object that describes it.
+    /// JSON object that describes it. It's also kept for clients that ask for it.
     pub fn poll(&mut self, now_ms: u64) -> Option<(&'static str, String)> {
         let mut payload = String::new();
-        let name = self.device_mut().poll(now_ms, &mut payload)?;
+        let name = self.0.poll(now_ms, &mut payload)?;
         Some((name, payload))
     }
 

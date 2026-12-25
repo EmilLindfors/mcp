@@ -37,7 +37,7 @@ pub enum Incoming {
         name: String,
         /// Firmware version.
         version: String,
-        /// Tool-table digest.
+        /// Digest of its tools and events.
         digest: u64,
     },
     /// A tool result.

@@ -18,7 +18,7 @@
 //! | `event` | device → host | `{"e": name, "s": JSON}` |
 //!
 //! `tool_id` is DCP's CRC-16 of the tool name. A call to the reserved id
-//! [`DISCOVER_ID`] returns the device's name, version and tool-table digest,
+//! [`DISCOVER_ID`] returns the device's name, version and digest of its tools and events,
 //! so the gateway refuses to forward anything to firmware built from a
 //! different description.
 //!
@@ -35,13 +35,13 @@ pub mod host;
 use dcp_wire::cbor::{MapReader, MapWriter, Value};
 use dcp_wire::cobs::{Deframer, wrap};
 use dcp_wire::{Frame, HEADER_LEN, Header, Kind, Status, intent_id};
-use mcp_device::desc::table_digest;
+use mcp_device::desc::digest;
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
 use mcp_device::json::SliceWriter;
 use mcp_device::validate::ArgValue;
 
-/// Reserved tool id answering with name, version and tool-table digest.
+/// Reserved tool id answering with name, version and digest of its tools and events.
 pub const DISCOVER_ID: u16 = intent_id("server/discover");
 /// Reserved argument key: idempotency key (CBOR int).
 pub const KEY_IDEM: &str = "_idem";
@@ -170,7 +170,7 @@ fn handle<D: Device + ?Sized>(
 
     if h.intent_id == DISCOVER_ID {
         let (name, version) = dev.info();
-        let digest = table_digest(dev.tools());
+        let digest = digest(dev.tools(), dev.events());
         let mut hex = [0u8; 16];
         for (i, b) in digest.to_be_bytes().iter().enumerate() {
             hex[2 * i] = HEX[(b >> 4) as usize];

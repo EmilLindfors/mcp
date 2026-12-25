@@ -10,6 +10,8 @@ model can use it.
   something in front of the eye. That gives its colour, whatever the light in the room.
 - **`calibrate`** teaches the eye what "nothing" and white look like. A person must
   approve it.
+- **`light_changed`** is an event. It can [wake an agent](#wake-an-agent) when the light
+  in the room changes.
 
 ```json
 {
@@ -71,6 +73,38 @@ calibration when it restarts.
 The lamp flashes at most every 0.4 seconds, which is below the usual safety limit of
 three flashes a second. Only `look` and `calibrate` use it.
 
+## Wake an agent
+
+```json
+{"lux": 0.0, "light": "dark", "previous_lux": 200, "previous_light": "daylight"}
+```
+
+`light_changed` fires when the light gets three times brighter or darker, or comes from
+another kind of source, and stays like that for about two seconds.
+
+- **A lamp that goes on or off counts.** So does dusk, about once each time the light has
+  fallen to a third. Clouds usually don't, nor does someone who walks past.
+- **At most one event every 10 seconds**, because each may cost a turn of the agent. If
+  the light changes back sooner, there is none.
+- **It only notices light.** The lamp stays off until someone asks for a `look`. So an
+  object in front is noticed only if it shades the eye, and `look` then tells what it is.
+
+This is the MCP extension for [events](https://github.com/modelcontextprotocol/ext-events),
+which is in beta. In Claude Code it needs version 2.1.345 or later, a Pro, Max or Ultra
+plan and a session in a terminal on your own computer:
+
+```sh
+CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude
+```
+
+Then say what you want, for example: *Subscribe to light_changed of the eye. When it gets
+dark, look at what is in front.* See [the
+requirements](https://code.claude.com/docs/en/mcp#mcp-events) if Claude finds no events.
+**This hasn't been tried with Claude Code yet**, only with a test client.
+
+Claude acts on an event with the permissions that the session has. An event from the eye
+has only numbers and fixed words in it.
+
 ## Try it without hardware
 
 ```sh
@@ -82,4 +116,4 @@ claude mcp add eye --env EYE_SIM_ROOM=/tmp/room -- \
 
 Ask Claude to calibrate the eye. When it needs white paper, write `object white` to
 `/tmp/room`. Then try `object red`, `covered yes`, `lux 0` or `fault lamp`, and ask what
-it sees.
+it sees. `lux 0` is also a change that wakes a subscriber, after about three seconds.

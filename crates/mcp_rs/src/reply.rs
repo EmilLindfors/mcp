@@ -5,11 +5,12 @@ use core::fmt::{self, Display, Formatter, Write};
 use mcp_device::device::CallError;
 use mcp_device::guard::Decision;
 use mcp_device::json::{self, Escaper};
-use mcp_device::{EXTENSION_ID, Outcome, Tool};
+use mcp_device::{EXTENSION_ID, Event, Outcome, Tool};
 
+use crate::events::Page;
 use crate::json::Text;
 use crate::server::Question;
-use crate::{LEGACY, MODERN, STATE_URI};
+use crate::{EVENTS_ID, LEGACY, MODERN, STATE_URI};
 
 const LIST_TTL_MS: u64 = 3_600_000;
 
@@ -19,6 +20,7 @@ pub struct Reply<'a> {
     /// The ID as the client wrote it. Absent if it couldn't be read.
     pub(crate) id: Option<&'a str>,
     pub(crate) tools: &'static [Tool],
+    pub(crate) events: &'static [Event],
     pub(crate) info: (&'static str, &'static str),
     pub(crate) modern: bool,
     pub(crate) body: Body<'a>,
@@ -39,6 +41,11 @@ pub(crate) enum Body<'a> {
     Resources,
     Templates,
     Tools,
+    EventTypes,
+    Events {
+        page: Page<'a>,
+        wait_ms: u32,
+    },
     State(&'a str),
     Done {
         call: Call,
@@ -74,9 +81,13 @@ pub(crate) enum Fault<'a> {
     Control(Text<'a>),
     UnknownTool(Text<'a>),
     UnknownResource(Text<'a>),
+    UnknownEvent(Text<'a>),
+    /// A way to deliver events that isn't supported.
+    Delivery(&'static str),
     Version(Requested<'a>),
     Header(&'static str),
     NoState,
+    NoDate,
 }
 
 /// A version, from the message or from an HTTP header.
@@ -98,9 +109,11 @@ impl Fault<'_> {
             | Fault::Control(_)
             | Fault::UnknownTool(_)
             | Fault::UnknownResource(_) => -32602,
-            Fault::NoState => -32603,
+            Fault::NoState | Fault::NoDate => -32603,
             Fault::Header(_) => -32020,
             Fault::Version(_) => -32022,
+            Fault::UnknownEvent(_) => -32023,
+            Fault::Delivery(_) => -32026,
         }
     }
 
@@ -117,7 +130,10 @@ impl Fault<'_> {
             Fault::UnknownTool(name) => write!(f, "Unknown tool: {}", name.raw()),
             Fault::UnknownResource(_) => f.write_str("Resource not found"),
             Fault::Version(_) => f.write_str("Unsupported protocol version"),
+            Fault::UnknownEvent(name) => write!(f, "Unknown event: {}", name.raw()),
+            Fault::Delivery(_) => f.write_str("Events can only be polled"),
             Fault::NoState => f.write_str("Device state unavailable"),
+            Fault::NoDate => f.write_str("The date isn't known yet"),
         }
     }
 }
@@ -149,6 +165,11 @@ impl Reply<'_> {
         f.write_char('"')?;
         match fault {
             Fault::UnknownResource(uri) => write!(f, ",\"data\":{{\"uri\":\"{}\"}}", uri.raw())?,
+            Fault::UnknownEvent(_) => f.write_str(",\"data\":{\"kind\":\"event\"}")?,
+            Fault::Delivery(mode) => write!(
+                f,
+                ",\"data\":{{\"feature\":\"deliveryMode\",\"value\":\"{mode}\"}}"
+            )?,
             Fault::Version(requested) => {
                 f.write_str(",\"data\":{\"supported\":")?;
                 write_versions(f)?;
@@ -194,7 +215,11 @@ impl Reply<'_> {
             if state {
                 write!(f, "\"stateResource\":\"{STATE_URI}\"")?;
             }
-            f.write_str("}}")?;
+            f.write_char('}')?;
+            if !self.events.is_empty() {
+                write!(f, ",\"{EVENTS_ID}\":{{}}")?;
+            }
+            f.write_char('}')?;
         }
         f.write_char('}')
     }
@@ -244,6 +269,27 @@ impl Reply<'_> {
                 }
                 f.write_char(']')?;
                 self.write_common(f, Some(LIST_TTL_MS))?;
+                f.write_char('}')
+            }
+            Body::EventTypes => {
+                f.write_str("{\"events\":[")?;
+                for (i, event) in self.events.iter().enumerate() {
+                    if i > 0 {
+                        f.write_char(',')?;
+                    }
+                    json::event(f, event)?;
+                }
+                f.write_char(']')?;
+                self.write_common(f, None)?;
+                f.write_char('}')
+            }
+            Body::Events { page, wait_ms } => {
+                write!(
+                    f,
+                    "{{\"events\":[{}],\"cursor\":\"{}\",\"truncated\":{},\"hasMore\":{},\"nextPollMs\":{wait_ms}",
+                    page.events, page.cursor, page.truncated, page.more
+                )?;
+                self.write_common(f, None)?;
                 f.write_char('}')
             }
             Body::Resources => {

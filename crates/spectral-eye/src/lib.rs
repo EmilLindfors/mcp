@@ -7,7 +7,8 @@
 //! at all, so that a covered or broken eye isn't mistaken for a dark room.
 //!
 //! The eye never waits. [`Device::poll`] takes one measurement after the other, and
-//! `read_state` has the result.
+//! `read_state` has the result. When the light in the room changes, it says so itself
+//! with an event.
 #![cfg_attr(not(feature = "sim"), no_std)]
 #![forbid(unsafe_code)]
 
@@ -18,7 +19,7 @@ pub mod sim;
 
 use core::fmt::{self, Write};
 
-use mcp_device::desc::{Field, Param, ParamKind, SafetyClass, Tool, find};
+use mcp_device::desc::{Event, Field, Param, ParamKind, SafetyClass, Tool, find};
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::{Decision, Guard, Request};
 use mcp_device::outcome::Outcome;
@@ -39,6 +40,19 @@ const FLASH_MS: u64 = 400;
 /// Usual time for a look, which can take a few tries to find the gain.
 const LOOK_MS: u64 = 1500;
 const MAX_TRIES: u8 = 8;
+
+/// The light has to stay different for this long, which takes three readings.
+/// Anything shorter may be someone who walks past.
+const LASTING_MS: u64 = 1500;
+/// Shortest time between two events. Each may wake an agent.
+const QUIET_MS: u64 = 10_000;
+/// So many times brighter or darker is a change. A cloud makes less of a difference
+/// than a lamp in the evening.
+const CHANGE: f32 = 3.0;
+/// The same for the infrared. The kinds of light are further apart than that.
+const INFRARED_CHANGE: f32 = 1.5;
+/// Below this, the kind of light isn't certain enough to be a change.
+const KIND_LUX: f32 = 5.0;
 
 /// Counts of all channels in [`SEEN`] together that noise alone doesn't reach.
 const NOISE: f32 = 150.0;
@@ -87,27 +101,50 @@ pub const TOOLS: &[Tool] = &[
     },
 ];
 
-const STATE: &[Field] = &[
-    Field {
-        name: "lux",
-        description: "How bright it is at the eye, give or take a quarter. A living room in the evening has about 100, an office 500, shade outdoors 10000",
-        kind: ParamKind::Number {
-            min: 0.0,
-            max: 200_000.0,
-            unit: units::LUX,
+const LUX: Field = Field {
+    name: "lux",
+    description: "How bright it is at the eye, give or take a quarter. A living room in the evening has about 100, an office 500, shade outdoors 10000",
+    kind: ParamKind::Number {
+        min: 0.0,
+        max: 200_000.0,
+        unit: units::LUX,
+    },
+};
+
+const LIGHT: Field = Field {
+    name: "light",
+    description: "What the light resembles. dark is too dark to tell. led_or_fluorescent has no infrared, but daylight through some coated windows hasn't either. incandescent has a lot, like a light bulb, a halogen lamp or a fire. mixed is something in between",
+    kind: ParamKind::Enum(&[
+        "dark",
+        "daylight",
+        "led_or_fluorescent",
+        "incandescent",
+        "mixed",
+    ]),
+};
+
+/// The events that clients can wait for.
+pub const EVENTS: &[Event] = &[Event {
+    name: "light_changed",
+    title: "The light in the room changed",
+    description: "Fires when the light that reaches the eye becomes three times brighter or darker, or gets a different kind of source, and stays like that for about two seconds. The next one compares with this one and comes at least 10 seconds later. So a lamp that goes on or off counts, and dusk now and then, but not someone who walks past. Darker can also mean that something is in front of the eye or covers it: `look` tells",
+    data: &[
+        LUX,
+        LIGHT,
+        Field {
+            name: "previous_lux",
+            ..LUX
         },
-    },
-    Field {
-        name: "light",
-        description: "What the light resembles. dark is too dark to tell. led_or_fluorescent has no infrared, but daylight through some coated windows hasn't either. incandescent has a lot, like a light bulb, a halogen lamp or a fire. mixed is something in between",
-        kind: ParamKind::Enum(&[
-            "dark",
-            "daylight",
-            "led_or_fluorescent",
-            "incandescent",
-            "mixed",
-        ]),
-    },
+        Field {
+            name: "previous_light",
+            ..LIGHT
+        },
+    ],
+}];
+
+const STATE: &[Field] = &[
+    LUX,
+    LIGHT,
     Field {
         name: "source",
         description: "Always measured",
@@ -166,6 +203,27 @@ impl Room {
             _ => "mixed",
         }
     }
+
+    /// Whether a person would say that the light has changed. Small steps around a
+    /// limit don't count, or the eye would report them again and again.
+    fn differs(&self, old: &Room) -> bool {
+        let times = |a: f32, b: f32| (a / b).max(b / a);
+        // Below 1 lux, everything is about as dark.
+        times(self.lux + 1.0, old.lux + 1.0) >= CHANGE
+            || self.lux.min(old.lux) >= KIND_LUX
+                && self.light() != old.light()
+                && times(self.infrared + 0.1, old.infrared + 0.1) >= INFRARED_CHANGE
+    }
+}
+
+/// What clients know about the light.
+#[derive(Debug, Clone, Copy)]
+struct Told {
+    room: Room,
+    /// The one before. There is none until the first event.
+    previous: Option<Room>,
+    /// Since when it has been different.
+    different_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -298,6 +356,7 @@ pub struct Eye<S> {
     room: Option<Room>,
     room_gain: Gain,
     next_ms: u64,
+    told: Option<Told>,
 
     look: Option<Look>,
     empty: Option<Echo>,
@@ -317,6 +376,7 @@ impl<S: Sensor> Eye<S> {
             room: None,
             room_gain: Gain::MIDDLE,
             next_ms: 0,
+            told: None,
             look: None,
             empty: None,
             white: None,
@@ -370,14 +430,17 @@ impl<S: Sensor> Eye<S> {
     /// Use a measurement.
     fn measured(&mut self, frame: Frame, now: u64) -> Option<&'static str> {
         let Some(f) = &mut self.flashing else {
-            let better = self.room_gain.better(&frame);
-            if !frame.is_saturated() || better.is_none() {
-                self.room = Some(Room::new(&frame, self.room_gain, now));
-            }
+            let gain = self.room_gain;
+            let better = gain.better(&frame);
             if let Some(better) = better {
                 (self.room_gain, self.next_ms) = (better, now);
             }
-            return None;
+            if frame.is_saturated() && better.is_some() {
+                return None;
+            }
+            let room = Room::new(&frame, gain, now);
+            self.room = Some(room);
+            return self.notice(room);
         };
         let lit = f.before.is_some() && f.lit.is_none();
         if frame.is_saturated() || lit {
@@ -404,6 +467,30 @@ impl<S: Sensor> Eye<S> {
         };
         let echo = Echo::new(&before, &lit, &frame, f.gain);
         self.finish(echo, now)
+    }
+
+    /// Compare a new reading with what clients know.
+    fn notice(&mut self, room: Room) -> Option<&'static str> {
+        let told = self.told.get_or_insert(Told {
+            room,
+            previous: None,
+            different_ms: None,
+        });
+        if !room.differs(&told.room) {
+            told.different_ms = None;
+            return None;
+        }
+        let since = *told.different_ms.get_or_insert(room.at_ms);
+        let quiet = told.previous.is_some() && room.at_ms < told.room.at_ms + QUIET_MS;
+        if quiet || room.at_ms < since + LASTING_MS {
+            return None;
+        }
+        self.told = Some(Told {
+            room,
+            previous: Some(told.room),
+            different_ms: None,
+        });
+        Some("light_changed")
     }
 
     /// End the job, if there is one.
@@ -658,6 +745,21 @@ impl<S: Sensor> Eye<S> {
         }
     }
 
+    fn write_event(&self, name: &str, w: &mut dyn Write) -> fmt::Result {
+        let Some((room, previous)) = self
+            .told
+            .and_then(|told| Some((told.room, told.previous?)))
+            .filter(|_| name == EVENTS[0].name)
+        else {
+            return write!(w, "{{\"event\":\"{name}\"}}");
+        };
+        w.write_str("{\"lux\":")?;
+        write_rounded(room.lux, w)?;
+        write!(w, ",\"light\":\"{}\",\"previous_lux\":", room.light())?;
+        write_rounded(previous.lux, w)?;
+        write!(w, ",\"previous_light\":\"{}\"}}", previous.light())
+    }
+
     fn write_state(&self, room: &Room, now: u64, w: &mut dyn Write) -> fmt::Result {
         w.write_str("{\"lux\":")?;
         write_rounded(room.lux, w)?;
@@ -708,6 +810,10 @@ fn write_rounded(value: f32, w: &mut dyn Write) -> fmt::Result {
 impl<S: Sensor> Device for Eye<S> {
     fn tools(&self) -> &'static [Tool] {
         TOOLS
+    }
+
+    fn events(&self) -> &'static [Event] {
+        EVENTS
     }
 
     fn info(&self) -> (&'static str, &'static str) {
@@ -762,7 +868,7 @@ impl<S: Sensor> Device for Eye<S> {
                 }
             },
         }?;
-        let _ = write!(out, "{{\"event\":\"{event}\"}}");
+        let _ = self.write_event(event, out);
         Some(event)
     }
 }

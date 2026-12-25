@@ -6,7 +6,7 @@
 
 use core::fmt;
 
-use crate::desc::Tool;
+use crate::desc::{Event, Tool};
 use crate::guard::Decision;
 use crate::outcome::Outcome;
 use crate::validate::{ArgValue, Reject};
@@ -81,6 +81,12 @@ impl CallError {
 pub trait Device {
     /// The device's tools, in stable order.
     fn tools(&self) -> &'static [Tool];
+
+    /// The events that clients can wait for, in stable order. The device may
+    /// report others, which are only logged.
+    fn events(&self) -> &'static [Event] {
+        &[]
+    }
 
     /// Short name and version for `serverInfo`.
     fn info(&self) -> (&'static str, &'static str);
