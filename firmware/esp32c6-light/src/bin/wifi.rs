@@ -37,7 +37,6 @@ use mbedtls_rs::{
     Certificate, Credentials, PrivateKey, ServerSessionConfig, SessionConfig, Tls, TlsVersion, X509,
 };
 use mbedtls_rs_sys_esp::EspAccel;
-use mcp_device::device::Device;
 use mcp_rs::Server;
 use mcp_rs::http::Config;
 use mcp_rs::net::{Connection, Service};
@@ -204,7 +203,7 @@ async fn run_device(server: &'static Shared) {
         // Clients read the state, so its events aren't sent anywhere.
         server.lock(|server| {
             let mut server = server.borrow_mut();
-            while server.device_mut().poll(now_ms(), &mut Discard).is_some() {}
+            while server.poll(now_ms(), &mut Discard).is_some() {}
         });
         Timer::after_millis(5).await;
     }

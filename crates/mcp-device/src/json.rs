@@ -17,7 +17,7 @@
 use core::fmt::{self, Write};
 
 use crate::EXTENSION_ID;
-use crate::desc::{Field, Param, ParamKind, Tool};
+use crate::desc::{Event, Field, Param, ParamKind, Tool};
 use crate::device::CallError;
 use crate::guard::Decision;
 
@@ -201,6 +201,22 @@ pub fn tool(w: &mut impl Write, t: &Tool) -> fmt::Result {
         }
     }
     w.write_str("}}}}")
+}
+
+/// Write one `EventType` object of the MCP extension for events, for a server that
+/// clients poll.
+pub fn event(w: &mut impl Write, e: &Event) -> fmt::Result {
+    w.write_str("{\"name\":")?;
+    string(w, e.name)?;
+    w.write_str(",\"title\":")?;
+    string(w, e.title)?;
+    w.write_str(",\"description\":")?;
+    string(w, e.description)?;
+    w.write_str(",\"delivery\":[\"poll\"],\"inputSchema\":")?;
+    object_schema(w, params(&[]), true, "")?;
+    w.write_str(",\"payloadSchema\":")?;
+    object_schema(w, fields(e.data), false, "")?;
+    w.write_char('}')
 }
 
 /// Write a complete `tools/list` result (2026-07-28 shape, with the

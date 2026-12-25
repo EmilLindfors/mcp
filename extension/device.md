@@ -427,9 +427,9 @@ Checked in December 2026. The drafts can change.
 - **[Tasks](https://github.com/modelcontextprotocol/ext-tasks)** follow work
   that takes a long time. Here the call is finished and the evidence comes
   later. A device can use both.
-- **[Events](https://github.com/modelcontextprotocol/ext-events)** could tell
-  the client when `verification` or the state changes. This revision only
-  supports reading.
+- **[Events](https://github.com/modelcontextprotocol/ext-events)** can tell
+  the client when `verification` or the state changes. This extension only
+  covers reading. A server can support both, as the eye below does.
 - **[Request idempotency (SEP-3182)](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/3182)**
   was closed without being adopted. If the core gets a key, this extension
   should use it.
@@ -441,10 +441,11 @@ and units.
 
 ## Reference implementation
 
-This repository has three devices: a light with a sensor, a heat pump that can
-never confirm anything, and a pH meter that reports its calibration. All run as
-simulators. There are two servers for 2026-07-28, and the pH meter only runs
-behind the second. See [the implementation notes](../docs/implementation.md).
+This repository has six devices: a light with a sensor, a heat pump that can
+never confirm anything, a pH meter that reports its calibration, an eye that
+tells colours, whiskers that feel distances, and a camera. All run as simulators.
+There are two servers for 2026-07-28, and the last four only run behind the second. See
+[the implementation notes](../docs/implementation.md).
 
 - `interop/rmcp-server` is built on `rmcp`, the official Rust SDK, without
   changing the SDK. The SDK's parser keeps the last of two equal names in a JSON

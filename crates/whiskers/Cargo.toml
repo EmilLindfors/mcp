@@ -1,0 +1,29 @@
+[package]
+name = "whiskers"
+description = "Whiskers for agents as an MCP device: feels how far things are in 64 directions, plus a host simulator (no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+# Host-side simulated wall, object and sensor (std).
+sim = []
+
+[dependencies]
+mcp-device.workspace = true
+
+[dev-dependencies]
+mcp_rs = { workspace = true, features = ["std"] }
+serde_json = "1"
+
+[[example]]
+name = "whiskers_stdio"
+required-features = ["sim"]
+
+[[test]]
+name = "whiskers"
+required-features = ["sim"]

@@ -6,7 +6,7 @@ mod http;
 
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use mcp_device::device::Device;
 
@@ -14,8 +14,9 @@ use crate::Server;
 
 pub use http::serve_http;
 
-/// Room for the state that a device writes.
-const STATE: usize = 8 * 1024;
+/// Room for the state that a device writes, and two pictures of up to 4 MB. Memory that
+/// isn't used costs nothing.
+const STATE: usize = 9 * 1024 * 1024;
 
 /// An MCP host for one device.
 pub struct Host<D>(Server<D>);
@@ -24,7 +25,8 @@ impl<D: Device> Host<D> {
     /// Wrap a device.
     pub fn new(device: D) -> Self {
         let random = |bytes: &mut [u8]| getrandom::fill(bytes).expect("OS randomness");
-        Host(Server::new(device, random))
+        let unix_time = || Some(SystemTime::UNIX_EPOCH.elapsed().ok()?.as_secs());
+        Host(Server::new(device, random).with_clock(unix_time))
     }
 
     /// The wrapped device.
@@ -33,17 +35,17 @@ impl<D: Device> Host<D> {
     }
 
     /// Poll the device. When something happened, returns the event's name and a
-    /// JSON object that describes it.
+    /// JSON object that describes it. It's also kept for clients that ask for it.
     pub fn poll(&mut self, now_ms: u64) -> Option<(&'static str, String)> {
         let mut payload = String::new();
-        let name = self.device_mut().poll(now_ms, &mut payload)?;
+        let name = self.0.poll(now_ms, &mut payload)?;
         Some((name, payload))
     }
 
     /// Handle one JSON-RPC message. Returns the response, or `None` for a
     /// notification.
     pub fn handle_line(&mut self, message: &str, now_ms: u64) -> Option<String> {
-        let mut state = [0; STATE];
+        let mut state = vec![0; STATE];
         let reply = self
             .0
             .handle(message.as_bytes(), None, now_ms, &mut state)?;

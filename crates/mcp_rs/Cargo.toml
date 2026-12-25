@@ -38,10 +38,12 @@ mbedtls-rs = { version = "0.4", optional = true }
 getrandom = { version = "0.3", optional = true }
 
 [dev-dependencies]
+base64 = "0.22"
 atlas-ezo = { path = "../atlas-ezo", features = ["sim"] }
 heatpump = { path = "../heatpump" }
 ph-meter = { path = "../ph-meter" }
 rgb-light = { path = "../rgb-light", features = ["sim"] }
+spectral-eye = { path = "../spectral-eye", features = ["sim"] }
 serde_json = "1"
 # Without the default features, which fetch remote schemas over HTTP.
 jsonschema = { version = "0.67", default-features = false }
@@ -51,6 +53,8 @@ rand = "0.10"
 embassy-net-driver-channel = "0.4"
 embassy-sync = "0.8"
 embassy-time = { version = "0.5", features = ["generic-queue-8", "std"] }
+camera = { path = "../camera", features = ["sim"] }
+whiskers = { path = "../whiskers", features = ["sim"] }
 
 [[test]]
 name = "extension_schema"

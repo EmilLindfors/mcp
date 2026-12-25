@@ -3,6 +3,7 @@
 
 use core::fmt::Write;
 
+use base64::prelude::*;
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
 use mcp_device::{ArgValue, Outcome, SafetyClass, Tool};
@@ -21,8 +22,8 @@ static TOOLS: [Tool; 3] = [
     },
 ];
 
-/// Writes whatever it's told to.
-struct Fake(&'static str);
+/// Writes whatever it's told to, and may have a picture.
+struct Fake(&'static str, Option<&'static [u8]>, Option<&'static [u8]>);
 
 impl Device for Fake {
     fn tools(&self) -> &'static [Tool] {
@@ -47,6 +48,14 @@ impl Device for Fake {
         Ok(Outcome::Applied)
     }
 
+    fn jpeg(&self) -> Option<&[u8]> {
+        self.1
+    }
+
+    fn previous_jpeg(&self) -> Option<&[u8]> {
+        self.2
+    }
+
     fn poll(&mut self, _: u64, _: &mut dyn Write) -> Option<&'static str> {
         None
     }
@@ -60,7 +69,7 @@ fn server(state: &'static str) -> Server<Fake> {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         bytes[..8].copy_from_slice(&n.to_le_bytes());
     }
-    Server::new(Fake(state), count)
+    Server::new(Fake(state, None, None), count)
 }
 
 fn send(server: &mut Server<Fake>, method: &str, mut params: Value, room: usize) -> Value {
@@ -192,4 +201,63 @@ fn a_message_of_another_kind_is_refused() {
         let reply: Value = serde_json::from_str(&reply.unwrap().to_string()).unwrap();
         assert_eq!(reply["error"]["code"], code, "{message}");
     }
+}
+
+/// With the examples of RFC 4648.
+#[test]
+fn a_picture_follows_the_state() {
+    let pictures = [
+        ("", ""),
+        ("f", "Zg=="),
+        ("fo", "Zm8="),
+        ("foo", "Zm9v"),
+        ("foob", "Zm9vYg=="),
+        ("fooba", "Zm9vYmE="),
+        ("foobar", "Zm9vYmFy"),
+    ];
+    let state = r#"{"width":1}"#;
+    for (picture, text) in pictures {
+        let mut s = server(state);
+        s.device_mut().1 = Some(picture.as_bytes());
+        let room = state.len() + picture.len();
+        let act = json!({"name": "act"});
+        let result = send(&mut s, "tools/call", act.clone(), room)["result"].clone();
+        assert_eq!(
+            result["content"],
+            json!([
+                {"type": "text", "text": state},
+                {"type": "image", "mimeType": "image/jpeg", "data": text},
+            ])
+        );
+        assert_eq!(result["structuredContent"], json!({"width": 1}));
+        // Half a picture would be worse than none.
+        let result = send(&mut s, "tools/call", act, room - 1)["result"].clone();
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+    }
+
+    // With the one before.
+    let mut s = server(state);
+    s.device_mut().1 = Some(b"foo");
+    s.device_mut().2 = Some(b"foobar");
+    let act = json!({"name": "act"});
+    let result = send(&mut s, "tools/call", act.clone(), state.len() + 9)["result"].clone();
+    assert_eq!(
+        result["content"],
+        json!([
+            {"type": "text", "text": state},
+            {"type": "image", "mimeType": "image/jpeg", "data": "Zm9v"},
+            {"type": "text", "text": "The previous picture:"},
+            {"type": "image", "mimeType": "image/jpeg", "data": "Zm9vYmFy"},
+        ])
+    );
+    let result = send(&mut s, "tools/call", act, state.len() + 8)["result"].clone();
+    assert_eq!(result["isError"], true);
+
+    let all: Vec<u8> = (0..=255).cycle().take(1000).collect();
+    let mut s = server(state);
+    s.device_mut().1 = Some(all.clone().leak());
+    let result = send(&mut s, "tools/call", json!({"name": "act"}), 2000);
+    let data = result["result"]["content"][1]["data"].as_str().unwrap();
+    assert_eq!(BASE64_STANDARD.decode(data).unwrap(), all);
 }

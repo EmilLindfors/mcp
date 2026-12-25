@@ -1,0 +1,22 @@
+[package]
+name = "rp2350-usb"
+description = "What the RP2350 firmwares share: a device on USB, for mcp-gateway"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+cortex-m = { version = "0.7", features = ["inline-asm"] }
+embassy-executor = { version = "0.10", features = ["platform-cortex-m"] }
+embassy-futures = "0.1"
+embassy-rp = { version = "0.10", features = ["binary-info", "critical-section-impl", "rp235xa", "time-driver"] }
+embassy-time = "0.5"
+embassy-usb = "0.6"
+mcp-device = { path = "../../crates/mcp-device" }
+mcp-serial = { path = "../../crates/mcp-serial" }
+static_cell = "2"

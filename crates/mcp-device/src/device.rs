@@ -6,7 +6,7 @@
 
 use core::fmt;
 
-use crate::desc::Tool;
+use crate::desc::{Event, Tool};
 use crate::guard::Decision;
 use crate::outcome::Outcome;
 use crate::validate::{ArgValue, Reject};
@@ -82,6 +82,12 @@ pub trait Device {
     /// The device's tools, in stable order.
     fn tools(&self) -> &'static [Tool];
 
+    /// The events that clients can wait for, in stable order. The device may
+    /// report others, which are only logged.
+    fn events(&self) -> &'static [Event] {
+        &[]
+    }
+
     /// Short name and version for `serverInfo`.
     fn info(&self) -> (&'static str, &'static str);
 
@@ -94,6 +100,17 @@ pub trait Device {
         meta: CallMeta,
         out: &mut dyn fmt::Write,
     ) -> Result<Outcome, CallError>;
+
+    /// The picture that belongs to the result of the latest call, as a whole JPEG
+    /// file. It has to stay the same until the next call.
+    fn jpeg(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// An older picture to compare that one with. Only if there is a [`jpeg`](Self::jpeg).
+    fn previous_jpeg(&self) -> Option<&[u8]> {
+        None
+    }
 
     /// Drive time-based behaviour (leases, effects, verification). When
     /// something noteworthy happens, write a JSON object describing it to

@@ -98,6 +98,20 @@ pub struct Field {
     pub kind: ParamKind,
 }
 
+/// Something that a device reports by itself, from
+/// [`Device::poll`](crate::device::Device::poll), and that clients can wait for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Event {
+    /// The name that `poll` returns.
+    pub name: &'static str,
+    /// Human-readable title.
+    pub title: &'static str,
+    /// When it happens, and what to do then. Written for the model.
+    pub description: &'static str,
+    /// What `poll` writes.
+    pub data: &'static [Field],
+}
+
 /// Lease policy for an actuation: the device reverts on its own when the
 /// lease ends, whether or not anyone is still connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +255,17 @@ pub fn table_digest(tools: &[Tool]) -> u64 {
                 ParamKind::Bool => h.bytes(b"b"),
             }
         }
+        h.bytes(&[0xff]);
+    }
+    h.0
+}
+
+/// Digest of all that a device offers. The same as [`table_digest`] if it has no
+/// events. Otherwise a gateway could offer events that the firmware never sends.
+pub fn digest(tools: &[Tool], events: &[Event]) -> u64 {
+    let mut h = Fnv(table_digest(tools));
+    for event in events {
+        h.bytes(event.name.as_bytes());
         h.bytes(&[0xff]);
     }
     h.0

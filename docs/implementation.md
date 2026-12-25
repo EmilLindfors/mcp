@@ -12,8 +12,9 @@ this implementation.
 | Its stdio and sockets on a computer | `mcp_rs`, feature `std` | Host |
 | The same on the official Rust SDK | `interop/rmcp-server` | Host (`std`) |
 | Serial link to a device | `mcp-gateway`, `mcp-serial` | Host, device |
+| Starting an agent when a device has an event | `mcp-wake` | Host |
 | Tool descriptions, validation, policy | `mcp-device` | Device (`no_std`, no heap) |
-| Devices | `rgb-light`, `heatpump` | Device or simulator |
+| Devices | `rgb-light`, `heatpump`, `ph-meter`, `spectral-eye`, `whiskers`, `camera` | Device or simulator |
 
 One static tool table drives argument checking, the policy guard and the
 `tools/list` JSON. The device writes its structured result once, as JSON text.
@@ -44,7 +45,7 @@ device's state.
   network, also without the token, can keep others out by connecting again and
   again. The light itself goes on.
 
-The server with the light takes 107 KB of flash on the ESP32-C6's processor and 85 KB
+The server with the light takes 108 KB of flash on the ESP32-C6's processor and 87 KB
 on a Cortex-M0+, without WiFi and TLS. To measure it:
 
 ```sh
@@ -85,7 +86,34 @@ The server supports 2026-07-28 and, through `initialize`, 2025-11-25,
 - An unknown resource gives `-32002` instead of `-32602`.
 
 `device://local/state` maps to a parameterless, read-only `read_state` tool.
-Device events go to stderr. There are no subscriptions.
+There are no resource subscriptions. Device events go to stderr, and those that a
+device declares also to clients that ask for them:
+
+## Events
+
+An agent doesn't have to keep looking. The server supports the
+[events extension](https://github.com/modelcontextprotocol/ext-events) (beta) for
+2026-07-28. The client polls, and the agent only wakes when something has happened.
+
+- **Only polling**, not `events/stream` or webhooks. A poll is a normal request, so it
+  needs no open connection and works the same over stdio, HTTP and USB. The server
+  suggests one every second, or every five over HTTP, where each needs a connection.
+- **The last 4 events are kept**, for all clients together. The cursor says how far a
+  client has read. One that falls behind, or comes back after a restart, gets
+  `truncated: true` and what is left.
+- **Silence means that nothing happened.** Each poll also reads the state. If the device
+  doesn't answer, the poll fails, so an agent doesn't wait for a device that is broken.
+- **Events need a date.** On a microcontroller, the server only offers them if it's
+  given a clock with `Server::with_clock`.
+- **Older firmware is refused** by `mcp-gateway` if it doesn't have the events that the
+  gateway would offer.
+
+The [eye](../crates/spectral-eye/README.md#wake-an-agent) and the
+[whiskers](../crates/whiskers/README.md#wake-an-agent) declare one event each.
+The messages were checked against the extension's JSON schema. Claude Code 2.1.358
+connects with 2026-07-28, but nobody has subscribed with it yet: it only offers that
+in a local terminal session. For agents that run alone, [`mcp-wake`](../crates/mcp-wake)
+polls instead, and starts one for each event.
 
 ## On the official SDK
 
@@ -130,6 +158,7 @@ differences from `mcp_rs`:
 | Key and argument comparison | 64-bit FNV-1a hashes |
 | Outstanding confirmations | The last 4 (32 on the official SDK), valid for 5 minutes. Lost on restart |
 | Request over HTTP, with its headers | 4 KB on the ESP32, 8 KB on a computer |
+| Picture | 4 MB on a computer. On a chip, what fits into the buffer after the state |
 | JSON message | 32 levels deep, 64 object members in all |
 | Retry after a failed write or restoration | Every 5 seconds |
 
@@ -164,6 +193,16 @@ with the same arguments and controls, once.
 - **[pH meter](../crates/ph-meter):** only measures, so `verification` is always
   `unverified`. It reports how its probe was calibrated, and forgets the date if
   it can't be sure that it still applies.
+- **[Eye](../crates/spectral-eye):** only measures too. It checks itself with the
+  flash of its own lamp, and says `nothing` only if it would have seen something.
+  `look` counts as `observe`, although it lights that lamp for a moment.
+- **[Whiskers](../crates/whiskers):** only measure as well. They can't check themselves:
+  an empty room and a broken laser look the same. So they say when they last felt
+  something, and directions with too little light are `unsure`, not empty.
+- **[Camera](../crates/camera):** `look` counts as `observe`, although others may care
+  that it looks. A call is `deferred` until its picture is ready, and one that didn't
+  arrive whole is an error. A chip has memory for one picture, so the one before is kept in
+  a file by `mcp-gateway`. It follows the new one, after a text block that says which it is.
 
 The light and the heat pump emit `lease_expired` when a lease ends and `restore_failed` for each
 failed attempt.
@@ -179,11 +218,14 @@ version negotiation, resource registry or JSON parser.
   the name). A preview is its own kind. Argument names starting with `_` are
   reserved: `_idem` (integer) and `_confirmed` (boolean) come from the gateway.
 - At connection time the gateway compares a digest of the tool table: names,
-  IDs, safety, dry-run, idempotence and input limits, but not lease policy,
-  intervals or outputs. A match doesn't authenticate the firmware or detect a
-  later swap.
+  IDs, safety, dry-run, idempotence and input limits, and the names of the events, but not lease policy,
+  intervals or outputs. It knows the light, the eye, the whiskers and the camera. A match doesn't
+  authenticate the firmware or detect a later swap.
 - If no conclusive reply arrives, an action ends as `unknown`. A read or
   preview fails instead, since it can't have had an effect.
+- A picture is announced with its size in the result, and the gateway fetches it in
+  pieces of up to 2 KB, as CBOR byte strings, which DCP doesn't have. It asks again
+  for a lost piece. While a read is `deferred`, the gateway waits for up to 10 seconds.
 - Anyone who can write to the bus can claim that a call was confirmed. Use a
   trusted point-to-point connection such as USB. A shared bus first needs
   authenticated transport with replay protection.
@@ -211,6 +253,13 @@ cargo run --manifest-path interop/rmcp/Cargo.toml -- \
   interop/rmcp-server/target/debug/{light,heat_pump}
 ```
 
+[`mcp-serve`](../crates/mcp-serve), the server for ordinary tools, is tested with the
+SDK's client too:
+
+```sh
+cargo test --manifest-path interop/rmcp/Cargo.toml
+```
+
 `device_stdio.py` previews and sends a command to an unplugged light, and reads
 back `mismatch`. The Rust harness does this with both devices and both protocol
 versions, and with the light also over HTTP. The heat pump's infrared is blocked, which it can't detect, so it
@@ -220,10 +269,13 @@ output schema and the extension's schema.
 ## Next steps
 
 1. Run the light on an ESP32 with a BH1750 or photoresistor, over WiFi and USB.
-2. Measure how long TLS takes on the chip. If it's too slow, let a connection
+2. Run the [eye](../firmware/rp2350-eye) on an RP2350 with an AS7343, and let it
+   wake Claude Code. Then the [whiskers](../firmware/rp2350-whiskers) with a VL53L5CX,
+   and the [camera](../firmware/rp2350-camera) with an Arducam Mega.
+3. Measure how long TLS takes on the chip. If it's too slow, let a connection
    carry several requests.
-3. Discuss the extension with an MCP working or interest group. Tool
+4. Discuss the extension with an MCP working or interest group. Tool
    Annotations and Triggers & Events are closest. Every official extension
    needs such a group.
-4. If it becomes official: move to the `io.modelcontextprotocol` prefix and the
+5. If it becomes official: move to the `io.modelcontextprotocol` prefix and the
    Apache 2.0 licence. This repository uses MIT.

@@ -1,6 +1,5 @@
 //! Requests as they arrive on a socket, for a simulated light.
 
-use mcp_device::device::Device;
 use mcp_rs::http::{Config, Progress, Receiver, answer, refuse};
 use mcp_rs::{Server, fill};
 use rgb_light::RgbLight;
@@ -298,7 +297,7 @@ fn a_reply_can_be_sent_in_small_pieces() {
     let mut state = [0; 1024];
     let response = answer(&mut server, &receiver, 0, &mut state);
     // The device goes on while the reply is sent.
-    server.device_mut().poll(1, &mut String::new());
+    server.poll(1, &mut String::new());
     let whole = response.to_string();
     for size in [1, 7, 512, 1460, 100_000] {
         let (mut sent, mut buf) = (Vec::new(), vec![0; size]);

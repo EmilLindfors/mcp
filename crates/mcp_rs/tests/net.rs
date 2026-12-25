@@ -11,7 +11,6 @@ use embassy_futures::select::{Either, select, select3};
 use embassy_net::Stack;
 use embassy_net::tcp::TcpSocket;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use mcp_device::device::Device;
 use mcp_rs::http::{Config, TOKEN_WITHIN_MS};
 use mcp_rs::net::{Connection, Service};
 
@@ -140,7 +139,7 @@ fn a_slow_client_holds_up_neither_the_device_nor_for_long_the_others() {
         while let Either::Second(()) = select(&mut other, Timer::after_millis(5)).await {
             server.lock(|server| {
                 let mut server = server.try_borrow_mut().expect("the device is free");
-                server.device_mut().poll(now_ms(), &mut String::new());
+                server.poll(now_ms(), &mut String::new());
             });
             polls += 1;
         }

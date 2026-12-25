@@ -95,7 +95,13 @@ fn call_reply_and_structured_content() {
     )
     .unwrap();
     let got = r.send(&wire, 1_000);
-    let Incoming::Reply { seq, outcome, json } = &got[0] else {
+    let Incoming::Reply {
+        seq,
+        outcome,
+        json,
+        picture: None,
+    } = &got[0]
+    else {
         panic!("{got:?}")
     };
     assert_eq!((*seq, outcome.as_str()), (7, "applied"));

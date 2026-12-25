@@ -7,7 +7,7 @@ use mcp_device::desc::Tool;
 use mcp_device::device::CallMeta;
 use mcp_device::validate::ArgValue;
 
-use crate::{DISCOVER_ID, KEY_CONFIRMED, KEY_IDEM};
+use crate::{DISCOVER_ID, KEY_CONFIRMED, KEY_IDEM, PICTURE_ID};
 
 /// Errors building or parsing frames.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,7 +37,7 @@ pub enum Incoming {
         name: String,
         /// Firmware version.
         version: String,
-        /// Tool-table digest.
+        /// Digest of its tools and events.
         digest: u64,
     },
     /// A tool result.
@@ -48,6 +48,15 @@ pub enum Incoming {
         outcome: String,
         /// `structuredContent` JSON.
         json: String,
+        /// Size of the picture that goes with it, in bytes.
+        picture: Option<usize>,
+    },
+    /// A piece of a picture.
+    Piece {
+        /// Sequence number echoed.
+        seq: u16,
+        /// At least one byte, from where it was asked for.
+        data: Vec<u8>,
     },
     /// A refused call.
     Error {
@@ -74,6 +83,15 @@ pub enum Incoming {
 /// Wire bytes for a `server/discover` request.
 pub fn discover(seq: u16) -> Vec<u8> {
     frame(Header::new(Kind::Call, seq, DISCOVER_ID), |_| Ok(())).expect("tiny frame")
+}
+
+/// Wire bytes to ask for the piece of the last result's picture that starts at `at`.
+pub fn piece(seq: u16, at: usize) -> Vec<u8> {
+    frame(Header::new(Kind::Call, seq, PICTURE_ID), |m| {
+        m.int("at", at as i64)?;
+        Ok(())
+    })
+    .expect("tiny frame")
 }
 
 /// Wire bytes for a tool call.
@@ -150,10 +168,25 @@ pub fn decode(frame: &[u8]) -> Result<Incoming, CodecError> {
                 .and_then(|d| u64::from_str_radix(&d, 16).ok())
                 .ok_or(CodecError::Unexpected("digest"))?,
         }),
+        Kind::Reply if h.intent_id == PICTURE_ID => Ok(Incoming::Piece {
+            seq: h.seq,
+            data: m
+                .get("d")?
+                .and_then(|d| d.as_bytes())
+                .filter(|d| !d.is_empty())
+                .ok_or(CodecError::Unexpected("piece"))?
+                .to_vec(),
+        }),
         Kind::Reply => Ok(Incoming::Reply {
             seq: h.seq,
             outcome: text(&m, "o").ok_or(CodecError::Unexpected("outcome"))?,
             json: text(&m, "s").ok_or(CodecError::Unexpected("structuredContent"))?,
+            picture: match m.get("p")?.and_then(|p| p.as_i64()) {
+                Some(size) => Some(
+                    usize::try_from(size).map_err(|_| CodecError::Unexpected("picture size"))?,
+                ),
+                None => None,
+            },
         }),
         Kind::Error => Ok(Incoming::Error {
             seq: h.seq,

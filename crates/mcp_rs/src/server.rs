@@ -1,13 +1,16 @@
 //! What each request does.
 
+use core::fmt::{self, Write};
+
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
 use mcp_device::json::SliceWriter;
 use mcp_device::validate::{Args, validate};
-use mcp_device::{ArgValue, EXTENSION_ID, Outcome, ParamKind, Tool};
+use mcp_device::{ArgValue, EXTENSION_ID, Event, Outcome, ParamKind, Tool};
 
+use crate::events::{Log, Wanted};
 use crate::json::{Json, Text};
-use crate::reply::{Body, Call, Fault, Reply, Requested};
+use crate::reply::{Body, Call, Done, Fault, Reply, Requested};
 use crate::{LEGACY, MODERN, STATE_URI};
 
 const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
@@ -17,11 +20,17 @@ const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const QUESTIONS: usize = 4;
 const ANSWER_WITHIN_MS: u64 = 5 * 60 * 1000;
 
+/// Suggested time between two polls for events. Over HTTP, each needs a connection.
+const POLL_MS: u32 = 1000;
+const POLL_HTTP_MS: u32 = 5000;
+
 /// An MCP server for one device.
 pub struct Server<D> {
     device: D,
     random: fn(&mut [u8]),
     questions: [Option<Question>; QUESTIONS],
+    unix_time: Option<fn() -> Option<u64>>,
+    log: Log,
 }
 
 /// A question to a person that waits for an answer. It approves one action,
@@ -62,11 +71,47 @@ impl<D: Device> Server<D> {
             device,
             random,
             questions: [None; QUESTIONS],
+            unix_time: None,
+            log: Log::new(),
         }
     }
 
-    /// The device, for example to [`poll`](Device::poll) it. That has to
-    /// happen often, also when no request arrives.
+    /// Offer the device's [`events`](Device::events) to clients. They need a date,
+    /// so `unix_time` returns the seconds since 1970, or `None` as long as it's
+    /// unknown. The device must be polled with [`poll`](Self::poll).
+    pub fn with_clock(mut self, unix_time: fn() -> Option<u64>) -> Self {
+        self.unix_time = Some(unix_time);
+        self
+    }
+
+    /// Drive the device, as [`Device::poll`] does. That has to happen often, also
+    /// when no request arrives. The latest events are kept for clients that ask for
+    /// them.
+    pub fn poll(&mut self, now_ms: u64, out: &mut dyn Write) -> Option<&'static str> {
+        if self.events().is_empty() {
+            return self.device.poll(now_ms, out);
+        }
+        let mut data = [0; 256];
+        let mut tee = Tee {
+            data: SliceWriter::new(&mut data),
+            out,
+        };
+        let name = self.device.poll(now_ms, &mut tee)?;
+        if self.device.events().iter().any(|event| event.name == name) {
+            self.log.add(name, now_ms, tee.data.finish());
+        }
+        Some(name)
+    }
+
+    /// Those that are offered.
+    fn events(&self) -> &'static [Event] {
+        match self.unix_time {
+            Some(_) => self.device.events(),
+            None => &[],
+        }
+    }
+
+    /// The device. To drive it, use [`poll`](Self::poll).
     pub fn device_mut(&mut self) -> &mut D {
         &mut self.device
     }
@@ -78,7 +123,7 @@ impl<D: Device> Server<D> {
     /// The device writes its state to `state`. If that's too small, or the
     /// state exceeds the limits in [`json`](crate::json), it is lost, and an
     /// action is reported as `delivery_unknown`. 1 KB is plenty for a simple
-    /// device.
+    /// device. A picture that goes with a result also has to fit.
     ///
     /// The reply doesn't borrow the server, so the device can be polled while
     /// a slow client receives it.
@@ -92,6 +137,7 @@ impl<D: Device> Server<D> {
         let mut reply = Reply {
             id: None,
             tools: self.device.tools(),
+            events: self.events(),
             info: self.device.info(),
             modern: false,
             body: Body::Fault(Fault::NotJson),
@@ -170,9 +216,62 @@ impl<D: Device> Server<D> {
                 Some(tool) if uri == *STATE_URI => self.read_state(tool, request.now_ms, state),
                 _ => Err(Fault::UnknownResource(uri)),
             }
+        } else if !era.modern || self.events().is_empty() {
+            Err(Fault::NoMethod(method))
+        } else if method == *"events/list" {
+            Ok(Body::EventTypes)
+        } else if method == *"events/poll" {
+            self.read_events(request, state)
+        } else if method == *"events/stream" {
+            Err(Fault::Delivery("push"))
+        } else if method == *"events/subscribe" {
+            Err(Fault::Delivery("webhook"))
         } else {
             Err(Fault::NoMethod(method))
         }
+    }
+
+    fn read_events<'a>(
+        &mut self,
+        request: &Request<'a>,
+        state: &'a mut [u8],
+    ) -> Result<Body<'a>, Fault<'a>> {
+        let name = request
+            .text("name")
+            .ok_or(Fault::Params("events/poll needs the name of an event"))?;
+        let event = self.events().iter().find(|event| name == *event.name);
+        let event = event.ok_or(Fault::UnknownEvent(name))?;
+        let given = |name| request.param(name).filter(|value| !value.is_null());
+        if given("arguments").is_some_and(|a| !a.is_object() || a.members().next().is_some()) {
+            return Err(Fault::Params("Events take no arguments"));
+        }
+        let cursor = given("cursor").map(|c| c.as_text().ok_or(Fault::Params("Invalid cursor")));
+        let number = |name, least| match given(name).map(Json::as_number) {
+            None => Ok(None),
+            Some(Some(ArgValue::Int(n))) if n >= least => Ok(Some(n.unsigned_abs())),
+            Some(_) => Err(Fault::Params("maxEvents and maxAgeMs are whole numbers")),
+        };
+        let wanted = Wanted {
+            name: event.name,
+            cursor: cursor.transpose()?,
+            max_events: number("maxEvents", 1)?.unwrap_or(u64::MAX),
+            max_age_ms: number("maxAgeMs", 0)?,
+        };
+        let unix_time = self.unix_time.and_then(|now| now()).ok_or(Fault::NoDate)?;
+        // "Nothing happened" would be wrong if the device can't tell.
+        if let Some(tool) = Reply::state_tool(self.device.tools()) {
+            self.read_state(tool, request.now_ms, &mut *state)
+                .map_err(|_| Fault::NoState)?;
+        }
+        let page = self
+            .log
+            .read(&wanted, request.now_ms, unix_time, self.random, state)
+            .ok_or(Fault::NoState)?;
+        let wait_ms = match request.headers {
+            Some(_) => POLL_HTTP_MS,
+            None => POLL_MS,
+        };
+        Ok(Body::Events { page, wait_ms })
     }
 
     fn read_state<'a>(
@@ -188,7 +287,11 @@ impl<D: Device> Server<D> {
         // Never an old state: either the device answers now, or this fails.
         let args = &mut core::iter::empty();
         match act(&mut self.device, state, tool, args, meta) {
-            Ok((Outcome::Applied | Outcome::Verified, state)) => Ok(Body::State(state)),
+            Ok(Done {
+                outcome: Outcome::Applied | Outcome::Verified,
+                state,
+                ..
+            }) => Ok(Body::State(state)),
             _ => Err(Fault::NoState),
         }
     }
@@ -265,11 +368,7 @@ impl<D: Device> Server<D> {
             act(&mut self.device, state, tool, &mut args, meta),
             question,
         ) {
-            (Ok((outcome, state)), _) => Ok(Body::Done {
-                call,
-                outcome,
-                state,
-            }),
+            (Ok(done), _) => Ok(Body::Done { call, done }),
             (Err(CallError::Policy(Decision::NeedsConfirmation)), Some(args)) => {
                 let question = Question {
                     state: [0; 16],
@@ -320,21 +419,61 @@ impl<D: Device> Server<D> {
     }
 }
 
-/// Run a tool and return the state that the device wrote.
+/// Keeps what the device writes, and passes it on. The device never notices that
+/// either is full.
+struct Tee<'a> {
+    data: SliceWriter<'a>,
+    out: &'a mut dyn Write,
+}
+
+impl Write for Tee<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let _ = self.data.write_str(s);
+        let _ = self.out.write_str(s);
+        Ok(())
+    }
+}
+
+/// Run a tool and return what the device wrote.
 fn act<'s, 'a, D: Device>(
     device: &mut D,
     buf: &'s mut [u8],
     tool: &Tool,
     args: &mut dyn Iterator<Item = (&'a str, ArgValue<'a>)>,
     meta: CallMeta,
-) -> Result<(Outcome, &'s str), CallError> {
+) -> Result<Done<'s>, CallError> {
     let mut out = SliceWriter::new(buf);
     let outcome = device.call(tool.name, args, meta, &mut out)?;
     // It may have acted, but without its state there is nothing to vouch for.
-    out.finish()
+    let state = out.finish().ok_or(CallError::UnknownDelivery)?.len();
+    let (state, rest) = buf.split_at_mut(state);
+    let state = core::str::from_utf8(state)
+        .ok()
         .filter(|text| Json::parse(text).is_ok_and(Json::is_object))
-        .map(|state| (outcome, state))
-        .ok_or(CallError::UnknownDelivery)
+        .ok_or(CallError::UnknownDelivery)?;
+    let (jpeg, rest) = copy(device.jpeg(), rest)?;
+    let (previous, _) = copy(device.previous_jpeg(), rest)?;
+    Ok(Done {
+        outcome,
+        state,
+        jpeg,
+        previous,
+    })
+}
+
+/// Copy a picture to the start of `buf`. Also returns the rest of it.
+fn copy<'s>(
+    jpeg: Option<&[u8]>,
+    buf: &'s mut [u8],
+) -> Result<(Option<&'s [u8]>, &'s mut [u8]), CallError> {
+    let Some(jpeg) = jpeg else {
+        return Ok((None, buf));
+    };
+    let (copy, rest) = buf
+        .split_at_mut_checked(jpeg.len())
+        .ok_or(CallError::UnknownDelivery)?;
+    copy.copy_from_slice(jpeg);
+    Ok((Some(copy), rest))
 }
 
 /// The device refuses `null` for every parameter, as it must an array or an
@@ -421,7 +560,7 @@ impl<'a> Request<'a> {
                 "Mcp-Method is missing or doesn't match the message",
             ));
         }
-        let name = if self.method == *"tools/call" {
+        let name = if self.method == *"tools/call" || self.method == *"events/poll" {
             self.text("name")
         } else if self.method == *"resources/read" {
             self.text("uri")

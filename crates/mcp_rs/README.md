@@ -8,6 +8,8 @@ microcontroller by itself, or on a computer.
 - Streamable HTTP, and stdio on a computer
 - MCP version 2026-07-28, and 2025-03-26 to 2025-11-25 for older clients, but not the
   batches of 2025-03-26
+- Events that can wake an agent, for clients that support the
+  [events extension](https://github.com/modelcontextprotocol/ext-events)
 - Units, safety classes, approval of dangerous actions and dry runs, through
   [`mcp-device`](https://crates.io/crates/mcp-device)
 

@@ -90,7 +90,7 @@ impl Connection {
             self.response = match self.request.received(n, config) {
                 Progress::More => continue,
                 Progress::Ready => {
-                    answer(&mut host.0, &self.request, now, &mut [0; STATE]).to_string()
+                    answer(&mut host.0, &self.request, now, &mut vec![0; STATE]).to_string()
                 }
                 Progress::Refused(status) => refuse(status).to_string(),
             }

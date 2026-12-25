@@ -36,13 +36,21 @@ across resets.
 | [`mcp-device`](crates/mcp-device) | Physical-world semantics for MCP tools: static tool descriptors, strict validation, a device-side guard (leases, idempotency, rate limits, confirmation), outcome/provenance types, and MCP 2026-07-28 `tools/list` JSON generation |
 | [`rgb-light`](crates/rgb-light) | Test device: a dimmable RGB light with a light sensor for read-back. Verification (`pending` → `verified`/`mismatch`), external-change detection, a hazardous `strobe` tool, dry-run, leases, fades. Includes a room simulator (`sim` feature) |
 | [`mcp_rs`](crates/mcp_rs) | The MCP server, for microcontrollers and computers: `no_std`, no heap, no `unsafe`. Serves any `Device` over JSON-RPC and Streamable HTTP. Supports 2026-07-28 (stateless, `server/discover`, confirmation via `input_required`) and older clients (`initialize`), with live state resources. Feature `embassy-net` adds a ready network loop, and `std` serves over stdio or HTTP on a computer |
+| [`mcp-serve`](crates/mcp-serve) | A small server for ordinary tools on a computer, not devices: Streamable HTTP, fixed tokens and OAuth, with few dependencies |
 | [`mcp-serial`](crates/mcp-serial) | Binary binding of MCP tool calls over DCP v0.3 framing (COBS + CRC + CBOR), for devices on serial links: no JSON parser on the device, tool-table digest for drift detection |
 | [`mcp-gateway`](crates/mcp-gateway) | Serves a serial-attached device as an MCP server on stdio; a silent device yields outcome `unknown` for actions |
+| [`mcp-wake`](crates/mcp-wake) | Starts an agent when a device has an event, for example to take a picture when the whiskers feel something |
 | [`atlas-ezo`](crates/atlas-ezo) | Atlas Scientific EZO circuits over I2C, without waiting for them. Has simulated ones for tests |
 | [`board-setup`](crates/board-setup) | Gives a board its WiFi network over USB, and lets it make its own TLS key and token |
 | [`ph-meter`](crates/ph-meter) | A pH meter that also says when its probe was calibrated, and how |
+| [`spectral-eye`](crates/spectral-eye) | An eye: sees the light in the room, and with its own lamp the colour of what is in front of it. Knows when it can't see, and can wake an agent when the light changes |
+| [`whiskers`](crates/whiskers) | Whiskers: feel how far things are in 8×8 directions, without touching them. Know what they can't feel, and can wake an agent when something comes, goes or moves |
+| [`camera`](crates/camera) | A camera: takes a picture when asked, never an old or damaged one |
 | [`i2c-bench`](crates/i2c-bench) | Tools for setting up I2C sensors over MCP: find them, watch their readings and calibrate them. Knows the Atlas Scientific EZO circuits |
 | [`firmware/esp32c6-light`](firmware/esp32c6-light) | ESP32-C6 firmware: onboard WS2812 + optional BH1750, by itself over WiFi or through `mcp-gateway` over USB (builds; not yet run on hardware) |
+| [`firmware/rp2350-eye`](firmware/rp2350-eye) | RP2350 firmware: the eye with an AS7343 sensor, through `mcp-gateway` over USB (builds; not yet run on hardware) |
+| [`firmware/rp2350-whiskers`](firmware/rp2350-whiskers) | The same for the whiskers with a VL53L5CX sensor (builds; not yet run on hardware) |
+| [`firmware/rp2350-camera`](firmware/rp2350-camera) | The same for the camera with an Arducam Mega (builds; not yet run on hardware) |
 | [`heatpump`](crates/heatpump) | Second test device: an IR heat pump that never acknowledges. Exercises outcome `unknown`, state that stays `unverified`, dry-run, leases and compressor protection with a mock IR sink |
 | [`dcp-wire`](crates/dcp-wire) | Device Context Protocol v0.3 wire format; passes the upstream conformance suite |
 | [`dcp-device`](crates/dcp-device) | Sans-IO DCP device runtime; interoperates with the Python reference Bridge |

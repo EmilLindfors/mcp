@@ -13,14 +13,15 @@
 //! | DCP kind | Direction | Body |
 //! |---|---|---|
 //! | `call` / `dry-run` | host → device | tool arguments; reserved keys `_idem` (int), `_confirmed` (bool) |
-//! | `reply` | device → host | `{"o": outcome, "s": structuredContent JSON}` |
+//! | `reply` | device → host | `{"o": outcome, "s": structuredContent JSON, "p"?: size of the picture}` |
 //! | `error` | device → host | `{"status": DCP status, "code", "param"?, "retry"?}` |
 //! | `event` | device → host | `{"e": name, "s": JSON}` |
 //!
 //! `tool_id` is DCP's CRC-16 of the tool name. A call to the reserved id
-//! [`DISCOVER_ID`] returns the device's name, version and tool-table digest,
+//! [`DISCOVER_ID`] returns the device's name, version and digest of its tools and events,
 //! so the gateway refuses to forward anything to firmware built from a
-//! different description.
+//! different description. If a result has a picture, calls to [`PICTURE_ID`] with
+//! `{"at": offset}` return it in pieces: `{"d": bytes}`.
 //!
 //! Trust: `_confirmed` is set by the gateway after a person approved a
 //! hazardous call. That's sound on a point-to-point link (USB). On a shared
@@ -35,14 +36,18 @@ pub mod host;
 use dcp_wire::cbor::{MapReader, MapWriter, Value};
 use dcp_wire::cobs::{Deframer, wrap};
 use dcp_wire::{Frame, HEADER_LEN, Header, Kind, Status, intent_id};
-use mcp_device::desc::table_digest;
+use mcp_device::desc::digest;
 use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
 use mcp_device::json::SliceWriter;
 use mcp_device::validate::ArgValue;
 
-/// Reserved tool id answering with name, version and tool-table digest.
+/// Reserved tool id answering with name, version and digest of its tools and events.
 pub const DISCOVER_ID: u16 = intent_id("server/discover");
+/// Reserved tool id answering with a piece of the picture that the last result had.
+pub const PICTURE_ID: u16 = intent_id("picture/read");
+/// Of the frame with a piece, everything else.
+const PIECE_OVERHEAD: usize = HEADER_LEN + 6;
 /// Reserved argument key: idempotency key (CBOR int).
 pub const KEY_IDEM: &str = "_idem";
 /// Reserved argument key: a person confirmed this call (CBOR bool).
@@ -170,7 +175,7 @@ fn handle<D: Device + ?Sized>(
 
     if h.intent_id == DISCOVER_ID {
         let (name, version) = dev.info();
-        let digest = table_digest(dev.tools());
+        let digest = digest(dev.tools(), dev.events());
         let mut hex = [0u8; 16];
         for (i, b) in digest.to_be_bytes().iter().enumerate() {
             hex[2 * i] = HEX[(b >> 4) as usize];
@@ -183,6 +188,22 @@ fn handle<D: Device + ?Sized>(
                 .str("digest", hex)?
                 .int("tools", dev.tools().len() as i64)
                 .map(|_| ())
+        });
+    }
+
+    if h.intent_id == PICTURE_ID {
+        let at = body.get("at").ok()?.and_then(|at| at.as_i64());
+        let rest = at
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| dev.jpeg()?.get(at..))
+            .filter(|rest| !rest.is_empty());
+        let Some(rest) = rest else {
+            return err(scratch, Status::Denied, "no_picture");
+        };
+        let len = scratch.len().saturating_sub(PIECE_OVERHEAD);
+        let piece = &rest[..rest.len().min(len)];
+        return write_frame(scratch, Header::new(Kind::Reply, h.seq, h.intent_id), |m| {
+            m.bytes("d", piece).map(|_| ())
         });
     }
 
@@ -218,7 +239,11 @@ fn handle<D: Device + ?Sized>(
     let json = w.finish()?;
     match result {
         Ok(outcome) => write_frame(scratch, Header::new(Kind::Reply, h.seq, h.intent_id), |m| {
-            m.str("o", outcome.as_str())?.str("s", json).map(|_| ())
+            m.str("o", outcome.as_str())?.str("s", json)?;
+            if let Some(jpeg) = dev.jpeg() {
+                m.int("p", jpeg.len() as i64)?;
+            }
+            Ok(())
         }),
         Err(e) => write_frame(scratch, Header::new(Kind::Error, h.seq, h.intent_id), |m| {
             m.int("status", status_of(&e) as i64)?
@@ -242,7 +267,8 @@ fn argument(value: Value<'_>) -> ArgValue<'_> {
         Value::Float(f) => ArgValue::Number(f),
         Value::Bool(b) => ArgValue::Bool(b),
         Value::Str(s) => ArgValue::Str(s),
-        Value::Null => ArgValue::Null,
+        // No parameter takes either.
+        Value::Null | Value::Bytes(_) => ArgValue::Null,
     }
 }
 

@@ -13,9 +13,16 @@ dcp-wire.workspace = true
 mcp-device.workspace = true
 mcp-serial = { path = "../mcp-serial", features = ["host"] }
 mcp_rs = { workspace = true, features = ["std"] }
+camera = { path = "../camera", features = ["remember"] }
 rgb-light = { path = "../rgb-light" }
+spectral-eye = { path = "../spectral-eye" }
 serialport = { version = "4", default-features = false }
+whiskers = { path = "../whiskers" }
 
 [dev-dependencies]
+base64 = "0.22"
+camera = { path = "../camera", features = ["sim"] }
 rgb-light = { path = "../rgb-light", features = ["sim"] }
 serde_json = "1"
+spectral-eye = { path = "../spectral-eye", features = ["sim"] }
+whiskers = { path = "../whiskers", features = ["sim"] }
