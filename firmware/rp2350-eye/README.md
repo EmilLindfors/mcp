@@ -9,8 +9,8 @@ Claude ──MCP (stdio)── mcp-gateway ──USB── RP2350 ──I2C─�
 ```
 
 Status: it builds, but has **not yet run on hardware**. The tests run the same eye,
-adapter and sensor driver on a computer, with a fake AS7343 whose registers follow the
-datasheet.
+adapter and [sensor driver](https://github.com/EmilLindfors/as7343-rs) on a computer,
+with a fake AS7343 whose registers follow the datasheet.
 
 ## Hardware
 
@@ -28,9 +28,6 @@ Keep the sensor and the LED still, with the space where you hold things about 2�
 in front of them. Calibrate again after you have moved anything.
 
 ## Flash
-
-The [AS7343 driver](Cargo.toml) isn't published yet. Until then, it has to be in
-`as7343-rs`, next to this repository.
 
 ```sh
 rustup target add thumbv8m.main-none-eabihf

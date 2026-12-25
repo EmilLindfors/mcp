@@ -11,7 +11,7 @@ name = "rp2350-eye"
 test = false
 
 [dependencies]
-as7343 = { path = "../../../as7343-rs", default-features = false, features = ["blocking"] }
+as7343 = { git = "https://github.com/EmilLindfors/as7343-rs", rev = "d064e77148f152b9b61ee714d4d0663b8209ef61", default-features = false, features = ["blocking"] }
 embedded-hal = "1"
 spectral-eye = { path = "../../crates/spectral-eye" }
 
