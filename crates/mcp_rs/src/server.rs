@@ -451,21 +451,29 @@ fn act<'s, 'a, D: Device>(
         .ok()
         .filter(|text| Json::parse(text).is_ok_and(Json::is_object))
         .ok_or(CallError::UnknownDelivery)?;
-    let jpeg = match device.jpeg() {
-        Some(jpeg) => {
-            let copy = rest
-                .get_mut(..jpeg.len())
-                .ok_or(CallError::UnknownDelivery)?;
-            copy.copy_from_slice(jpeg);
-            Some(&*copy)
-        }
-        None => None,
-    };
+    let (jpeg, rest) = copy(device.jpeg(), rest)?;
+    let (previous, _) = copy(device.previous_jpeg(), rest)?;
     Ok(Done {
         outcome,
         state,
         jpeg,
+        previous,
     })
+}
+
+/// Copy a picture to the start of `buf`. Also returns the rest of it.
+fn copy<'s>(
+    jpeg: Option<&[u8]>,
+    buf: &'s mut [u8],
+) -> Result<(Option<&'s [u8]>, &'s mut [u8]), CallError> {
+    let Some(jpeg) = jpeg else {
+        return Ok((None, buf));
+    };
+    let (copy, rest) = buf
+        .split_at_mut_checked(jpeg.len())
+        .ok_or(CallError::UnknownDelivery)?;
+    copy.copy_from_slice(jpeg);
+    Ok((Some(copy), rest))
 }
 
 /// The device refuses `null` for every parameter, as it must an array or an

@@ -54,6 +54,7 @@ pub(crate) struct Done<'a> {
     pub outcome: Outcome,
     pub state: &'a str,
     pub jpeg: Option<&'a [u8]>,
+    pub previous: Option<&'a [u8]>,
 }
 
 /// What a result says about its call.
@@ -321,14 +322,18 @@ impl Reply<'_> {
                     outcome,
                     state,
                     jpeg,
+                    previous,
                 } = done;
                 f.write_str("{\"content\":[{\"type\":\"text\",\"text\":")?;
                 json::string(f, state)?;
                 f.write_char('}')?;
                 if let Some(jpeg) = jpeg {
-                    f.write_str(",{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":\"")?;
-                    write_base64(f, jpeg)?;
-                    f.write_str("\"}")?;
+                    write_image(f, jpeg)?;
+                }
+                if let Some(previous) = previous {
+                    // Otherwise a model could mix them up.
+                    f.write_str(",{\"type\":\"text\",\"text\":\"The previous picture:\"}")?;
+                    write_image(f, previous)?;
                 }
                 write!(
                     f,
@@ -410,6 +415,12 @@ impl Reply<'_> {
         self.write_common(f, None)?;
         f.write_char('}')
     }
+}
+
+fn write_image(f: &mut Formatter<'_>, jpeg: &[u8]) -> fmt::Result {
+    f.write_str(",{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":\"")?;
+    write_base64(f, jpeg)?;
+    f.write_str("\"}")
 }
 
 fn write_base64(f: &mut Formatter<'_>, data: &[u8]) -> fmt::Result {

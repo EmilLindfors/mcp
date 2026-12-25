@@ -149,6 +149,22 @@ fn a_limit_for_each_hour() {
     assert_eq!(r.err.matches("NOT starting").count(), 1);
 }
 
+/// Once, also if the server is started again.
+#[test]
+fn at_the_beginning() {
+    let answers = [
+        LIST.into(),
+        page(&[], false),
+        page(&[], false),
+        String::new(),
+    ];
+    let options = ["--now", "--when", "change=closer", "moved"];
+    let r = run(&options, &answers, &["cat"], 6500);
+    assert_eq!(r.err.matches("waiting for moved").count(), 2, "{}", r.err);
+    let nothing = json!({"event": "moved", "events": [], "truncated": false});
+    assert_eq!(r.news(), [nothing]);
+}
+
 #[test]
 fn an_agent_that_hangs_or_fails() {
     let mut answers = vec![LIST.into()];

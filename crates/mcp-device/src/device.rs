@@ -107,6 +107,11 @@ pub trait Device {
         None
     }
 
+    /// An older picture to compare that one with. Only if there is a [`jpeg`](Self::jpeg).
+    fn previous_jpeg(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// Drive time-based behaviour (leases, effects, verification). When
     /// something noteworthy happens, write a JSON object describing it to
     /// `out` and return the event name.

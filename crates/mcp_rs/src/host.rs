@@ -14,9 +14,9 @@ use crate::Server;
 
 pub use http::serve_http;
 
-/// Room for the state that a device writes, and a picture. Memory that isn't used
-/// costs nothing.
-const STATE: usize = 4 * 1024 * 1024;
+/// Room for the state that a device writes, and two pictures of up to 4 MB. Memory that
+/// isn't used costs nothing.
+const STATE: usize = 9 * 1024 * 1024;
 
 /// An MCP host for one device.
 pub struct Host<D>(Server<D>);

@@ -12,6 +12,8 @@ publish = false
 default = []
 # Host-side simulated camera (std).
 sim = []
+# Remembers the last picture in a file (std).
+remember = []
 
 [dependencies]
 mcp-device.workspace = true
@@ -22,7 +24,11 @@ serde_json = "1"
 
 [[example]]
 name = "camera_stdio"
-required-features = ["sim"]
+required-features = ["remember", "sim"]
+
+[[test]]
+name = "remember"
+required-features = ["remember", "sim"]
 
 [[test]]
 name = "camera"

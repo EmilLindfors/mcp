@@ -58,6 +58,9 @@ cargo build --release -p mcp-gateway   # from the repository root
 claude mcp add camera -- "$PWD/target/release/mcp-gateway" --port /dev/ttyACM0
 ```
 
+Add `--remember "$HOME/last-picture.jpg"` to let Claude [see what has
+changed](../../crates/camera/README.md#what-has-changed).
+
 On Windows the port is one like `COM5`, and on macOS `/dev/cu.usbmodem…`. Only one
 program can use it at a time. After you have unplugged the board, reconnect the server
 with `/mcp`.

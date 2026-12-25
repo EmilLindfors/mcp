@@ -24,6 +24,7 @@ event as JSON on its stdin.
 
 options, before EVENT:
   --when FIELD=VALUE  only if the event has this value. All have to match
+  --now               also start it once at the beginning, without an event
   --per-hour N        start the agent at most N times an hour (default: 10)
   --timeout SECONDS   stop an agent that takes longer (default: 600)";
 
@@ -38,16 +39,21 @@ struct Options {
     server: Vec<String>,
     agent: Vec<String>,
     when: Vec<(String, String)>,
+    now: bool,
     per_hour: usize,
     timeout: Duration,
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
-    let (mut when, mut per_hour, mut timeout) = (Vec::new(), 10, 600);
+    let (mut when, mut now, mut per_hour, mut timeout) = (Vec::new(), false, 10, 600);
     let event = loop {
         let arg = args.next().ok_or("EVENT is missing")?;
         if !arg.starts_with('-') {
             break arg;
+        }
+        if arg == "--now" {
+            now = true;
+            continue;
         }
         let value = args.next().ok_or(format!("{arg} needs a value"))?;
         let number = || value.parse().map_err(|_| format!("{arg} needs a number"));
@@ -71,6 +77,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         server,
         agent,
         when,
+        now,
         per_hour,
         timeout: Duration::from_secs(timeout as u64),
     })
@@ -118,7 +125,11 @@ fn check(options: &Options, listed: &Value) -> Result<(), String> {
 }
 
 /// Waits for events and starts the agent, until the server is lost.
-fn listen(options: &Options, starts: &mut VecDeque<Instant>) -> Result<Infallible, Failure> {
+fn listen(
+    options: &Options,
+    now: &mut bool,
+    starts: &mut VecDeque<Instant>,
+) -> Result<Infallible, Failure> {
     let mut server = Server::start(&options.server)?;
     let listed = server.ask("events/list", json!({}))?;
     check(options, &listed).map_err(Failure::Refused)?;
@@ -155,7 +166,7 @@ fn listen(options: &Options, starts: &mut VecDeque<Instant>) -> Result<Infallibl
             when.all(|(field, value)| plain(&event["data"][field]) == *value)
         };
         // One that got lost could have matched.
-        if truncated || events.iter().any(matches) {
+        if std::mem::take(now) || truncated || events.iter().any(matches) {
             let news = json!({"event": options.event, "events": events, "truncated": truncated});
             wake(options, starts, &news).map_err(Failure::Refused)?;
         }
@@ -219,9 +230,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut starts = VecDeque::new();
+    let (mut now, mut starts) = (options.now, VecDeque::new());
     loop {
-        match listen(&options, &mut starts) {
+        match listen(&options, &mut now, &mut starts) {
             Ok(never) => match never {},
             Err(Failure::Refused(problem)) => {
                 say(&problem);

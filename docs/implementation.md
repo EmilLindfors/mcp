@@ -158,7 +158,7 @@ differences from `mcp_rs`:
 | Key and argument comparison | 64-bit FNV-1a hashes |
 | Outstanding confirmations | The last 4 (32 on the official SDK), valid for 5 minutes. Lost on restart |
 | Request over HTTP, with its headers | 4 KB on the ESP32, 8 KB on a computer |
-| State and picture together | 4 MB on a computer. On a chip, the buffer for the state |
+| Picture | 4 MB on a computer. On a chip, what fits into the buffer after the state |
 | JSON message | 32 levels deep, 64 object members in all |
 | Retry after a failed write or restoration | Every 5 seconds |
 
@@ -201,7 +201,8 @@ with the same arguments and controls, once.
   something, and directions with too little light are `unsure`, not empty.
 - **[Camera](../crates/camera):** `look` counts as `observe`, although others may care
   that it looks. A call is `deferred` until its picture is ready, and one that didn't
-  arrive whole is an error.
+  arrive whole is an error. A chip has memory for one picture, so the one before is kept in
+  a file by `mcp-gateway`. It follows the new one, after a text block that says which it is.
 
 The light and the heat pump emit `lease_expired` when a lease ends and `restore_failed` for each
 failed attempt.

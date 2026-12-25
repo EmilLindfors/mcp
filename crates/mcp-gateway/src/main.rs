@@ -1,14 +1,19 @@
-//! `mcp-gateway --port /dev/ttyACM0`
+//! `mcp-gateway --port /dev/ttyACM0 [--remember FILE]`
 //!
-//! Serves a device on a serial port as an MCP server on stdio: the RGB light or
-//! the spectral eye. Add it to an MCP client, for example:
+//! Serves a device on a serial port as an MCP server on stdio: the RGB light,
+//! the eye, the whiskers or the camera. Add it to an MCP client, for example:
 //!
 //! ```sh
 //! claude mcp add esp32-light -- /path/to/mcp-gateway --port /dev/ttyACM0
 //! ```
+//!
+//! With `--remember`, the camera keeps its last picture in that file. `look` then
+//! returns that one, too, so that an agent sees what has changed.
 
 use std::time::Duration;
 
+use camera::remember::Remembering;
+use mcp_device::device::Device;
 use mcp_gateway::SerialDevice;
 use mcp_rs::host::{Host, serve_stdio};
 
@@ -19,11 +24,13 @@ fn main() {
     } else {
         "/dev/ttyACM0"
     });
+    let mut remember = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--port" | "-p" => port = args.next().expect("--port needs a path"),
+            "--remember" => remember = Some(args.next().expect("--remember needs a file")),
             "--help" | "-h" => {
-                eprintln!("usage: mcp-gateway [--port PATH]");
+                eprintln!("usage: mcp-gateway [--port PATH] [--remember FILE]");
                 return;
             }
             other => {
@@ -56,8 +63,20 @@ fn main() {
             std::process::exit(1);
         }
     };
-    use mcp_device::device::Device;
     let (name, version) = device.info();
     eprintln!("[gateway] connected to {name} {version} on {port}; serving MCP on stdio");
-    serve_stdio(Host::new(device), |_, _| {});
+    let Some(file) = remember else {
+        return serve_stdio(Host::new(device), |_, _| {});
+    };
+    if name != "camera" {
+        eprintln!("[gateway] --remember is only for the camera");
+        std::process::exit(2);
+    }
+    match Remembering::new(device, file.clone().into()) {
+        Ok(camera) => serve_stdio(Host::new(camera), |_, _| {}),
+        Err(e) => {
+            eprintln!("[gateway] can't remember pictures in {file}: {e}");
+            std::process::exit(1);
+        }
+    }
 }
