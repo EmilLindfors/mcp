@@ -12,6 +12,7 @@ this implementation.
 | Its stdio and sockets on a computer | `mcp_rs`, feature `std` | Host |
 | The same on the official Rust SDK | `interop/rmcp-server` | Host (`std`) |
 | Serial link to a device | `mcp-gateway`, `mcp-serial` | Host, device |
+| Starting an agent when a device has an event | `mcp-wake` | Host |
 | Tool descriptions, validation, policy | `mcp-device` | Device (`no_std`, no heap) |
 | Devices | `rgb-light`, `heatpump`, `ph-meter`, `spectral-eye`, `whiskers`, `camera` | Device or simulator |
 
@@ -111,7 +112,8 @@ The [eye](../crates/spectral-eye/README.md#wake-an-agent) and the
 [whiskers](../crates/whiskers/README.md#wake-an-agent) declare one event each.
 The messages were checked against the extension's JSON schema. Claude Code 2.1.358
 connects with 2026-07-28, but nobody has subscribed with it yet: it only offers that
-in a local terminal session.
+in a local terminal session. For agents that run alone, [`mcp-wake`](../crates/mcp-wake)
+polls instead, and starts one for each event.
 
 ## On the official SDK
 

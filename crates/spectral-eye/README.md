@@ -105,6 +105,9 @@ requirements](https://code.claude.com/docs/en/mcp#mcp-events) if Claude finds no
 Claude acts on an event with the permissions that the session has. An event from the eye
 has only numbers and fixed words in it.
 
+**Without anyone there,** [`mcp-wake`](../mcp-wake/README.md) can start an agent for each
+event.
+
 ## Try it without hardware
 
 ```sh

@@ -39,6 +39,7 @@ across resets.
 | [`mcp-serve`](crates/mcp-serve) | A small server for ordinary tools on a computer, not devices: Streamable HTTP, fixed tokens and OAuth, with few dependencies |
 | [`mcp-serial`](crates/mcp-serial) | Binary binding of MCP tool calls over DCP v0.3 framing (COBS + CRC + CBOR), for devices on serial links: no JSON parser on the device, tool-table digest for drift detection |
 | [`mcp-gateway`](crates/mcp-gateway) | Serves a serial-attached device as an MCP server on stdio; a silent device yields outcome `unknown` for actions |
+| [`mcp-wake`](crates/mcp-wake) | Starts an agent when a device has an event, for example to take a picture when the whiskers feel something |
 | [`atlas-ezo`](crates/atlas-ezo) | Atlas Scientific EZO circuits over I2C, without waiting for them. Has simulated ones for tests |
 | [`board-setup`](crates/board-setup) | Gives a board its WiFi network over USB, and lets it make its own TLS key and token |
 | [`ph-meter`](crates/ph-meter) | A pH meter that also says when its probe was calibrated, and how |

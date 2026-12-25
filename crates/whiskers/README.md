@@ -94,6 +94,9 @@ yet**, only with a test client.
 
 An event has only numbers and fixed words in it.
 
+**Without anyone there,** [`mcp-wake`](../mcp-wake/README.md) starts an agent for each
+event, for example to take a picture of what came closer.
+
 ## Try it without hardware
 
 ```sh

@@ -41,9 +41,8 @@ that in the picture.
 ## Together with the other senses
 
 The camera can't wake an agent, but the [whiskers](../whiskers/README.md#wake-an-agent)
-and the [eye](../spectral-eye/README.md#wake-an-agent) can. For example: *Subscribe to
-something_moved of the whiskers. When something comes closer, take a picture and tell me
-what it is.* That costs no pictures as long as nothing happens. It hasn't been tried yet.
+and the [eye](../spectral-eye/README.md#wake-an-agent) can. So the agent only takes a
+picture when something has happened. [`mcp-wake`](../mcp-wake/README.md) shows how.
 
 ## Try it without hardware
 
