@@ -469,3 +469,49 @@ fn the_eye_conforms() {
         json!({"status": "calibrated", "points": [0, 100]})
     );
 }
+
+#[test]
+fn the_whiskers_conform() {
+    use whiskers::Whiskers;
+    use whiskers::sim::{OBJECT, room};
+
+    let (world, sensor) = room();
+    let mut s = Session {
+        host: Host::new(Whiskers::new(sensor)),
+        now: 0,
+    };
+    let wait = |s: &mut Session<_>| {
+        for _ in 0..500 {
+            s.now += 10;
+            world.borrow_mut().now_ms = s.now;
+            s.host.poll(s.now);
+        }
+    };
+    wait(&mut s);
+    s.definitions();
+    assert_eq!(s.state()["feels"], "something");
+    let tools = s.send("tools/list", json!({}), None);
+    for tool in tools["tools"].as_array().unwrap() {
+        let params = json!({"name": tool["name"], "arguments": {}});
+        let result = s.send("tools/call", params, Some(json!({})));
+        let state = &result["structuredContent"];
+        check("State", state);
+        jsonschema::validate(&tool["outputSchema"], state).unwrap();
+    }
+    let page = s.send("events/poll", json!({"name": "something_moved"}), None);
+    world.borrow_mut().object = Some(OBJECT);
+    wait(&mut s);
+    let params = json!({"name": "something_moved", "cursor": page["cursor"]});
+    let page = s.send("events/poll", params, None);
+    assert_eq!(page["events"][0]["data"]["change"], "closer", "{page}");
+    // Without a sensor, there is no state, and waiting for an event would be in vain.
+    world.borrow_mut().fault = whiskers::sim::Fault::NoAnswer;
+    wait(&mut s);
+    let params = json!({"name": "something_moved", "_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }});
+    let poll = json!({"jsonrpc": "2.0", "id": 1, "method": "events/poll", "params": params});
+    let reply = s.host.handle(&poll, s.now).unwrap();
+    assert_eq!(reply["error"]["code"], -32603, "{reply}");
+}

@@ -16,17 +16,12 @@ embedded-hal = "1"
 spectral-eye = { path = "../../crates/spectral-eye" }
 
 [target.'cfg(target_os = "none")'.dependencies]
-cortex-m = { version = "0.7", features = ["inline-asm"] }
 cortex-m-rt = "0.7"
 embassy-executor = { version = "0.10", features = ["executor-thread", "platform-cortex-m"] }
-embassy-futures = "0.1"
 embassy-rp = { version = "0.10", features = ["binary-info", "critical-section-impl", "rp235xa", "time-driver"] }
 embassy-time = "0.5"
-embassy-usb = "0.6"
 embedded-hal-async = "1"
-mcp-device = { path = "../../crates/mcp-device" }
-mcp-serial = { path = "../../crates/mcp-serial" }
-static_cell = "2"
+rp2350-usb = { path = "../rp2350-usb" }
 
 [dev-dependencies]
 mcp-device = { path = "../../crates/mcp-device" }

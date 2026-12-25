@@ -52,6 +52,7 @@ rand = "0.10"
 embassy-net-driver-channel = "0.4"
 embassy-sync = "0.8"
 embassy-time = { version = "0.5", features = ["generic-queue-8", "std"] }
+whiskers = { path = "../whiskers", features = ["sim"] }
 
 [[test]]
 name = "extension_schema"

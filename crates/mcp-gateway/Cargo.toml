@@ -16,8 +16,10 @@ mcp_rs = { workspace = true, features = ["std"] }
 rgb-light = { path = "../rgb-light" }
 spectral-eye = { path = "../spectral-eye" }
 serialport = { version = "4", default-features = false }
+whiskers = { path = "../whiskers" }
 
 [dev-dependencies]
 rgb-light = { path = "../rgb-light", features = ["sim"] }
 serde_json = "1"
 spectral-eye = { path = "../spectral-eye", features = ["sim"] }
+whiskers = { path = "../whiskers", features = ["sim"] }

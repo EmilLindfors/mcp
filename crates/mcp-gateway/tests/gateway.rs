@@ -598,3 +598,56 @@ fn firmware_without_the_events_is_refused() {
     let (_, device) = eye(&[]);
     assert!(matches!(device, Err(GatewayError::Drift { .. })));
 }
+
+/// Its map is the longest reply of all devices.
+#[test]
+fn the_whiskers_map_fits_the_link() {
+    struct Moving(
+        whiskers::Whiskers<whiskers::sim::SimSensor>,
+        whiskers::sim::Room,
+    );
+    impl Device for Moving {
+        fn tools(&self) -> &'static [Tool] {
+            self.0.tools()
+        }
+        fn events(&self) -> &'static [Event] {
+            self.0.events()
+        }
+        fn info(&self) -> (&'static str, &'static str) {
+            self.0.info()
+        }
+        fn call<'a>(
+            &mut self,
+            tool: &str,
+            args: &mut dyn Iterator<Item = (&'a str, ArgValue<'a>)>,
+            meta: CallMeta,
+            out: &mut dyn std::fmt::Write,
+        ) -> Result<Outcome, CallError> {
+            self.0.call(tool, args, meta, out)
+        }
+        fn poll(&mut self, now_ms: u64, out: &mut dyn std::fmt::Write) -> Option<&'static str> {
+            self.1.borrow_mut().now_ms = now_ms;
+            self.0.poll(now_ms, out)
+        }
+    }
+    let (room, sensor) = whiskers::sim::room();
+    room.borrow_mut().wall_cm = Some(300.0);
+    let device = Moving(whiskers::Whiskers::new(sensor), room.clone());
+    let (rig, port) = port_of(device, room);
+    let known = [EYE, (whiskers::TOOLS, whiskers::EVENTS)];
+    let mut d = SerialDevice::connect(port, &known, Duration::from_millis(200)).unwrap();
+    while rig.clock.get() < 1000 {
+        d.poll(0, &mut String::new());
+    }
+    let mut out = String::new();
+    d.call(
+        "read_map",
+        &mut std::iter::empty(),
+        CallMeta::default(),
+        &mut out,
+    )
+    .unwrap();
+    let state: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(state["map_cm"].as_array().unwrap().len(), 8, "{state}");
+    assert!(state["zones"].as_u64().unwrap() > 50, "{state}");
+}

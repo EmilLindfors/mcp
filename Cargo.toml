@@ -11,6 +11,7 @@ members = [
     "crates/ph-meter",
     "crates/rgb-light",
     "crates/spectral-eye",
+    "crates/whiskers",
     "crates/atlas-ezo",
     "crates/i2c-bench",
     "crates/mcp-serial",

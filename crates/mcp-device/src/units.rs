@@ -37,6 +37,8 @@ pub const WATT: Unit = Unit("W");
 pub const MG_PER_L: Unit = Unit("mg/L");
 /// Metres.
 pub const METRE: Unit = Unit("m");
+/// Centimetres.
+pub const CENTIMETRE: Unit = Unit("cm");
 /// Plane angle in degrees (e.g. hue).
 pub const DEGREE: Unit = Unit("deg");
 /// Hertz.
