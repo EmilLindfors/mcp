@@ -44,10 +44,12 @@ across resets.
 | [`ph-meter`](crates/ph-meter) | A pH meter that also says when its probe was calibrated, and how |
 | [`spectral-eye`](crates/spectral-eye) | An eye: sees the light in the room, and with its own lamp the colour of what is in front of it. Knows when it can't see, and can wake an agent when the light changes |
 | [`whiskers`](crates/whiskers) | Whiskers: feel how far things are in 8×8 directions, without touching them. Know what they can't feel, and can wake an agent when something comes, goes or moves |
+| [`camera`](crates/camera) | A camera: takes a picture when asked, never an old or damaged one |
 | [`i2c-bench`](crates/i2c-bench) | Tools for setting up I2C sensors over MCP: find them, watch their readings and calibrate them. Knows the Atlas Scientific EZO circuits |
 | [`firmware/esp32c6-light`](firmware/esp32c6-light) | ESP32-C6 firmware: onboard WS2812 + optional BH1750, by itself over WiFi or through `mcp-gateway` over USB (builds; not yet run on hardware) |
 | [`firmware/rp2350-eye`](firmware/rp2350-eye) | RP2350 firmware: the eye with an AS7343 sensor, through `mcp-gateway` over USB (builds; not yet run on hardware) |
 | [`firmware/rp2350-whiskers`](firmware/rp2350-whiskers) | The same for the whiskers with a VL53L5CX sensor (builds; not yet run on hardware) |
+| [`firmware/rp2350-camera`](firmware/rp2350-camera) | The same for the camera with an Arducam Mega (builds; not yet run on hardware) |
 | [`heatpump`](crates/heatpump) | Second test device: an IR heat pump that never acknowledges. Exercises outcome `unknown`, state that stays `unverified`, dry-run, leases and compressor protection with a mock IR sink |
 | [`dcp-wire`](crates/dcp-wire) | Device Context Protocol v0.3 wire format; passes the upstream conformance suite |
 | [`dcp-device`](crates/dcp-device) | Sans-IO DCP device runtime; interoperates with the Python reference Bridge |

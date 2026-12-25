@@ -1,0 +1,42 @@
+[package]
+name = "rp2350-camera"
+description = "RP2350 firmware: the camera with an Arducam Mega, over USB"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "rp2350-camera"
+test = false
+
+[dependencies]
+camera = { path = "../../crates/camera" }
+embassy-futures = "0.1"
+embassy-sync = "0.8"
+embedded-hal = "1"
+embedded-hal-async = "1"
+
+[target.'cfg(target_os = "none")'.dependencies]
+cortex-m-rt = "0.7"
+embassy-executor = { version = "0.10", features = ["executor-thread", "platform-cortex-m"] }
+embassy-rp = { version = "0.10", features = ["binary-info", "critical-section-impl", "rp235xa", "time-driver"] }
+embassy-time = "0.5"
+embedded-hal-bus = { version = "0.3", features = ["async"] }
+rp2350-usb = { path = "../rp2350-usb" }
+static_cell = "2"
+
+[dev-dependencies]
+camera = { path = "../../crates/camera", features = ["sim"] }
+critical-section = { version = "1", features = ["std"] }
+mcp-device = { path = "../../crates/mcp-device" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = 2
+
+[profile.dev]
+opt-level = "s"

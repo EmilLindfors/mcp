@@ -33,33 +33,27 @@ pub struct Reply<'a> {
 )]
 pub(crate) enum Body<'a> {
     Fault(Fault<'a>),
-    Initialize {
-        version: &'static str,
-    },
+    Initialize { version: &'static str },
     Discover,
     Pong,
     Resources,
     Templates,
     Tools,
     EventTypes,
-    Events {
-        page: Page<'a>,
-        wait_ms: u32,
-    },
+    Events { page: Page<'a>, wait_ms: u32 },
     State(&'a str),
-    Done {
-        call: Call,
-        outcome: Outcome,
-        state: &'a str,
-    },
-    Refused {
-        call: Call,
-        error: CallError,
-    },
-    Declined {
-        call: Call,
-    },
+    Done { call: Call, done: Done<'a> },
+    Refused { call: Call, error: CallError },
+    Declined { call: Call },
     Ask(Question),
+}
+
+/// What the device said about a call.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Done<'a> {
+    pub outcome: Outcome,
+    pub state: &'a str,
+    pub jpeg: Option<&'a [u8]>,
 }
 
 /// What a result says about its call.
@@ -322,16 +316,23 @@ impl Reply<'_> {
                 self.write_common(f, Some(0))?;
                 f.write_char('}')
             }
-            Body::Done {
-                call,
-                outcome,
-                state,
-            } => {
+            Body::Done { call, done } => {
+                let Done {
+                    outcome,
+                    state,
+                    jpeg,
+                } = done;
                 f.write_str("{\"content\":[{\"type\":\"text\",\"text\":")?;
                 json::string(f, state)?;
+                f.write_char('}')?;
+                if let Some(jpeg) = jpeg {
+                    f.write_str(",{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":\"")?;
+                    write_base64(f, jpeg)?;
+                    f.write_str("\"}")?;
+                }
                 write!(
                     f,
-                    "}}],\"structuredContent\":{state},\"isError\":{}",
+                    "],\"structuredContent\":{state},\"isError\":{}",
                     outcome.is_error()
                 )?;
                 self.write_effect(f, *call, outcome.as_str(), None, None)
@@ -409,6 +410,24 @@ impl Reply<'_> {
         self.write_common(f, None)?;
         f.write_char('}')
     }
+}
+
+fn write_base64(f: &mut Formatter<'_>, data: &[u8]) -> fmt::Result {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // Many at once, since each write costs time.
+    for data in data.chunks(48) {
+        let mut text = [b'='; 64];
+        for (bytes, text) in data.chunks(3).zip(text.chunks_mut(4)) {
+            let byte = |i: usize| u32::from(bytes.get(i).copied().unwrap_or(0));
+            let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
+            for (i, digit) in text.iter_mut().take(bytes.len() + 1).enumerate() {
+                *digit = DIGITS[(bits >> (18 - 6 * i)) as usize & 63];
+            }
+        }
+        let len = data.len().div_ceil(3) * 4;
+        f.write_str(core::str::from_utf8(&text[..len]).map_err(|_| fmt::Error)?)?;
+    }
+    Ok(())
 }
 
 fn write_question(f: &mut Formatter<'_>, question: &Question) -> fmt::Result {

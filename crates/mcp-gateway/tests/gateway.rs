@@ -10,8 +10,10 @@ use std::io::{self, Read, Write};
 use std::rc::Rc;
 use std::time::Duration;
 
+use base64::prelude::*;
 use json_host::JsonHost;
 use mcp_device::device::{CallError, CallMeta, Device};
+use mcp_device::guard::Decision;
 use mcp_device::validate::ArgValue::Int;
 use mcp_device::{ArgValue, EXTENSION_ID, Event, Outcome, Tool};
 use mcp_gateway::{GatewayError, Kind, SerialDevice};
@@ -34,6 +36,8 @@ struct FakePort<D = Light> {
     clock: Rc<Cell<u64>>,
     mute: Rc<Cell<bool>>,
     drop_calls: Rc<Cell<bool>>,
+    /// How many answers arrive before one is lost.
+    lose_after: Rc<Cell<Option<u32>>>,
     fail_flush: Rc<Cell<bool>>,
 }
 
@@ -48,7 +52,9 @@ impl<D: Device> Write for FakePort<D> {
                 .link
                 .push(&mut self.device, b, self.clock.get(), &mut out)
             {
-                if !self.mute.get() {
+                let left = self.lose_after.get();
+                self.lose_after.set(left.and_then(|n| n.checked_sub(1)));
+                if !self.mute.get() && left != Some(0) {
                     self.out.extend(&out[..n]);
                 }
             }
@@ -88,6 +94,7 @@ struct Rig<W = Room> {
     clock: Rc<Cell<u64>>,
     mute: Rc<Cell<bool>>,
     drop_calls: Rc<Cell<bool>>,
+    lose_after: Rc<Cell<Option<u32>>>,
     fail_flush: Rc<Cell<bool>>,
 }
 
@@ -102,12 +109,14 @@ fn port_of<D, W>(device: D, world: W) -> (Rig<W>, FakePort<D>) {
     let clock = Rc::new(Cell::new(0));
     let mute = Rc::new(Cell::new(false));
     let drop_calls = Rc::new(Cell::new(false));
+    let lose_after = Rc::new(Cell::new(None));
     let fail_flush = Rc::new(Cell::new(false));
     let rig = Rig {
         world,
         clock: clock.clone(),
         mute: mute.clone(),
         drop_calls: drop_calls.clone(),
+        lose_after: lose_after.clone(),
         fail_flush: fail_flush.clone(),
     };
     (
@@ -119,6 +128,7 @@ fn port_of<D, W>(device: D, world: W) -> (Rig<W>, FakePort<D>) {
             clock,
             mute,
             drop_calls,
+            lose_after,
             fail_flush,
         },
     )
@@ -599,40 +609,55 @@ fn firmware_without_the_events_is_refused() {
     assert!(matches!(device, Err(GatewayError::Drift { .. })));
 }
 
+/// A simulated device that is told the time.
+struct Timed<D>(D, Box<dyn FnMut(u64)>);
+
+impl<D: Device> Device for Timed<D> {
+    fn tools(&self) -> &'static [Tool] {
+        self.0.tools()
+    }
+
+    fn events(&self) -> &'static [Event] {
+        self.0.events()
+    }
+
+    fn info(&self) -> (&'static str, &'static str) {
+        self.0.info()
+    }
+
+    fn call<'a>(
+        &mut self,
+        tool: &str,
+        args: &mut dyn Iterator<Item = (&'a str, ArgValue<'a>)>,
+        meta: CallMeta,
+        out: &mut dyn std::fmt::Write,
+    ) -> Result<Outcome, CallError> {
+        self.1(meta.now_ms);
+        self.0.call(tool, args, meta, out)
+    }
+
+    fn jpeg(&self) -> Option<&[u8]> {
+        self.0.jpeg()
+    }
+
+    fn poll(&mut self, now_ms: u64, out: &mut dyn std::fmt::Write) -> Option<&'static str> {
+        self.1(now_ms);
+        self.0.poll(now_ms, out)
+    }
+}
+
 /// Its map is the longest reply of all devices.
 #[test]
 fn the_whiskers_map_fits_the_link() {
-    struct Moving(
-        whiskers::Whiskers<whiskers::sim::SimSensor>,
-        whiskers::sim::Room,
-    );
-    impl Device for Moving {
-        fn tools(&self) -> &'static [Tool] {
-            self.0.tools()
-        }
-        fn events(&self) -> &'static [Event] {
-            self.0.events()
-        }
-        fn info(&self) -> (&'static str, &'static str) {
-            self.0.info()
-        }
-        fn call<'a>(
-            &mut self,
-            tool: &str,
-            args: &mut dyn Iterator<Item = (&'a str, ArgValue<'a>)>,
-            meta: CallMeta,
-            out: &mut dyn std::fmt::Write,
-        ) -> Result<Outcome, CallError> {
-            self.0.call(tool, args, meta, out)
-        }
-        fn poll(&mut self, now_ms: u64, out: &mut dyn std::fmt::Write) -> Option<&'static str> {
-            self.1.borrow_mut().now_ms = now_ms;
-            self.0.poll(now_ms, out)
-        }
-    }
     let (room, sensor) = whiskers::sim::room();
     room.borrow_mut().wall_cm = Some(300.0);
-    let device = Moving(whiskers::Whiskers::new(sensor), room.clone());
+    let time = room.clone();
+    let device = Timed(
+        whiskers::Whiskers::new(sensor),
+        Box::new(move |now| {
+            time.borrow_mut().now_ms = now;
+        }),
+    );
     let (rig, port) = port_of(device, room);
     let known = [EYE, (whiskers::TOOLS, whiskers::EVENTS)];
     let mut d = SerialDevice::connect(port, &known, Duration::from_millis(200)).unwrap();
@@ -650,4 +675,126 @@ fn the_whiskers_map_fits_the_link() {
     let state: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(state["map_cm"].as_array().unwrap().len(), 8, "{state}");
     assert!(state["zones"].as_u64().unwrap() > 50, "{state}");
+}
+
+type CameraRig = (
+    Rig<camera::sim::Room>,
+    SerialDevice<FakePort<Timed<camera::Photographer<camera::sim::SimCamera>>>>,
+);
+
+fn camera() -> CameraRig {
+    let (room, camera) = camera::sim::room();
+    let time = room.clone();
+    let device = Timed(
+        camera::Photographer::new(camera),
+        Box::new(move |now| {
+            time.borrow_mut().now_ms = now;
+        }),
+    );
+    let (rig, port) = port_of(device, room);
+    let known = [EYE, (camera::TOOLS, &[][..])];
+    let device = SerialDevice::connect(port, &known, Duration::from_millis(200));
+    (rig, device.expect("connects"))
+}
+
+fn look(device: &mut impl Device) -> Result<Value, CallError> {
+    let mut out = String::new();
+    let size = [("size", ArgValue::Str("large"))];
+    device.call("look", &mut size.into_iter(), CallMeta::default(), &mut out)?;
+    Ok(serde_json::from_str(&out).unwrap())
+}
+
+#[test]
+fn a_picture_arrives_in_pieces() {
+    let (rig, mut d) = camera();
+    let state = look(&mut d).unwrap();
+    assert_eq!(state["width"], 640, "{state}");
+    assert_eq!(d.jpeg(), Some(camera::sim::DESK));
+    assert_eq!(rig.world.borrow().taken, [camera::Size::Large]);
+    // It isn't there any more after the next call.
+    let mut out = String::new();
+    d.call(
+        "read_state",
+        &mut [].into_iter(),
+        CallMeta::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(d.jpeg(), None);
+
+    // And as MCP. The size of the last piece is a different one each time.
+    let mut host = Host::new(d);
+    for len in 0..3 {
+        // With a comment, so that its size is a different one each time.
+        let comment = [&[0xFF, 0xFE, 0, 2 + len][..], &vec![b'x'; len.into()]].concat();
+        let mut scene = camera::sim::DESK.to_vec();
+        scene.splice(2..2, comment);
+        rig.world.borrow_mut().scene = Some(scene.clone());
+        let reply = host
+            .handle(&tools_call(1, "look", json!({}), json!({})), 0)
+            .unwrap();
+        let content = &reply["result"]["content"];
+        assert_eq!(content.as_array().unwrap().len(), 2);
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/jpeg");
+        let data = content[1]["data"].as_str().unwrap();
+        assert_eq!(BASE64_STANDARD.decode(data).unwrap(), scene);
+        assert_eq!(reply["result"]["structuredContent"]["height"], 480);
+        assert_eq!(reply["result"]["isError"], false);
+    }
+}
+
+#[test]
+fn the_gateway_waits_for_a_picture() {
+    let (rig, mut d) = camera();
+    rig.world.borrow_mut().takes_ms = 500;
+    look(&mut d).unwrap();
+    assert_eq!(
+        rig.world.borrow().taken.len(),
+        1,
+        "one picture for one call"
+    );
+    assert_eq!(d.jpeg(), Some(camera::sim::DESK));
+}
+
+/// An action isn't repeated behind the agent's back.
+#[test]
+fn only_reads_are_waited_for() {
+    let (_, mut d) = connect();
+    let mut set = |brightness| {
+        let mut args = [("brightness", Int(brightness))].into_iter();
+        d.call(
+            "set_light",
+            &mut args,
+            CallMeta::default(),
+            &mut String::new(),
+        )
+    };
+    let result = (0..20).find_map(|i| set(i % 2 * 100).err());
+    let deferred = matches!(result, Some(CallError::Policy(Decision::Deferred { .. })));
+    assert!(deferred, "{result:?}");
+}
+
+#[test]
+fn a_lost_piece_is_asked_for_again() {
+    let (rig, mut d) = camera();
+    for lost in 1..=10 {
+        rig.lose_after.set(Some(lost));
+        look(&mut d).unwrap();
+        assert_eq!(rig.lose_after.get(), None);
+        assert_eq!(d.jpeg(), Some(camera::sim::DESK));
+    }
+}
+
+#[test]
+fn a_picture_that_gets_lost_is_an_error() {
+    let (rig, mut d) = camera();
+    rig.world.borrow_mut().scene = None;
+    assert_eq!(look(&mut d), Err(CallError::Transmit));
+    rig.world.borrow_mut().scene = Some(camera::sim::DESK.to_vec());
+    rig.mute.set(true);
+    assert_eq!(look(&mut d), Err(CallError::Transmit));
+    assert_eq!(d.jpeg(), None);
+    rig.mute.set(false);
+    look(&mut d).unwrap();
 }

@@ -101,6 +101,12 @@ pub trait Device {
         out: &mut dyn fmt::Write,
     ) -> Result<Outcome, CallError>;
 
+    /// The picture that belongs to the result of the latest call, as a whole JPEG
+    /// file. It has to stay the same until the next call.
+    fn jpeg(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// Drive time-based behaviour (leases, effects, verification). When
     /// something noteworthy happens, write a JSON object describing it to
     /// `out` and return the event name.

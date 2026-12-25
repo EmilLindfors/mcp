@@ -13,7 +13,7 @@ this implementation.
 | The same on the official Rust SDK | `interop/rmcp-server` | Host (`std`) |
 | Serial link to a device | `mcp-gateway`, `mcp-serial` | Host, device |
 | Tool descriptions, validation, policy | `mcp-device` | Device (`no_std`, no heap) |
-| Devices | `rgb-light`, `heatpump`, `ph-meter`, `spectral-eye`, `whiskers` | Device or simulator |
+| Devices | `rgb-light`, `heatpump`, `ph-meter`, `spectral-eye`, `whiskers`, `camera` | Device or simulator |
 
 One static tool table drives argument checking, the policy guard and the
 `tools/list` JSON. The device writes its structured result once, as JSON text.
@@ -156,6 +156,7 @@ differences from `mcp_rs`:
 | Key and argument comparison | 64-bit FNV-1a hashes |
 | Outstanding confirmations | The last 4 (32 on the official SDK), valid for 5 minutes. Lost on restart |
 | Request over HTTP, with its headers | 4 KB on the ESP32, 8 KB on a computer |
+| State and picture together | 4 MB on a computer. On a chip, the buffer for the state |
 | JSON message | 32 levels deep, 64 object members in all |
 | Retry after a failed write or restoration | Every 5 seconds |
 
@@ -196,6 +197,9 @@ with the same arguments and controls, once.
 - **[Whiskers](../crates/whiskers):** only measure as well. They can't check themselves:
   an empty room and a broken laser look the same. So they say when they last felt
   something, and directions with too little light are `unsure`, not empty.
+- **[Camera](../crates/camera):** `look` counts as `observe`, although others may care
+  that it looks. A call is `deferred` until its picture is ready, and one that didn't
+  arrive whole is an error.
 
 The light and the heat pump emit `lease_expired` when a lease ends and `restore_failed` for each
 failed attempt.
@@ -212,10 +216,13 @@ version negotiation, resource registry or JSON parser.
   reserved: `_idem` (integer) and `_confirmed` (boolean) come from the gateway.
 - At connection time the gateway compares a digest of the tool table: names,
   IDs, safety, dry-run, idempotence and input limits, and the names of the events, but not lease policy,
-  intervals or outputs. It knows the light, the eye and the whiskers. A match doesn't
+  intervals or outputs. It knows the light, the eye, the whiskers and the camera. A match doesn't
   authenticate the firmware or detect a later swap.
 - If no conclusive reply arrives, an action ends as `unknown`. A read or
   preview fails instead, since it can't have had an effect.
+- A picture is announced with its size in the result, and the gateway fetches it in
+  pieces of up to 2 KB, as CBOR byte strings, which DCP doesn't have. It asks again
+  for a lost piece. While a read is `deferred`, the gateway waits for up to 10 seconds.
 - Anyone who can write to the bus can claim that a call was confirmed. Use a
   trusted point-to-point connection such as USB. A shared bus first needs
   authenticated transport with replay protection.
@@ -260,7 +267,8 @@ output schema and the extension's schema.
 
 1. Run the light on an ESP32 with a BH1750 or photoresistor, over WiFi and USB.
 2. Run the [eye](../firmware/rp2350-eye) on an RP2350 with an AS7343, and let it
-   wake Claude Code. Then the [whiskers](../firmware/rp2350-whiskers) with a VL53L5CX.
+   wake Claude Code. Then the [whiskers](../firmware/rp2350-whiskers) with a VL53L5CX,
+   and the [camera](../firmware/rp2350-camera) with an Arducam Mega.
 3. Measure how long TLS takes on the chip. If it's too slow, let a connection
    carry several requests.
 4. Discuss the extension with an MCP working or interest group. Tool

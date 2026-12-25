@@ -6,11 +6,14 @@
 //! reference Bridge and the conformance suite. The reader is more lenient than
 //! the SPEC requires: it accepts longer strings, half and single floats,
 //! 64-bit integers and `null`, so hosts using a general CBOR library interoperate.
+//!
+//! Byte strings aren't part of DCP. `mcp-serial` sends pictures with them.
 
 use crate::Error;
 
 const MT_UINT: u8 = 0;
 const MT_NINT: u8 = 1;
+const MT_BYTES: u8 = 2;
 const MT_TEXT: u8 = 3;
 const MT_MAP: u8 = 5;
 const MT_SIMPLE: u8 = 7;
@@ -29,6 +32,8 @@ pub enum Value<'a> {
     Bool(bool),
     /// UTF-8 text string, borrowed from the frame.
     Str(&'a str),
+    /// Byte string, borrowed from the frame.
+    Bytes(&'a [u8]),
     /// CBOR `null`.
     Null,
 }
@@ -63,6 +68,14 @@ impl<'a> Value<'a> {
     pub fn as_str(&self) -> Option<&'a str> {
         match *self {
             Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The value as `&[u8]`. Text is not converted.
+    pub fn as_bytes(&self) -> Option<&'a [u8]> {
+        match *self {
+            Value::Bytes(b) => Some(b),
             _ => None,
         }
     }
@@ -125,7 +138,7 @@ impl<'a> MapWriter<'a> {
     pub fn float(&mut self, key: &str, value: f64) -> Result<&mut Self, Error> {
         self.entry(key, |w| {
             w.byte((MT_SIMPLE << 5) | 27)?;
-            w.bytes(&value.to_bits().to_be_bytes())
+            w.put(&value.to_bits().to_be_bytes())
         })
     }
 
@@ -141,6 +154,14 @@ impl<'a> MapWriter<'a> {
         self.entry(key, |w| w.text(value))
     }
 
+    /// Add a byte-string entry.
+    pub fn bytes(&mut self, key: &str, value: &[u8]) -> Result<&mut Self, Error> {
+        self.entry(key, |w| {
+            w.head(MT_BYTES, value.len() as u64)?;
+            w.put(value)
+        })
+    }
+
     /// Add an entry from a [`Value`].
     pub fn value(&mut self, key: &str, value: Value<'_>) -> Result<&mut Self, Error> {
         match value {
@@ -148,6 +169,7 @@ impl<'a> MapWriter<'a> {
             Value::Float(f) => self.float(key, f),
             Value::Bool(b) => self.bool(key, b),
             Value::Str(s) => self.str(key, s),
+            Value::Bytes(b) => self.bytes(key, b),
             Value::Null => self.entry(key, |w| w.byte((MT_SIMPLE << 5) | 22)),
         }
     }
@@ -183,7 +205,7 @@ impl<'a> MapWriter<'a> {
         Ok(())
     }
 
-    fn bytes(&mut self, b: &[u8]) -> Result<(), Error> {
+    fn put(&mut self, b: &[u8]) -> Result<(), Error> {
         let end = self.len + b.len();
         self.buf
             .get_mut(self.len..end)
@@ -195,7 +217,7 @@ impl<'a> MapWriter<'a> {
 
     fn text(&mut self, s: &str) -> Result<(), Error> {
         self.head(MT_TEXT, s.len() as u64)?;
-        self.bytes(s.as_bytes())
+        self.put(s.as_bytes())
     }
 
     fn head(&mut self, major: u8, arg: u64) -> Result<(), Error> {
@@ -203,16 +225,16 @@ impl<'a> MapWriter<'a> {
         if arg < 24 {
             self.byte(m | arg as u8)
         } else if arg <= 0xff {
-            self.bytes(&[m | 24, arg as u8])
+            self.put(&[m | 24, arg as u8])
         } else if arg <= 0xffff {
             self.byte(m | 25)?;
-            self.bytes(&(arg as u16).to_be_bytes())
+            self.put(&(arg as u16).to_be_bytes())
         } else if arg <= 0xffff_ffff {
             self.byte(m | 26)?;
-            self.bytes(&(arg as u32).to_be_bytes())
+            self.put(&(arg as u32).to_be_bytes())
         } else {
             self.byte(m | 27)?;
-            self.bytes(&arg.to_be_bytes())
+            self.put(&arg.to_be_bytes())
         }
     }
 }
@@ -335,6 +357,11 @@ fn read_value<'a>(buf: &'a [u8], pos: &mut usize) -> Result<Value<'a>, Error> {
     Ok(match major {
         MT_UINT => Value::Int(i64::try_from(arg).map_err(|_| Error::Cbor)?),
         MT_NINT => Value::Int(-1 - i64::try_from(arg).map_err(|_| Error::Cbor)?),
+        MT_BYTES => Value::Bytes(take(
+            buf,
+            pos,
+            usize::try_from(arg).map_err(|_| Error::Cbor)?,
+        )?),
         MT_TEXT => {
             let bytes = take(buf, pos, usize::try_from(arg).map_err(|_| Error::Cbor)?)?;
             Value::Str(core::str::from_utf8(bytes).map_err(|_| Error::Utf8)?)
@@ -395,7 +422,7 @@ mod tests {
             .unwrap()
             .bool("c", true)
             .unwrap();
-        w.str("d", "hi").unwrap();
+        w.str("d", "hi").unwrap().bytes("e", &[0xff, 0]).unwrap();
         let n = w.finish();
         let r = MapReader::new(&buf[..n]).unwrap();
         r.validate().unwrap();
@@ -403,6 +430,7 @@ mod tests {
         assert_eq!(r.get("b").unwrap(), Some(Value::Float(1.5)));
         assert_eq!(r.get("c").unwrap(), Some(Value::Bool(true)));
         assert_eq!(r.get("d").unwrap(), Some(Value::Str("hi")));
+        assert_eq!(r.get("e").unwrap(), Some(Value::Bytes(&[0xff, 0])));
         assert_eq!(r.get("zz").unwrap(), None);
     }
 

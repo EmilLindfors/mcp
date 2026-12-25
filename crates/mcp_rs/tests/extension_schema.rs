@@ -515,3 +515,33 @@ fn the_whiskers_conform() {
     let reply = s.host.handle(&poll, s.now).unwrap();
     assert_eq!(reply["error"]["code"], -32603, "{reply}");
 }
+
+#[test]
+fn the_camera_conforms() {
+    let (world, camera) = camera::sim::room();
+    let mut s = Session {
+        host: Host::new(camera::Photographer::new(camera)),
+        now: 0,
+    };
+    s.definitions();
+    let tools = s.send("tools/list", json!({}), None);
+    for scene in [Some(camera::sim::DESK.to_vec()), None] {
+        let works = scene.is_some();
+        world.borrow_mut().scene = scene;
+        for tool in tools["tools"].as_array().unwrap() {
+            let params = json!({"name": tool["name"], "arguments": {}});
+            let result = s.send("tools/call", params, Some(json!({})));
+            let looks = tool["name"] == "look";
+            assert_eq!(result["isError"], looks && !works, "{result}");
+            if result["isError"] == false {
+                let state = &result["structuredContent"];
+                check("State", state);
+                jsonschema::validate(&tool["outputSchema"], state).unwrap();
+            }
+            let pictures = usize::from(looks && works);
+            let content = result["content"].as_array().unwrap();
+            assert_eq!(content.len(), 1 + pictures);
+        }
+    }
+    assert_eq!(s.state()["status"], "no_answer");
+}

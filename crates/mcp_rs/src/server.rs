@@ -10,7 +10,7 @@ use mcp_device::{ArgValue, EXTENSION_ID, Event, Outcome, ParamKind, Tool};
 
 use crate::events::{Log, Wanted};
 use crate::json::{Json, Text};
-use crate::reply::{Body, Call, Fault, Reply, Requested};
+use crate::reply::{Body, Call, Done, Fault, Reply, Requested};
 use crate::{LEGACY, MODERN, STATE_URI};
 
 const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
@@ -123,7 +123,7 @@ impl<D: Device> Server<D> {
     /// The device writes its state to `state`. If that's too small, or the
     /// state exceeds the limits in [`json`](crate::json), it is lost, and an
     /// action is reported as `delivery_unknown`. 1 KB is plenty for a simple
-    /// device.
+    /// device. A picture that goes with a result also has to fit.
     ///
     /// The reply doesn't borrow the server, so the device can be polled while
     /// a slow client receives it.
@@ -287,7 +287,11 @@ impl<D: Device> Server<D> {
         // Never an old state: either the device answers now, or this fails.
         let args = &mut core::iter::empty();
         match act(&mut self.device, state, tool, args, meta) {
-            Ok((Outcome::Applied | Outcome::Verified, state)) => Ok(Body::State(state)),
+            Ok(Done {
+                outcome: Outcome::Applied | Outcome::Verified,
+                state,
+                ..
+            }) => Ok(Body::State(state)),
             _ => Err(Fault::NoState),
         }
     }
@@ -364,11 +368,7 @@ impl<D: Device> Server<D> {
             act(&mut self.device, state, tool, &mut args, meta),
             question,
         ) {
-            (Ok((outcome, state)), _) => Ok(Body::Done {
-                call,
-                outcome,
-                state,
-            }),
+            (Ok(done), _) => Ok(Body::Done { call, done }),
             (Err(CallError::Policy(Decision::NeedsConfirmation)), Some(args)) => {
                 let question = Question {
                     state: [0; 16],
@@ -434,21 +434,38 @@ impl Write for Tee<'_> {
     }
 }
 
-/// Run a tool and return the state that the device wrote.
+/// Run a tool and return what the device wrote.
 fn act<'s, 'a, D: Device>(
     device: &mut D,
     buf: &'s mut [u8],
     tool: &Tool,
     args: &mut dyn Iterator<Item = (&'a str, ArgValue<'a>)>,
     meta: CallMeta,
-) -> Result<(Outcome, &'s str), CallError> {
+) -> Result<Done<'s>, CallError> {
     let mut out = SliceWriter::new(buf);
     let outcome = device.call(tool.name, args, meta, &mut out)?;
     // It may have acted, but without its state there is nothing to vouch for.
-    out.finish()
+    let state = out.finish().ok_or(CallError::UnknownDelivery)?.len();
+    let (state, rest) = buf.split_at_mut(state);
+    let state = core::str::from_utf8(state)
+        .ok()
         .filter(|text| Json::parse(text).is_ok_and(Json::is_object))
-        .map(|state| (outcome, state))
-        .ok_or(CallError::UnknownDelivery)
+        .ok_or(CallError::UnknownDelivery)?;
+    let jpeg = match device.jpeg() {
+        Some(jpeg) => {
+            let copy = rest
+                .get_mut(..jpeg.len())
+                .ok_or(CallError::UnknownDelivery)?;
+            copy.copy_from_slice(jpeg);
+            Some(&*copy)
+        }
+        None => None,
+    };
+    Ok(Done {
+        outcome,
+        state,
+        jpeg,
+    })
 }
 
 /// The device refuses `null` for every parameter, as it must an array or an

@@ -10,6 +10,8 @@
 //!   confirmation (which [`mcp_rs::host`] obtained through `input_required`);
 //! - reports an actuating call without a conclusive reply as outcome `unknown`
 //!   (the device may have acted), never as success or a plain failure;
+//! - fetches the picture that goes with a result, in pieces;
+//! - waits when a read is deferred, for example while a camera takes a picture;
 //! - queues device events for the host's poll loop.
 
 use std::collections::{HashMap, VecDeque};
@@ -24,6 +26,13 @@ use mcp_device::device::{CallError, CallMeta, Device};
 use mcp_device::guard::Decision;
 use mcp_device::validate::{ArgValue, Reject};
 use mcp_serial::host::{self, Incoming};
+
+/// The largest picture that is fetched.
+const MAX_PICTURE: usize = 4_000_000;
+/// How often a lost piece of a picture is asked for.
+const TRIES: u32 = 3;
+/// How long to wait for a read that the device defers.
+const READ_WITHIN: Duration = Duration::from_secs(10);
 
 /// Why the gateway couldn't attach to the device.
 #[derive(Debug)]
@@ -76,6 +85,8 @@ pub struct SerialDevice<P> {
     timeout: Duration,
     events: VecDeque<(&'static str, String)>,
     interned: HashMap<String, &'static str>,
+    /// Of the latest call.
+    picture: Option<Vec<u8>>,
 }
 
 impl<P: Read + Write> SerialDevice<P> {
@@ -92,11 +103,12 @@ impl<P: Read + Write> SerialDevice<P> {
             timeout,
             events: VecDeque::new(),
             interned: HashMap::new(),
+            picture: None,
         };
         let seq = d.next_seq();
         d.port.write_all(&host::discover(seq))?;
         d.port.flush()?;
-        match d.wait(seq)? {
+        match d.wait(seq, timeout)? {
             Some(Incoming::Discover {
                 name,
                 version,
@@ -137,8 +149,8 @@ impl<P: Read + Write> SerialDevice<P> {
 
     /// Read frames until the answer to `seq` arrives or the timeout passes.
     /// Events met on the way are queued.
-    fn wait(&mut self, seq: u16) -> io::Result<Option<Incoming>> {
-        let deadline = Instant::now() + self.timeout;
+    fn wait(&mut self, seq: u16, timeout: Duration) -> io::Result<Option<Incoming>> {
+        let deadline = Instant::now() + timeout;
         let mut buf = [0u8; 256];
         while Instant::now() < deadline {
             let n = match self.port.read(&mut buf) {
@@ -160,6 +172,7 @@ impl<P: Read + Write> SerialDevice<P> {
                         self.events.push_back((name, json));
                     }
                     Incoming::Reply { seq: s, .. }
+                    | Incoming::Piece { seq: s, .. }
                     | Incoming::Error { seq: s, .. }
                     | Incoming::Discover { seq: s, .. }
                         if s == seq =>
@@ -174,6 +187,30 @@ impl<P: Read + Write> SerialDevice<P> {
             }
         }
         Ok(None)
+    }
+
+    /// Fetch the picture of the last result. It may take a while, but the device
+    /// has it already.
+    fn fetch(&mut self, size: usize) -> Option<Vec<u8>> {
+        if size > MAX_PICTURE {
+            return None;
+        }
+        let mut picture = Vec::with_capacity(size);
+        let mut tries = 0;
+        while picture.len() < size {
+            let seq = self.next_seq();
+            let wire = host::piece(seq, picture.len());
+            let _ = self.port.write_all(&wire).and_then(|()| self.port.flush());
+            match self.wait(seq, self.timeout) {
+                Ok(Some(Incoming::Piece { data, .. })) => {
+                    picture.extend(data);
+                    tries = 0;
+                }
+                Ok(None) if tries + 1 < TRIES => tries += 1,
+                _ => return None,
+            }
+        }
+        (picture.len() == size).then_some(picture)
     }
 
     fn feed(&mut self, bytes: &[u8]) -> Vec<Incoming> {
@@ -262,18 +299,45 @@ impl<P: Read + Write> Device for SerialDevice<P> {
             .iter()
             .find(|t| t.name == tool)
             .ok_or(CallError::UnknownTool)?;
-        let seq = self.next_seq();
-        let wire = host::call(seq, &t, args, &meta).map_err(|e| match e {
-            host::CodecError::ReservedArgument => CallError::Invalid(Reject::UnknownParam),
-            _ => CallError::Transmit,
-        })?;
-        // A write or flush error can arrive after the device saw the call.
-        // Look for its reply within the same deadline used on a healthy port.
-        let _ = self.port.write_all(&wire).and_then(|()| self.port.flush());
-        match self.wait(seq) {
+        self.picture = None;
+        let args: Vec<_> = args.collect();
+        let deadline = Instant::now() + READ_WITHIN;
+        let answer = loop {
+            let seq = self.next_seq();
+            let args = args.iter().copied();
+            let wire = host::call(seq, &t, args, &meta).map_err(|e| match e {
+                host::CodecError::ReservedArgument => CallError::Invalid(Reject::UnknownParam),
+                _ => CallError::Transmit,
+            })?;
+            // A write or flush error can arrive after the device saw the call.
+            // Look for its reply within the same deadline used on a healthy port.
+            let _ = self.port.write_all(&wire).and_then(|()| self.port.flush());
+            let answer = self.wait(seq, self.timeout);
+            match &answer {
+                Ok(Some(Incoming::Error {
+                    code,
+                    retry_ms: Some(ms),
+                    ..
+                })) if code == "deferred" && t.safety.read_only() => {
+                    let pause = Duration::from_millis(u64::from(*ms));
+                    // No answer has this number, but there may be events.
+                    if Instant::now() + pause > deadline || self.wait(0, pause).is_err() {
+                        break answer;
+                    }
+                }
+                _ => break answer,
+            }
+        };
+        match answer {
             Ok(Some(Incoming::Reply {
-                outcome: o, json, ..
+                outcome: o,
+                json,
+                picture,
+                ..
             })) => {
+                if let Some(size) = picture {
+                    self.picture = Some(self.fetch(size).ok_or(CallError::Transmit)?);
+                }
                 let _ = out.write_str(&json);
                 Ok(outcome(&o))
             }
@@ -286,6 +350,10 @@ impl<P: Read + Write> Device for SerialDevice<P> {
             _ if t.safety.read_only() || meta.dry_run => Err(CallError::Transmit),
             _ => Err(CallError::UnknownDelivery),
         }
+    }
+
+    fn jpeg(&self) -> Option<&[u8]> {
+        self.picture.as_deref()
     }
 
     fn poll(&mut self, _now_ms: u64, out: &mut dyn fmt::Write) -> Option<&'static str> {

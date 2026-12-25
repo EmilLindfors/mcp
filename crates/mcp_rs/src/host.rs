@@ -14,8 +14,9 @@ use crate::Server;
 
 pub use http::serve_http;
 
-/// Room for the state that a device writes.
-const STATE: usize = 8 * 1024;
+/// Room for the state that a device writes, and a picture. Memory that isn't used
+/// costs nothing.
+const STATE: usize = 4 * 1024 * 1024;
 
 /// An MCP host for one device.
 pub struct Host<D>(Server<D>);
@@ -44,7 +45,7 @@ impl<D: Device> Host<D> {
     /// Handle one JSON-RPC message. Returns the response, or `None` for a
     /// notification.
     pub fn handle_line(&mut self, message: &str, now_ms: u64) -> Option<String> {
-        let mut state = [0; STATE];
+        let mut state = vec![0; STATE];
         let reply = self
             .0
             .handle(message.as_bytes(), None, now_ms, &mut state)?;
